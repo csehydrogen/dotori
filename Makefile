@@ -1,0 +1,57 @@
+CXX = clang++
+PCRE_CFLAGS := $(shell pkg-config --cflags libpcre2-8)
+PCRE_LIBS := $(shell pkg-config --libs libpcre2-8)
+CPPFLAGS += -Iinclude -isystem .deps $(PCRE_CFLAGS)
+CXXFLAGS += -O3 -g -std=c++20 -Wall -Wextra -MMD -MP
+LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
+OBJS = build/main.o build/http.o build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
+TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
+.PHONY: all test test-model clean
+all: build/dotori
+
+build .deps .deps/nlohmann:
+	mkdir -p "$@"
+
+# Third-party headers are downloaded once. They are not part of the inference engine.
+.deps/httplib.h: | .deps
+	curl -qfsSL --retry 3 https://raw.githubusercontent.com/yhirose/cpp-httplib/v0.73.0/httplib.h -o "$@.tmp"
+	echo "e319edbd4013038d77ed4ed682f82f9c143a656da5cd06cd7546495da76a6363  $@.tmp" | shasum -a 256 -c -
+	mv "$@.tmp" "$@"
+.deps/nlohmann/json.hpp: | .deps/nlohmann
+	curl -qfsSL --retry 3 https://raw.githubusercontent.com/nlohmann/json/v3.12.0/single_include/nlohmann/json.hpp -o "$@.tmp"
+	echo "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63  $@.tmp" | shasum -a 256 -c -
+	mv "$@.tmp" "$@"
+
+build/http.o: .deps/httplib.h .deps/nlohmann/json.hpp
+build/%.o: src/%.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+build/gpu.o: src/gpu.mm | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -fobjc-arc -c $< -o $@
+build/dotori: $(OBJS)
+	$(CXX) $^ $(LDLIBS) -o $@
+
+build/compile build/core build/linear: build/%: tests/%.cpp build/gpu.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/gpu.o $(LDLIBS) -o $@
+build/gguf_test: tests/gguf_test.cpp build/gguf.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/gguf.o $(LDLIBS) -o $@
+build/tokenizer_test: tests/tokenizer_test.cpp build/tokenizer.o build/gguf.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/tokenizer.o build/gguf.o $(LDLIBS) -o $@
+build/http_fixture: tests/http_fixture.cpp build/http.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/http.o $(LDLIBS) -o $@
+
+test: build/dotori $(TESTS)
+	build/gguf_test
+	build/compile kernels/iq_tables.metal kernels/linear.metal kernels/nano.metal
+	build/core kernels/nano.metal
+	build/linear kernels
+	python3 tests/http_test.py build/http_fixture
+
+test-model: build/tokenizer_test build/dotori
+	test -n "$(MODEL)"
+	build/tokenizer_test "$(MODEL)"
+	build/dotori run --model "$(MODEL)" --prompt "What is 6 times 7? Reply with the number only." --max-tokens 256
+
+clean:
+	rm -rf build
+
+-include $(wildcard build/*.d)

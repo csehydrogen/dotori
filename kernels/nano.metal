@@ -1,0 +1,333 @@
+// NemoChonk Nano text graph. All sequence and activation tensors are token-major.
+// A reduction here always uses 256 threads, eight SIMD groups on Apple GPUs.
+#include <metal_stdlib>
+using namespace metal;
+
+inline float total256(float a, uint i, threadgroup float* tmp) {
+    float s = simd_sum(a);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!(i & 31)) tmp[i / 32] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return simd_sum((i & 31) < 8 ? tmp[i & 31] : 0.f);
+}
+inline float max256(float a, uint i, threadgroup float* tmp) {
+    float s = simd_max(a);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!(i & 31)) tmp[i / 32] = s;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return simd_max((i & 31) < 8 ? tmp[i & 31] : -INFINITY);
+}
+
+kernel void hc_init(device const float* x [[buffer(0)]], device float* s [[buffer(1)]],
+                    uint i [[thread_position_in_grid]]) {
+    s[3 * i] = s[3 * i + 1] = s[3 * i + 2] = x[i];
+}
+kernel void hc_read(device const float* s [[buffer(0)]], device const float* w [[buffer(1)]],
+                    device const float* norm [[buffer(2)]], device float* out [[buffer(3)]],
+                    uint t [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    float vec[12], ss = 0;
+    for (uint j = 0; j < 12; ++j) {
+        uint p = 3 * (t * 3072 + j * 256 + i);
+        float x = s[p] * w[0] + s[p + 1] * w[1] + s[p + 2] * w[2];
+        vec[j] = x;
+        ss += x * x;
+    }
+    float inv = rsqrt(total256(ss, i, tmp) / 3072.f + 1e-5f);
+    for (uint j = 0; j < 12; ++j)
+        out[t * 3072 + j * 256 + i] = vec[j] * inv * norm[j * 256 + i];
+}
+kernel void hc_write(device float* s [[buffer(0)]], device const float* mix [[buffer(1)]],
+                     device const float* w [[buffer(2)]], device const float* update [[buffer(3)]],
+                     uint i [[thread_position_in_grid]]) {
+    float3 v = float3(s[3 * i], s[3 * i + 1], s[3 * i + 2]);
+    for (uint j = 0; j < 3; j++)
+        s[3 * i + j] = dot(v, float3(mix[3 * j], mix[3 * j + 1], mix[3 * j + 2])) + w[j] * update[i];
+}
+// width is always a multiple of 256 except index keys, which use 128.
+kernel void norm_rows(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                      device const float* bias [[buffer(2)]], device float* y [[buffer(3)]],
+                      constant uint2& cfg [[buffer(4)]], uint row [[threadgroup_position_in_grid]],
+                      uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    uint d = cfg.x, p = row * d;
+    float mean = 0, ss = 0;
+    if (cfg.y) {
+        for (uint j = i; j < d; j += 256)
+            mean += x[p + j];
+        mean = total256(mean, i, tmp) / float(d);
+    }
+    for (uint j = i; j < d; j += 256) {
+        float z = x[p + j] - mean;
+        ss += z * z;
+    }
+    float r = rsqrt(total256(ss, i, tmp) / float(d) + (cfg.y ? 1e-6f : 1e-5f));
+    for (uint j = i; j < d; j += 256)
+        y[p + j] = (x[p + j] - mean) * r * w[j] + (cfg.y ? bias[j] : 0.f);
+}
+kernel void sum_rows2(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                      device float* z [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    z[i] = x[i] + y[i];
+}
+kernel void concat_pair(device const float* x [[buffer(0)]], device const float* y [[buffer(1)]],
+                        device float* z [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    uint p = (i / 3072) * 6144 + i % 3072;
+    z[p] = x[i];
+    z[p + 3072] = y[i];
+}
+kernel void sqrelu(device float* x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
+    float a = 16.f * tanh(max(x[i], 0.f) / 16.f);
+    x[i] = a * a;
+}
+
+// Each routed layer selects ten experts using corrected scores. Only the
+// uncorrected sigmoid scores contribute to the mixture.
+kernel void route10(device const float* logits [[buffer(0)]], device const float* bias [[buffer(1)]],
+                    device uint* ids [[buffer(2)]], device float* weights [[buffer(3)]],
+                    uint t [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    threadgroup uint picks[8];
+    float x[2], score[2], sum = 0;
+    for (uint j = 0; j < 2; j++) {
+        uint k = i + 256 * j;
+        x[j] = 1.f / (1.f + exp(-logits[t * 512 + k]));
+        score[j] = x[j] + bias[k];
+    }
+    for (uint a = 0; a < 10; a++) {
+        float best = max256(max(score[0], score[1]), i, tmp);
+        uint idx = score[0] == best ? i : (score[1] == best ? i + 256 : 512);
+        uint first = simd_min(idx);
+        if (!(i & 31)) picks[i / 32] = first;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        first = simd_min((i & 31) < 8 ? picks[i & 31] : 512u);
+        if (first % 256 == i && first < 512) {
+            ids[t * 10 + a] = first;
+            weights[t * 10 + a] = x[first / 256];
+            sum += x[first / 256];
+            score[first / 256] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    sum = total256(sum, i, tmp);
+    threadgroup_barrier(mem_flags::mem_device);
+    if (i < 10) weights[t * 10 + i] *= 3.16f / max(sum, 1e-20f);
+}
+kernel void merge10(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
+                    device float* out [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    float v = 0;
+    for (uint j = 0; j < 10; j++)
+        v += w[(i / 768) * 10 + j] * x[((i / 768) * 10 + j) * 768 + i % 768];
+    out[i] = v;
+}
+
+// Each thread owns one depthwise channel and carries its 3-token history
+// through the whole microbatch. Save the state after row 0 for draft rollback.
+kernel void causal_conv(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
+                        device const float* v [[buffer(2)]], device const float* w [[buffer(3)]],
+                        device float* history [[buffer(4)]], device float* features [[buffer(5)]],
+                        constant uint4& cfg [[buffer(6)]], device float* saved [[buffer(7)]],
+                        uint j [[thread_position_in_grid]]) {
+    float3 h = cfg.y ? float3(history[3 * j], history[3 * j + 1], history[3 * j + 2]) : float3(0);
+    const float4 filter = float4(w[4 * j], w[4 * j + 1], w[4 * j + 2], w[4 * j + 3]);
+    for (uint t = 0; t < cfg.x; t++) {
+        float x = j < 3072 ? q[t * 3072 + j] : j < 12288 ? k[t * 9216 + j - 3072] : v[t * 4608 + j - 12288];
+        float u = dot(float4(h, x), filter);
+        features[t * 16896 + j] = u / (1.f + exp(-u));
+        h = float3(h.yz, x);
+        if (cfg.z && t == 0) {
+            saved[3 * j] = h.x;
+            saved[3 * j + 1] = h.y;
+            saved[3 * j + 2] = h.z;
+        }
+    }
+    history[3 * j] = h.x;
+    history[3 * j + 1] = h.y;
+    history[3 * j + 2] = h.z;
+}
+kernel void head_l2(device float* features [[buffer(0)]], uint row [[thread_position_in_grid]],
+                    uint lane [[thread_index_in_simdgroup]]) {
+    uint head = row / 32;
+    uint p = (head / 96) * 16896 + (head % 96) * 128 + 4 * lane;
+    float4 x = float4(features[p], features[p + 1], features[p + 2], features[p + 3]);
+    x *= rsqrt(max(simd_sum(dot(x, x)), 1.e-12f));
+    for (uint j = 0; j < 4; j++)
+        features[p + j] = x[j];
+}
+
+// One SIMD group owns one value channel of one head's rectangular 64 x 128 state.
+// Each token applies decay once, then three successive delta updates.
+kernel void delta_product(device const float* features [[buffer(0)]], device const float* alpha [[buffer(1)]],
+                          device const float* beta [[buffer(2)]], device const float* a [[buffer(3)]],
+                          device const float* dt [[buffer(4)]], device float4* state [[buffer(5)]],
+                          device const float* gate [[buffer(6)]], device float* out [[buffer(7)]],
+                          constant uint4& cfg [[buffer(8)]], device float4* saved [[buffer(9)]],
+                          uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint r = i / 32, h = r / 64;
+    float4 s = cfg.y ? state[i] : float4(0.f);
+    for (uint t = 0; t < cfg.x; t++) {
+        uint p = t * 16896;
+        float z = alpha[t * 24 + h] + dt[h];
+        s *= exp(a[h] * (max(z, 0.f) + log(1.f + exp(-abs(z)))));
+        for (uint j = 0; j < 3; j++) {
+            uint head = j * 24 + h;
+            float4 k = ((device const float4*)features)[(p + 3072) / 4 + head * 32 + lane];
+            float v = features[p + 12288 + head * 64 + r % 64];
+            float b = 1.f / (1.f + exp(-beta[t * 72 + head]));
+            s += k * (b * (v - simd_sum(dot(k, s))));
+        }
+        if (cfg.z && t == 0) saved[i] = s;
+        float4 q = ((device const float4*)features)[p / 4 + h * 32 + lane];
+        float y = simd_sum(dot(q, s)) * rsqrt(128.f);
+        if (!lane) {
+            float g = gate[t * 1536 + r];
+            out[t * 1536 + r] = y * g / (1.f + exp(-g));
+        }
+    }
+    state[i] = s;
+}
+
+// Lightning indexer. One SIMD group per (query token, cached key).
+kernel void index_scores(device const float4* q [[buffer(0)]], device const float4* k [[buffer(1)]],
+                         device const float* gates [[buffer(2)]], device float* scores [[buffer(3)]],
+                         constant uint2& cfg [[buffer(4)]], uint2 pos [[threadgroup_position_in_grid]],
+                         uint i [[thread_index_in_threadgroup]]) {
+    uint j = pos.x * 8 + i / 32, t = pos.y;
+    if (j > cfg.x + t) return;
+    float4 key = k[j * 32 + i % 32];
+    float score = 0;
+    for (uint h = 0; h < 4; h++) {
+        float v = simd_sum(dot(q[(4 * t + h) * 32 + i % 32], key));
+        score += max(0.f, v) * gates[t * 4 + h];
+    }
+    if (i % 32 == 0) scores[t * cfg.y + j] = score;
+}
+inline uint float_rank(float a) {
+    uint u = as_type<uint>(a);
+    return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u);
+}
+// Find the kth score by radix selection. Compact the winners in position order,
+// breaking ties by the earlier key. No 32K-element threadgroup sort is required.
+kernel void select_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
+                        constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                        uint i [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x + t + 1;
+    if (n <= 2048) return;
+    scores += t * cfg.y;
+    keys += t * 2048;
+    threadgroup float tmp[8];
+    uint start = 0, k = 2048;
+    for (uint b = 0x80000000u; b; b >>= 1) {
+        uint threshold = start | b;
+        uint local_count = 0;
+        for (uint j = i; j < n; j += 256)
+            local_count += uint(float_rank(scores[j]) >= threshold);
+        uint above = uint(total256(float(local_count), i, tmp));
+        if (above >= k) start = threshold;
+    }
+    // Compact two disjoint sets. Threadgroup-wide exclusive prefix sums
+    // assign each winner a unique output location.
+    uint base = 0;
+    threadgroup uint counts[8];
+    for (uint pass = 0; pass < 2; pass++) {
+        for (uint block = 0; block < n; block += 256) {
+            uint j = i + block;
+            uint s = j < n ? float_rank(scores[j]) : 0u;
+            uint keep = uint(j < n && (pass == 0 ? s > start : s == start));
+            uint prefix = simd_prefix_exclusive_sum(keep);
+            uint sum = simd_sum(keep);
+            if (i % 32 == 0) counts[i / 32] = sum;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint part = (i % 32) < 8 ? counts[i % 32] : 0u;
+            uint add = simd_prefix_exclusive_sum(part);
+            prefix += simd_shuffle(add, ushort(i / 32));
+            if (keep && prefix + base < 2048) keys[base + prefix] = j;
+            base += simd_sum(part);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (base >= 2048) return;
+        }
+    }
+}
+
+// Multi-query attention: 16 query heads share one K/V head. No rotary encoding.
+kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
+                       device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
+                       device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
+                       uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    uint t = tile.y, pos = offset + t, n = min(pos + 1, 2048u);
+    uint qidx = (16 * t + tile.x) * 256;
+    threadgroup float logits[2048];
+    threadgroup float tmp[8];
+    uint l = i % 32;
+    for (uint a = i / 32; a < n; a += 8) {
+        uint j = pos < 2048 ? a : chosen[t * 2048 + a];
+        float accum = 0;
+        for (uint d = l; d < 256; d += 32)
+            accum += queries[qidx + d] * keys[j * 256 + d];
+        float score = simd_sum(accum) * 0.0625f;
+        if (l == 0) logits[a] = score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float high = -INFINITY, sum = 0;
+    for (uint a = i; a < n; a += 256)
+        high = max(high, logits[a]);
+    high = max256(high, i, tmp);
+    for (uint a = i; a < n; a += 256) {
+        float u = exp(logits[a] - high);
+        logits[a] = u;
+        sum += u;
+    }
+    sum = total256(sum, i, tmp);
+    float acc = 0;
+    for (uint a = 0; a < n; a++) {
+        uint j = pos < 2048 ? a : chosen[t * 2048 + a];
+        acc += logits[a] * values[j * 256 + i];
+    }
+    result[qidx + i] = acc / sum;
+}
+
+// argmax in two passes. The FP32 logits stay on device in greedy mode.
+kernel void best_block(device const float* logits [[buffer(0)]], device uint* best [[buffer(1)]],
+                       uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    uint idx = row * 256 + i;
+    float v = logits[idx];
+    float peak = max256(v, i, tmp);
+    uint result = simd_min(v == peak ? idx : 0xffffffffu);
+    threadgroup uint choices[8];
+    if (!(i & 31)) choices[i / 32] = result;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint winner = simd_min((i & 31) < 8 ? choices[i & 31] : 0xffffffffu);
+    if (!i) best[row] = winner;
+}
+kernel void best_token(device const float* logits [[buffer(0)]], device const uint* best [[buffer(1)]],
+                       device uint* out [[buffer(2)]], uint row [[threadgroup_position_in_grid]],
+                       uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    threadgroup uint choices[8];
+    uint arg = 0xffffffffu;
+    float v = -INFINITY;
+    for (uint a = i; a < 1024; a += 256) {
+        uint j = best[row * 1024 + a];
+        if (j != 0xffffffffu && (logits[j] > v || (logits[j] == v && j < arg))) {
+            v = logits[j];
+            arg = j;
+        }
+    }
+    float peak = max256(v, i, tmp);
+    uint result = simd_min(v == peak ? arg : 0xffffffffu);
+    if (!(i & 31)) choices[i / 32] = result;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint winner = simd_min((i & 31) < 8 ? choices[i & 31] : 0xffffffffu);
+    if (!i) out[row] = winner % 262144;
+}
+
+// Gumbel-max samples the categorical distribution without copying the vocabulary
+// to the host. The RNG here is used for sampling only.
+kernel void sample_logits(device float* logits [[buffer(0)]], constant uint2& cfg [[buffer(1)]],
+                          uint i [[thread_position_in_grid]]) {
+    uint x = cfg.x + i * 747796405u;
+    x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
+    x = (x >> 22u) ^ x;
+    float u = (float(x >> 9) + .5f) * (1.f / 8388608.f);
+    logits[i] -= as_type<float>(cfg.y) * log(-log(u));
+}

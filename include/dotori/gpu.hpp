@@ -1,0 +1,44 @@
+#pragma once
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <memory>
+#include <string>
+
+namespace dotori {
+
+struct Buffer {
+    size_t index = 0, offset = 0, bytes = 0;
+    Buffer slice(size_t start, size_t length) const;
+};
+struct Grid {
+    uint32_t x, y = 1, z = 1;
+};
+struct Arg {
+    Buffer buffer{};
+    std::array<uint32_t, 4> data{};
+    size_t n = 0;
+    Arg(Buffer b) : buffer(b) {}
+    Arg(uint32_t x) : data{x}, n(4) {}
+    Arg(uint32_t x, uint32_t y) : data{x, y}, n(8) {}
+    Arg(uint32_t x, uint32_t y, uint32_t z, uint32_t w) : data{x, y, z, w}, n(16) {}
+};
+
+// One ordered Metal command stream. Buffer views are valid until GPU destruction.
+// bind() borrows a mapped file, whose owner must outlive the GPU.
+class GPU {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
+    explicit GPU(const std::string& source);
+    ~GPU();
+    Buffer allocate(size_t bytes);
+    Buffer bind(const void* page_aligned_base, size_t size);
+    void* host(Buffer);
+    void launch(const char* op, Grid groups, uint32_t width, std::initializer_list<Arg> args);
+    void finish();
+    std::string name() const;
+};
+} // namespace dotori

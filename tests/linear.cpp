@@ -1,0 +1,213 @@
+// Compile with src/gpu.mm and run from the repository root or pass the kernel directory.
+// Fixtures cover the target, its draft, and f16, with no model download.
+#include "dotori/gpu.hpp"
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <string>
+
+using namespace dotori;
+using U = uint32_t;
+constexpr U width = 512, rows = 35, experts = 7, count = 21, routes = 3;
+struct Format {
+    U type, span, bytes, checksum;
+};
+
+// FNV-1a over signed fixed-point values with 12 fractional bits. Reference
+// checksums were calculated offline via gguf 0.19.0 dequantize on these bytes.
+// The tests themselves need only the Metal runner and the local kernels.
+constexpr Format formats[] = {
+    {0, 1, 4, 0x36f5cf05},      {1, 1, 2, 0x8186ec85},     {8, 32, 34, 0x06f13545},
+    {12, 256, 144, 0x0a7bd1e5}, {16, 256, 66, 0x7ef7cbbd}, {18, 256, 98, 0x696f9e55},
+    {21, 256, 110, 0xa2eb3905}, {22, 256, 82, 0xc15d0ac1}, {23, 256, 136, 0x220b0fc5},
+    {30, 1, 2, 0x8186ec85},     {39, 32, 17, 0x222cbfc5},
+};
+
+static unsigned char randbyte(U i) {
+    U v = (i + 13u) * 0x77777777u;
+    v = (v ^ (v >> 16)) * 0x7414aca3u;
+    return static_cast<unsigned char>(v ^ (v >> 12));
+}
+
+static std::string read_file(const std::string& path) {
+    std::ifstream f(path);
+    if (!f) throw std::runtime_error("cannot read " + path);
+    return std::string(std::istreambuf_iterator<char>(f), {});
+}
+
+static void make_fixture(unsigned char* data, Format f) {
+    constexpr U size = rows * experts * width;
+    for (U i = 0; i < size / f.span * f.bytes; i++)
+        data[i] = randbyte(i);
+    for (U i = 0; i < size / f.span; i++) {
+        auto* p = data + i * f.bytes;
+        const float v = (int(*p) - 128) / 128.f;
+        switch (f.type) {
+        case 0:
+            std::memcpy(p, &v, 4);
+            break;
+        case 1: {
+            _Float16 h = v;
+            std::memcpy(p, &h, 2);
+            break;
+        }
+        case 30: {
+            uint16_t h = std::bit_cast<U>(v) >> 16;
+            std::memcpy(p, &h, 2);
+            break;
+        }
+        case 39:
+            p[0] = p[0] % 5 + 122;
+            break;
+        default:
+            p[0] = 0;
+            p[1] = 0x20 + (i % 4) * 4;
+            if (f.type == 12) {
+                p[2] = 0;
+                p[3] = 0x28;
+            }
+        }
+    }
+}
+
+static void check(GPU& gpu, Format f) {
+    const U samples = experts * rows * width;
+    Buffer w = gpu.allocate(samples / f.span * f.bytes);
+    Buffer ids = gpu.allocate(rows * experts * sizeof(U));
+    Buffer decoded = gpu.allocate(samples * sizeof(float));
+    auto* raw = static_cast<unsigned char*>(gpu.host(w));
+    auto* index = static_cast<U*>(gpu.host(ids));
+    auto* weights = static_cast<float*>(gpu.host(decoded));
+    make_fixture(raw, f);
+    std::iota(index, index + rows * experts, 0u);
+    gpu.launch("dotori_embed", {(width + 1023) / 1024, rows * experts}, 128,
+               {w, ids, decoded, Arg(width, rows * experts, rows * experts, f.type)});
+    gpu.finish();
+    U hash = 2166136261u;
+    for (U i = 0; i < samples; i++) {
+        if (!std::isfinite(weights[i])) throw std::runtime_error("non-finite weight");
+        hash = (hash ^ U(int32_t(weights[i] * 4096))) * 16777619u;
+    }
+    if (hash != f.checksum) {
+        std::cerr << "type " << f.type << " checksum " << std::hex << hash << " expected " << f.checksum
+                  << std::dec << "\n";
+        throw std::runtime_error("embedding disagrees with dequantization reference");
+    }
+
+    const U cap = routes * count;
+    Buffer x = gpu.allocate(cap * width * sizeof(float));
+    Buffer y = gpu.allocate(cap * rows * sizeof(float));
+    Buffer map = gpu.allocate((1 + 18 * cap) * sizeof(U));
+    auto* a = static_cast<float*>(gpu.host(x));
+    auto* b = static_cast<float*>(gpu.host(y));
+    for (U i = 0; i < cap * width; i++)
+        a[i] = (int(randbyte(i + 50000)) - 128) / 128.f;
+    // One expert with >16 rows, several partial groups, and one singleton.
+    for (U i = 0; i < count; i++) {
+        index[i * routes + 0] = 0;
+        index[i * routes + 1] = 1 + i % 3;
+        index[i * routes + 2] = i + 1 == count ? 6 : 4 + i % 2;
+    }
+    double peak = 0;
+    for (U mode = 0; mode <= 2; mode++) {
+        const U nr = mode ? routes : 1;
+        const Arg p(width, rows, count, f.type), e(mode ? routes : 0, mode == 2);
+        for (U path = 0; path < (mode ? 3u : 2u); path++) {
+            std::fill(b, b + cap * rows, std::numeric_limits<float>::quiet_NaN());
+            if (!path) {
+                gpu.launch("dotori_gemv", {(rows + 3) / 4, nr, count}, 128, {w, x, y, p, ids, e});
+            } else if (path == 1) {
+                gpu.launch("dotori_gemm", {(rows + 31) / 32, (count + 15) / 16, nr}, 128,
+                           {w, x, y, p, ids, e});
+            } else {
+                gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+                gpu.launch("dotori_gemm_routed", {(rows + 31) / 32, cap}, 128, {w, x, y, p, ids, e, map});
+            }
+            gpu.finish();
+            for (U i = 0; i < count * nr; i++) {
+                U expert = mode ? index[i] : 0;
+                auto input = a + (mode == 2 ? i : i / nr) * width;
+                for (U r = 0; r < rows; r++) {
+                    auto ref = weights + (expert * rows + r) * width;
+                    double sum = 0, norm = 0;
+                    for (U k = 0; k < width; k++) {
+                        double term = double(ref[k]) * input[k];
+                        sum += term;
+                        norm += std::abs(term);
+                    }
+                    double actual = b[i * rows + r];
+                    double err = std::abs(actual - sum) / std::max(1., norm);
+                    peak = std::max(peak, err);
+                    if (!(err < 0.0001)) {
+                        std::cerr << "type " << f.type << " mode " << mode << " path " << path << " route "
+                                  << i << " row " << r << " expected " << sum << " got " << actual << "\n";
+                        throw std::runtime_error("projection mismatch");
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "GGUF type " << f.type << " OK, max normalized absolute error " << peak << "\n";
+}
+
+// Exercise all 512 expert indices, a partial K tile, a four-row projection,
+// both sides of the 16-vector tile boundary, and an overprovisioned grid.
+static void check_routing(GPU& gpu) {
+    constexpr U k = 24, r = 4, n = 512, top = 10, limit = 64;
+    constexpr U words = 1 + 18 * (n + (limit * top + 15) / 16);
+    auto w = gpu.allocate(n * r * k * 4), x = gpu.allocate(limit * k * 4),
+         y = gpu.allocate(limit * top * r * 4);
+    auto ids = gpu.allocate(limit * top * 4), map = gpu.allocate((words + 1) * 4);
+    auto weights = static_cast<float*>(gpu.host(w));
+    auto inputs = static_cast<float*>(gpu.host(x));
+    auto outputs = static_cast<float*>(gpu.host(y));
+    auto routes_in = static_cast<U*>(gpu.host(ids));
+    auto scratch = static_cast<U*>(gpu.host(map));
+    for (U i = 0; i < n * r * k; i++)
+        weights[i] = (int(randbyte(i)) - 128) / 256.f;
+    for (U i = 0; i < limit * k; i++)
+        inputs[i] = (int(randbyte(i + 713)) - 128) / 256.f;
+    for (U i = 0; i < limit * top; i++)
+        routes_in[i] = (i + 511) % n;
+    for (U tokens : {1u, 2u, 32u, 64u}) {
+        const U cap = std::min(tokens * top, n + (tokens * top + 15) / 16);
+        const Arg p(k, r, tokens, 0u), e(top, 0u);
+        std::fill(scratch, scratch + words + 1, 0xfeedfaceu);
+        std::fill(outputs, outputs + limit * top * r, std::numeric_limits<float>::quiet_NaN());
+        gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+        gpu.launch("dotori_gemm_routed", {1, cap}, 128, {w, x, y, p, ids, e, map});
+        gpu.finish();
+        if (scratch[0] != std::min(tokens * top, n) || scratch[1 + 18 * cap] != 0xfeedfaceu)
+            throw std::runtime_error("routing map exceeded its capacity or lost a tile");
+        for (U i = 0; i < tokens * top; i++)
+            for (U j = 0; j < r; j++) {
+                const float* v = weights + (routes_in[i] * r + j) * k;
+                const float* u = inputs + (i / top) * k;
+                const float want = std::inner_product(v, v + k, u, 0.f);
+                if (outputs[i * r + j] != want) throw std::runtime_error("sparse expert output mismatch");
+            }
+    }
+    std::cout << "Grouped routing and partial tiles OK\n";
+}
+
+int main(int argc, char** argv) try {
+    std::string dir = argc > 1 ? argv[1] : "kernels";
+    GPU gpu("#include <metal_stdlib>\nusing namespace metal;\n" + read_file(dir + "/iq_tables.metal") + "\n" +
+            read_file(dir + "/linear.metal"));
+    std::cout << gpu.name() << "\n";
+    for (auto f : formats)
+        check(gpu, f);
+    check_routing(gpu);
+    return 0;
+} catch (const std::exception& e) {
+    std::cerr << e.what() << "\n";
+    return 1;
+}
