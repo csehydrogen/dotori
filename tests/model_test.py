@@ -1,24 +1,27 @@
 """Exercise the real GGUF and Metal graph via the local Chat Completions API."""
 import argparse
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
+from http.client import HTTPConnection
 import json
 import re
 import socket
 import subprocess
+import sys
+import tempfile
 import time
 
 from http_test import HOST, CHAT, chat, request
 
 
 @contextmanager
-def server(args, draft):
+def server(args, draft, stderr=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [args.binary, "serve", "--port", str(port), "--model", args.model]
     if draft:
         command.extend(["--mtp", args.mtp])
-    with subprocess.Popen(command) as process:
+    with subprocess.Popen(command, stderr=stderr) as process:
         try:
             deadline = time.monotonic() + 300
             while time.monotonic() < deadline:
@@ -81,16 +84,57 @@ def exercise(port):
     return answer, second
 
 
+def cancel_prefill(port):
+    headers = {"Content-Type": "application/json"}
+    with closing(HTTPConnection(HOST, port, timeout=300)) as queued:
+        with closing(HTTPConnection(HOST, port, timeout=300)) as active:
+            body = chat(" red" * 2048, stream=True)
+            active.request("POST", CHAT, json.dumps(body), headers)
+            with active.getresponse() as stream:
+                # The role event confirms that the long request owns the generation slot.
+                assert stream.status == 200 and b'"role":"assistant"' in stream.readline()
+                queued.request("POST", CHAT, json.dumps(chat(max_tokens=1)), headers)
+        with queued.getresponse() as response:
+            assert response.status == 200
+            assert json.load(response)["usage"]["completion_tokens"] == 1
+
+
+def check_mtp(output):
+    counts = [(int(accepted), int(tested))
+              for accepted, tested in re.findall(r"\baccepted=(\d+)/(\d+)\b", output)]
+    assert len(counts) == 3, f"expected MTP counters for all three requests, got {counts}"
+    for accepted, tested in counts:
+        assert tested > 0 and 0 <= accepted <= tested, f"invalid MTP counters {accepted}/{tested}"
+    assert any(accepted for accepted, _ in counts), "no MTP proposals accepted"
+    assert any(accepted < tested for accepted, tested in counts), "no MTP proposals rejected"
+
+
+def run_model(args, draft):
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
+        try:
+            with server(args, draft, stderr=log) as port:
+                answers = exercise(port)
+                cancel_prefill(port)
+        finally:
+            log.seek(0)
+            output = log.read()
+            sys.stderr.write(output)
+    # Count processed tokens so this check is independent of GPU speed.
+    cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)
+    assert cancelled and 0 < int(cancelled[1]) < int(cancelled[2]), "prefill ran to completion"
+    if draft:
+        check_mtp(output)
+    return answers
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("model")
     parser.add_argument("--mtp")
     args = parser.parse_args()
-    with server(args, False) as port:
-        expected = exercise(port)
+    expected = run_model(args, False)
     if args.mtp:
-        with server(args, True) as port:
-            actual = exercise(port)
+        actual = run_model(args, True)
         assert actual == expected, "greedy output or token counts changed with MTP"
     print("Model API checks passed")

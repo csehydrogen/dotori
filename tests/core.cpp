@@ -2,6 +2,7 @@
 #include "dotori/gpu.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <fstream>
 #include <iostream>
@@ -394,6 +395,50 @@ void greedy(GPU& g) {
     g.finish();
     if (tokens[0] != UINT32_MAX) throw std::runtime_error("invalid logits became a valid token");
 }
+
+void failed_batch(GPU& g) {
+    Array x(g, 1), abandoned(g, 1), next(g, 1);
+    x[0] = 2;
+    abandoned[0] = next[0] = 0;
+    g.launch("sum_rows2", {1}, 1, {x, x, abandoned});
+    try {
+        g.launch("sum_rows2", {0}, 1, {x, x, abandoned});
+        throw std::runtime_error("invalid grid was accepted");
+    } catch (const std::invalid_argument&) {
+        // The earlier write must be discarded along with the invalid launch.
+    }
+    g.launch("sum_rows2", {1}, 1, {x, x, next});
+    g.finish();
+    check("abandoned write", 0, abandoned[0], 0, 0);
+    check("next write", 0, next[0], 4, 0);
+}
+
+void sampling(GPU& g) {
+    constexpr U vocab = 262144, seed = 1205;
+    Array logits(g, vocab);
+    Array<U> blocks(g, 1024), token(g, 1);
+    std::vector<double> ref(vocab);
+    for (float temperature : {0.5f, 1.5f}) {
+        // Token 37 wins cold and the largest Gumbel draw wins hot, both by over one logit.
+        std::fill_n(logits.data, vocab, 0.f);
+        logits[37] = 10;
+        for (U i = 0; i < vocab; ++i) {
+            U x = seed + i * 747796405u;
+            x = ((x >> ((x >> 28) + 4)) ^ x) * 277803737u;
+            x ^= x >> 22;
+            double u = ((x >> 9) + 0.5) / (1u << 23);
+            double gumbel = -std::log(-std::log(u));
+            ref[i] = logits[i] + temperature * gumbel;
+        }
+        g.launch("sample_logits", {1024}, 256, {logits, Arg(seed, std::bit_cast<U>(temperature))});
+        g.launch("best_block", {1024}, 256, {logits, blocks});
+        g.launch("best_token", {1}, 256, {logits, blocks, token});
+        g.finish();
+        for (U i = 0; i < vocab; ++i)
+            check("sample_logits", i, logits[i], ref[i]);
+        check("sample_token", 0, token[0], std::max_element(ref.begin(), ref.end()) - ref.begin(), 0);
+    }
+}
 } // namespace
 
 int main(int argc, char** argv) try {
@@ -410,6 +455,8 @@ int main(int argc, char** argv) try {
     attention(gpu, 4097);
     head_norm(gpu);
     greedy(gpu);
+    sampling(gpu);
+    failed_batch(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;
 } catch (const std::exception& e) {

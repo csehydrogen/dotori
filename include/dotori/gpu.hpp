@@ -37,7 +37,9 @@ class GPU {
     Buffer allocate(size_t bytes);
     Buffer bind(const void* page_aligned_base, size_t size);
     void* host(Buffer);
+    // A failed launch discards all pending dispatches. Call discard() on failures between launches.
     void launch(const char* op, Grid groups, uint32_t width, std::initializer_list<Arg> args);
+    void discard() noexcept;
     void finish();
     std::string name() const;
 };

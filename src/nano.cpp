@@ -378,6 +378,10 @@ struct Nano::Impl {
         U pos = 0, last = 0, accepted = 0, tested = 0;
         Stats stats{int(length)};
         while (pos < length) {
+            if (pos && !sink({})) {
+                std::cerr << "cancelled prefill=" << pos << "/" << length << '\n';
+                return {int(pos)};
+            }
             U n = std::min(opt.batch, length - pos);
             bool final = pos + n == length;
             advance(std::span(prompt).subspan(pos, n), pos, final ? 1 : 0, r.temperature);
@@ -453,6 +457,12 @@ Nano::Nano(const Options& o) : impl(std::make_unique<Impl>(o)) {
 }
 Nano::~Nano() = default;
 Stats Nano::generate(const Request& r, const Sink& sink) {
-    return impl->generate(r, sink);
+    try {
+        return impl->generate(r, sink);
+    } catch (...) {
+        // Tensor lookup and buffer slicing can also throw between Metal launches.
+        impl->gpu.discard();
+        throw;
+    }
 }
 } // namespace dotori

@@ -59,7 +59,12 @@ GPU::GPU(const std::string& source) : impl(std::make_unique<Impl>()) {
     }
 }
 GPU::~GPU() {
+    discard();
+}
+void GPU::discard() noexcept {
     if (impl->encoder) [impl->encoder endEncoding];
+    impl->encoder = nil;
+    impl->commands = nil;
 }
 std::string GPU::name() const {
     return impl->device.name.UTF8String;
@@ -82,7 +87,7 @@ Buffer GPU::bind(const void* address, size_t n) {
 void* GPU::host(Buffer b) {
     return static_cast<std::byte*>([impl->buffers[b.index] contents]) + b.offset;
 }
-void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_list<Arg> args) {
+void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_list<Arg> args) try {
     auto& g = *impl;
     if (!g.encoder) {
         @autoreleasepool {
@@ -109,6 +114,9 @@ void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_lis
     }
     [g.encoder dispatchThreadgroups:MTLSizeMake(grid.x, grid.y, grid.z)
               threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+} catch (...) {
+    discard();
+    throw;
 }
 void GPU::finish() {
     @autoreleasepool {

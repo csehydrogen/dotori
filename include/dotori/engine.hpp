@@ -20,7 +20,8 @@ struct Stats {
     bool stopped = false;
     int reasoning_tokens = 0;
 };
-// Returning false from the sink cancels generation at the next token boundary.
+// Empty pieces poll for cancellation between prefill batches and during hidden reasoning.
+// Returning false stops generation.
 using Sink = std::function<bool(std::string_view)>;
 using Generate = std::function<Stats(const Request&, const Sink&)>;
 } // namespace dotori
