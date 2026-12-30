@@ -1,0 +1,302 @@
+#include "dotori/http.hpp"
+
+#include <httplib.h>
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <ctime>
+#include <deque>
+#include <initializer_list>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <strings.h>
+#include <utility>
+
+namespace dotori {
+namespace {
+using Json = nlohmann::json;
+using HttpRequest = httplib::Request;
+using Response = httplib::Response;
+constexpr auto model = "dotori";
+
+std::string encode(const Json& value) {
+    // A token limit can cut off a byte-fallback character.
+    return value.dump(-1, ' ', false, Json::error_handler_t::replace);
+}
+
+void reply(Response& res, int status, const Json& body) {
+    res.status = status;
+    res.set_content(encode(body), "application/json");
+}
+
+Json error(const std::string& message, const char* type = "invalid_request_error") {
+    return {{"error", {{"type", type}, {"message", message}, {"param", nullptr}, {"code", nullptr}}}};
+}
+
+struct Chat {
+    Request request;
+    bool stream = false;
+    bool include_usage = false;
+};
+
+void require(bool condition, const char* message) {
+    if (!condition) throw std::invalid_argument(message);
+}
+
+void check_fields(const Json& obj, std::initializer_list<std::string_view> allowed) {
+    require(obj.is_object(), "Expected a JSON object.");
+    for (const auto& item : obj.items()) {
+        if (std::find(allowed.begin(), allowed.end(), item.key()) == allowed.end()) {
+            throw std::invalid_argument("Unsupported field: " + item.key().substr(0, 80));
+        }
+    }
+}
+
+Chat parse_chat(const std::string& body) {
+    require(body.find('\0') == std::string::npos, "Invalid JSON.");
+    const auto j = Json::parse(body, [](int depth, Json::parse_event_t, Json&) {
+        require(depth <= 10, "JSON is nested too deeply.");
+        return true;
+    });
+    check_fields(j, {"model", "messages", "max_tokens", "max_completion_tokens", "temperature",
+                     "reasoning_effort", "stream", "stream_options"});
+    require(j.contains("model") && j["model"] == model, "Expected model 'dotori'.");
+    require(j.contains("messages") && j["messages"].is_array() && !j["messages"].empty(),
+            "Expected a nonempty messages array.");
+    Chat chat;
+    auto& request = chat.request;
+    for (const auto& msg : j["messages"]) {
+        check_fields(msg, {"role", "content"});
+        require(msg.contains("role") && msg.contains("content") && msg["content"].is_string(),
+                "Each message requires a role and text content.");
+        const auto& role = msg["role"];
+        require(role == "system" || role == "user" || role == "assistant",
+                "Supported roles are system, user and assistant.");
+        request.messages.push_back({role.get<std::string>(), msg["content"].get<std::string>()});
+    }
+    require(!(j.contains("max_tokens") && j.contains("max_completion_tokens")),
+            "Specify only one token limit.");
+    for (const char* key : {"max_tokens", "max_completion_tokens"}) {
+        if (!j.contains(key)) continue;
+        const auto& limit = j[key];
+        require(limit.is_number_unsigned() && limit.get<std::uint64_t>() >= 1 &&
+                    limit.get<std::uint64_t>() <= 32768,
+                "Token limit must be an integer from 1 to 32768.");
+        request.max_tokens = limit.get<int>();
+    }
+    if (j.contains("temperature")) {
+        const auto& t = j["temperature"];
+        require(t.is_number() && t >= 0 && t <= 2, "Temperature must be between 0 and 2.");
+        request.temperature = t.get<float>();
+    }
+    if (j.contains("reasoning_effort")) {
+        const auto& effort = j["reasoning_effort"];
+        require(effort == "low" || effort == "high" || effort == "max",
+                "reasoning_effort must be low, high or max.");
+        request.reasoning_effort = effort.get<std::string>();
+    }
+    chat.stream = j.value("stream", false);
+    if (j.contains("stream_options")) {
+        require(chat.stream, "stream_options requires stream=true.");
+        check_fields(j["stream_options"], {"include_usage"});
+        chat.include_usage = j["stream_options"].value("include_usage", false);
+    }
+    return chat;
+}
+
+// The first ticket owns the model. A streaming response holds its ticket even
+// after the route handler returns, until the body finishes or the peer leaves.
+struct Queue {
+    struct Ticket;
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::deque<Ticket*> tickets;
+
+    struct Ticket {
+        Queue& queue;
+        bool admitted;
+
+        explicit Ticket(Queue& q) : queue(q) {
+            std::lock_guard lock(q.mutex);
+            admitted = q.tickets.size() < 3; // one running, two waiting
+            if (admitted) q.tickets.push_back(this);
+        }
+        Ticket(const Ticket&) = delete;
+        Ticket& operator=(const Ticket&) = delete;
+
+        bool wait(const HttpRequest& req) {
+            std::unique_lock lock(queue.mutex);
+            while (!req.is_connection_closed()) {
+                if (queue.tickets.front() == this) return true;
+                queue.changed.wait_for(lock, std::chrono::milliseconds(50));
+            }
+            return false;
+        }
+
+        ~Ticket() {
+            if (!admitted) return;
+            std::lock_guard lock(queue.mutex);
+            std::erase(queue.tickets, this);
+            queue.changed.notify_all();
+        }
+    };
+};
+
+Json usage(const Stats& stats) {
+    Json result = {{"prompt_tokens", stats.prompt_tokens},
+                   {"completion_tokens", stats.completion_tokens},
+                   {"total_tokens", stats.prompt_tokens + stats.completion_tokens}};
+    if (stats.reasoning_tokens)
+        result["completion_tokens_details"] = {{"reasoning_tokens", stats.reasoning_tokens}};
+    return result;
+}
+
+Json envelope(bool stream) {
+    static std::atomic<std::uint64_t> next{0};
+    const auto now = std::time(nullptr);
+    return {{"id", "chatcmpl-" + std::to_string(now) + "-" + std::to_string(++next)},
+            {"created", now},
+            {"model", model},
+            {"object", stream ? "chat.completion.chunk" : "chat.completion"}};
+}
+
+void complete(const HttpRequest& req, Response& res, const Request& request, const Generate& generate) {
+    auto result = envelope(false);
+    std::string text;
+    auto stats = generate(request, [&](std::string_view piece) {
+        if (req.is_connection_closed()) return false;
+        text.append(piece);
+        return true;
+    });
+    Json message = {{"role", "assistant"}, {"content", std::move(text)}};
+    result["choices"] = Json::array({{{"index", 0},
+                                      {"message", std::move(message)},
+                                      {"finish_reason", stats.stopped ? "stop" : "length"}}});
+    result["usage"] = usage(stats);
+    reply(res, 200, result);
+}
+
+// Keep a partial code point until the next token. Malformed sequences and
+// truncated output at end-of-stream are handled by encode().
+std::size_t complete_prefix(std::string_view text) {
+    std::size_t pos = text.size();
+    while (pos && text.size() - pos < 4) {
+        const auto c = static_cast<unsigned char>(text[--pos]);
+        if ((c & 0xc0) == 0x80) continue;
+        const unsigned width = c < 0xc2 ? 1 : c < 0xe0 ? 2 : c < 0xf0 ? 3 : c < 0xf5 ? 4 : 1;
+        if (text.size() - pos < width) return pos;
+        break;
+    }
+    return text.size();
+}
+
+bool send(httplib::DataSink& out, const std::string& payload) {
+    const std::string frame = "data: " + payload + "\n\n";
+    return out.write(frame.data(), frame.size());
+}
+
+bool stream_chat(httplib::DataSink& out, const Chat& chat, const Generate& generate) {
+    auto packet = envelope(true);
+    if (chat.include_usage) packet["usage"] = nullptr;
+    auto chunk = [&](Json delta, Json finish = nullptr) {
+        packet["choices"] =
+            Json::array({{{"index", 0}, {"delta", std::move(delta)}, {"finish_reason", std::move(finish)}}});
+        return send(out, encode(packet));
+    };
+
+    if (!chunk({{"role", "assistant"}, {"content", ""}})) return false;
+    std::string pending;
+    try {
+        auto stats = generate(chat.request, [&](std::string_view piece) {
+            if (!out.is_writable()) return false;
+            pending.append(piece);
+            auto count = complete_prefix(pending);
+            if (!count) return true;
+            bool ok = chunk({{"content", pending.substr(0, count)}});
+            pending.erase(0, count);
+            return ok;
+        });
+        if (!out.is_writable()) return false;
+        if (!pending.empty() && !chunk({{"content", pending}})) return false;
+        if (!chunk(Json::object(), stats.stopped ? "stop" : "length")) return false;
+        if (chat.include_usage) {
+            packet["choices"] = Json::array();
+            packet["usage"] = usage(stats);
+            if (!send(out, encode(packet))) return false;
+        }
+    } catch (const std::invalid_argument& e) {
+        // HTTP headers have already been sent. Signal generation errors in-band.
+        if (!send(out, encode(error(e.what())))) return false;
+    } catch (...) {
+        if (!send(out, encode(error("Generation failed.", "server_error")))) return false;
+    }
+    if (!send(out, "[DONE]")) return false;
+    out.done();
+    return true;
+}
+} // namespace
+
+void serve(int port, Generate generate) {
+    require(port > 0 && port <= 65535, "Port must be between 1 and 65535.");
+    require(static_cast<bool>(generate), "Missing generation engine.");
+    Queue queue;
+    httplib::Server server;
+    server.new_task_queue = [] { return new httplib::ThreadPool(6, 6, 16); };
+    server.set_payload_max_length(1 << 20);
+    server.set_read_timeout(10);
+    server.set_write_timeout(10);
+    server.set_tcp_nodelay(true);
+    server.set_socket_options(
+        [](socket_t socket) { httplib::set_socket_opt(socket, SOL_SOCKET, SO_REUSEADDR, 1); });
+    server.set_error_handler([](const HttpRequest&, Response& res) {
+        if (res.body.empty()) reply(res, res.status, error(httplib::status_message(res.status)));
+    });
+    server.Get("/health", [](const HttpRequest&, Response& res) { reply(res, 200, {{"status", "ok"}}); });
+    server.Get("/v1/models", [created = std::time(nullptr)](const HttpRequest&, Response& res) {
+        Json item = {{"id", model}, {"object", "model"}, {"created", created}, {"owned_by", "local"}};
+        reply(res, 200, {{"object", "list"}, {"data", Json::array({item})}});
+    });
+    server.Post("/v1/chat/completions", [&](const HttpRequest& req, Response& res) {
+        auto type = req.get_header_value("Content-Type");
+        type = type.substr(0, type.find(';'));
+        type.erase(type.find_last_not_of(" \t") + 1);
+        if (strcasecmp(type.c_str(), "application/json") != 0) {
+            reply(res, 415, error("Expected Content-Type application/json."));
+            return;
+        }
+        try {
+            auto chat = parse_chat(req.body);
+            auto ticket = std::make_shared<Queue::Ticket>(queue);
+            if (!ticket->admitted) {
+                res.set_header("Retry-After", "1");
+                reply(res, 429, error("Generation queue is full.", "rate_limit_error"));
+                return;
+            }
+            if (!ticket->wait(req)) return;
+            if (!chat.stream) {
+                complete(req, res, chat.request, generate);
+                return;
+            }
+            res.set_header("Cache-Control", "no-cache");
+            res.set_chunked_content_provider("text/event-stream", [ticket, chat = std::move(chat), &generate](
+                                                                      size_t, httplib::DataSink& out) {
+                return stream_chat(out, chat, generate);
+            });
+        } catch (const std::invalid_argument& e) {
+            reply(res, 400, error(e.what()));
+        } catch (const Json::exception&) {
+            reply(res, 400, error("Invalid JSON or field type."));
+        } catch (...) {
+            reply(res, 500, error("Generation failed.", "server_error"));
+        }
+    });
+    if (!server.listen("127.0.0.1", port)) {
+        throw std::runtime_error("Could not listen on 127.0.0.1:" + std::to_string(port));
+    }
+}
+} // namespace dotori

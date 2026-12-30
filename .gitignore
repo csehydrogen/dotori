@@ -1,0 +1,12 @@
+build/
+.deps/
+*.gguf
+*.part
+*.partial
+*.safetensors
+*.log
+*.metallib
+*.air
+.DS_Store
+__pycache__/
+models/

@@ -1,0 +1,445 @@
+// Dense and routed projections over row-major GGUF blocks.
+// Load iq_tables.metal before this file. All dispatches use 128 threads.
+// P = (columns, rows, tokens, GGUF type), E = (routes per token or 0, input routed).
+// Rows in the packed bank are [expert][output][input]. Only temporaries are expanded.
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+
+namespace dotlinear {
+
+enum Format : uint {
+    F32=0, F16=1, Q8=8, Q4K=12, IQ2XXS=16, IQ3XXS=18,
+    IQ3S=21, IQ2S=22, IQ4XS=23, BF16=30, MXFP4=39
+};
+
+inline uint stride(uint cols, uint format) {
+    switch (format) {
+        case F32: return cols * 4;
+        case F16: case BF16: return cols * 2;
+        case Q8: return (cols / 32) * 34;
+        case MXFP4: return (cols / 32) * 17;
+        case Q4K: return (cols / 256) * 144;
+        case IQ2XXS: return (cols / 256) * 66;
+        case IQ3XXS: return (cols / 256) * 98;
+        case IQ3S: return (cols / 256) * 110;
+        case IQ2S: return (cols / 256) * 82;
+        case IQ4XS: return (cols / 256) * 136;
+        default: return 0;
+    }
+}
+
+inline uint read16(device const uchar *p) {
+    return uint(*reinterpret_cast<device const ushort *>(p));
+}
+inline float scale16(device const uchar *p) {
+    return float(*reinterpret_cast<device const half *>(p));
+}
+
+struct Octet { float4 lo, hi; };
+
+inline Octet signed_values(uchar4 lo, uchar4 hi, uint sign, float scale) {
+    const uint4 masks(1u, 2u, 4u, 8u);
+    return {
+        select(float4(lo), -float4(lo), (masks & sign) != 0u) * scale,
+        select(float4(hi), -float4(hi), ((masks << 4u) & sign) != 0u) * scale
+    };
+}
+
+inline Octet two_bit(ulong code, uint sign, float scale) {
+    return signed_values(as_type<uchar4>(uint(code)), as_type<uchar4>(uint(code >> 32u)), sign, scale);
+}
+
+inline float4 levels(uchar4 v) {
+    return float4(dotori_kvalues_iq4nl[v.x], dotori_kvalues_iq4nl[v.y],
+                  dotori_kvalues_iq4nl[v.z], dotori_kvalues_iq4nl[v.w]);
+}
+
+constant float e2m1[16] = {0, .5f, 1, 1.5f, 2, 3, 4, 6, 0, -.5f, -1, -1.5f, -2, -3, -4, -6};
+inline float4 minifloat(uchar4 v) {
+    return float4(e2m1[v.x], e2m1[v.y], e2m1[v.z], e2m1[v.w]);
+}
+
+// Decode eight contiguous coefficients. The lane index in an IQ superblock
+// selects a 32-value group and an 8-value part of that group.
+inline Octet unpack(device const uchar *row, uint col, uint cols, uint format) {
+    if (format == F32 || format == BF16 || format == F16) {
+        Octet result = {float4(0), float4(0)};
+        if (col + 8 <= cols && (cols & 7u) == 0) {
+            if (format == F32) {
+                device const float4 *p = reinterpret_cast<device const float4 *>(row) + col / 4;
+                return {p[0], p[1]};
+            }
+            if (format == BF16) {
+                device const ushort4 *p = reinterpret_cast<device const ushort4 *>(row) + col / 4;
+                return {as_type<float4>(uint4(p[0]) << 16u), as_type<float4>(uint4(p[1]) << 16u)};
+            }
+            device const half4 *p = reinterpret_cast<device const half4 *>(row) + col / 4;
+            return {float4(p[0]), float4(p[1])};
+        }
+        // Tiny projections can have unaligned row lengths.
+        for (uint j = 0; j < 8 && col + j < cols; ++j) {
+            const uint c = col + j;
+            const float w = format == F32 ? reinterpret_cast<device const float *>(row)[c] :
+                (format == F16 ? scale16(row + 2*c) : as_type<float>(read16(row + 2*c) << 16));
+            if (j < 4) result.lo[j] = w; else result.hi[j-4] = w;
+        }
+        return result;
+    }
+    if (format == Q8) {
+        device const uchar *p = row + (col / 32) * 34;
+        const float d = scale16(p);
+        device const packed_char4 *a = reinterpret_cast<device const packed_char4 *>(p + 2 + (col & 31u));
+        return {d * float4(char4(a[0])), d * float4(char4(a[1]))};
+    }
+    if (format == MXFP4) {
+        device const uchar *p = row + (col / 32) * 17;
+        const float d = as_type<float>(p[0] ? uint(p[0]) << 23 : 0x00400000u);
+        device const packed_uchar4 *a = reinterpret_cast<device const packed_uchar4 *>(p + 1 + (col & 15u));
+        const uchar shift = uchar((col & 16) / 4);
+        return {d * minifloat((uchar4(a[0]) >> shift) & uchar(15)),
+                d * minifloat((uchar4(a[1]) >> shift) & uchar(15))};
+    }
+    const uint block = col / 256;
+    const uint lane = (col & 255u) / 8;
+    const uint group = lane / 4;
+    const uint part = lane & 3u;
+    if (format == IQ3S) {
+        device const uchar *p = row + block * 110;
+        const uint hi = p[66 + group] >> (2 * part);
+        const uint a = p[2 + 2*lane] | ((hi & 1) << 8);
+        const uint b = p[3 + 2*lane] | ((hi & 2) << 7);
+        const uint factor = (p[106 + group/2] >> (4 * (group & 1))) & 15;
+        return signed_values(as_type<uchar4>(dotori_iq3s_grid[a]),
+                             as_type<uchar4>(dotori_iq3s_grid[b]),
+                             p[74 + lane], scale16(p) * float(2*factor + 1));
+    }
+    if (format == IQ3XXS || format == IQ2XXS) {
+        const bool three = format == IQ3XXS;
+        device const uchar *p = row + block * (three ? 98 : 66);
+        device const uchar *meta = p + (three ? 66 + group * 4 : 6 + group * 8);
+        const uint bits = read16(meta) | (read16(meta + 2) << 16);
+        const uint seven = (bits >> (7 * part)) & 127;
+        // 7 explicit signs plus the even parity bit.
+        const uint signs = seven | ((popcount(seven) & 1u) << 7u);
+        const float d = scale16(p) * float(1 + 2*(bits >> 28));
+        if (three) {
+            return signed_values(as_type<uchar4>(dotori_iq3xxs_grid[p[2 + lane*2]]),
+                                 as_type<uchar4>(dotori_iq3xxs_grid[p[3 + lane*2]]),
+                                 signs, d * 0.25f);
+        }
+        return two_bit(dotori_iq2xxs_grid[p[2 + group*8 + part]], signs, d * 0.125f);
+    }
+    if (format == IQ2S) {
+        device const uchar *p = row + block * 82;
+        const uint code = p[2 + lane] | (((p[66 + group] >> (2 * part)) & 3) << 8);
+        const uint factor = (p[74 + group] >> (4 * (part / 2))) & 15;
+        return two_bit(dotori_iq2s_grid[code], p[34 + lane],
+                       scale16(p) * (float(factor) + 0.5f) * 0.25f);
+    }
+    if (format == IQ4XS) {
+        device const uchar *p = row + block * 136;
+        const int low = (p[4 + group/2] >> (4 * (group & 1))) & 15;
+        const int high = (read16(p + 2) >> (2 * group)) & 3;
+        const float d = scale16(p) * float(low + 16*high - 32);
+        device const uchar4 *a = reinterpret_cast<device const uchar4 *>(p + 8 + group*16 + (part & 1)*8);
+        const uchar shift = uchar((part / 2) * 4);
+        return {d * levels((a[0] >> shift) & uchar(15)), d * levels((a[1] >> shift) & uchar(15))};
+    }
+    if (format == Q4K) {
+        device const uchar *p = row + block * 144;
+        device const uchar *s = p + 4;
+        const uint f = group < 4 ? s[group] & 63 :
+            (s[group + 4] & 15) | ((s[group-4] >> 6) << 4);
+        const uint z = group < 4 ? s[group + 4] & 63 :
+            (s[group + 4] >> 4) | ((s[group] >> 6) << 4);
+        const float d = scale16(p) * f;
+        const float offset = scale16(p + 2) * z;
+        device const uchar4 *a = reinterpret_cast<device const uchar4 *>(p + 16 + (group/2)*32 + part*8);
+        const uchar shift = uchar((group & 1) * 4);
+        return {float4((a[0] >> shift) & uchar(15)) * d - offset,
+                float4((a[1] >> shift) & uchar(15)) * d - offset};
+    }
+    return {float4(0), float4(0)};
+}
+
+inline Octet read_input(device const float *x, uint col, uint cols) {
+    if ((cols & 7u) == 0) {
+        device const float4 *p = reinterpret_cast<device const float4 *>(x + col);
+        return {p[0], p[1]};
+    }
+    Octet y = {float4(0), float4(0)};
+    for (uint k = 0; k < 8 && col + k < cols; k++) {
+        if (k < 4) y.lo[k] = x[col+k]; else y.hi[k-4] = x[col+k];
+    }
+    return y;
+}
+
+// Select the packed format before the K loop so the compiler specializes
+// the byte access pattern for every lane.
+template <Format F>
+inline float partial_dot(device const uchar *w, device const float *x, uint cols, uint lane) {
+    float acc = 0;
+    for (uint k = lane * 8; k < cols; k += 256) {
+        Octet v = unpack(w, k, cols, uint(F));
+        Octet a = read_input(x, k, cols);
+        acc += dot(v.lo, a.lo) + dot(v.hi, a.hi);
+    }
+    return acc;
+}
+
+inline void project_row(device const uchar *w, device const float *x, device float *y,
+                        uint4 p, uint2 e, uint flat, uint expert, uint row, uint lane) {
+    const uint cols = p.x;
+    const uint token = e.y == 0 ? flat / max(1u, e.x) : flat;
+    const ulong weight_offset = (ulong(expert) * p.y + row) * stride(cols, p.w);
+    w += weight_offset;
+    x += ulong(token) * cols;
+    float acc = 0;
+    switch (p.w) {
+        case F32: acc = partial_dot<F32>(w, x, cols, lane); break;
+        case F16: acc = partial_dot<F16>(w, x, cols, lane); break;
+        case BF16: acc = partial_dot<BF16>(w, x, cols, lane); break;
+        case Q8: acc = partial_dot<Q8>(w, x, cols, lane); break;
+        case MXFP4: acc = partial_dot<MXFP4>(w, x, cols, lane); break;
+        case Q4K: acc = partial_dot<Q4K>(w, x, cols, lane); break;
+        case IQ3S: acc = partial_dot<IQ3S>(w, x, cols, lane); break;
+        case IQ3XXS: acc = partial_dot<IQ3XXS>(w, x, cols, lane); break;
+        case IQ2S: acc = partial_dot<IQ2S>(w, x, cols, lane); break;
+        case IQ2XXS: acc = partial_dot<IQ2XXS>(w, x, cols, lane); break;
+        case IQ4XS: acc = partial_dot<IQ4XS>(w, x, cols, lane); break;
+    }
+    float product = simd_sum(acc);
+    if (lane == 0) y[ulong(flat)*p.y + row] = product;
+}
+
+} // namespace dotlinear
+
+kernel void dotori_embed(device const uchar *w [[buffer(0)]], device const uint *ids [[buffer(1)]],
+                         device float *out [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                         uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    uint col = (g.x*128 + tid) * 8;
+    if (col >= p.x || g.y >= p.z) return;
+    const uint id = ids[g.y];
+    if (id >= p.y) return;
+    auto v = dotlinear::unpack(w + ulong(id)*dotlinear::stride(p.x, p.w), col, p.x, p.w);
+    out += ulong(g.y)*p.x + col;
+    for (uint i = 0; i < 8 && col+i < p.x; ++i) out[i] = i < 4 ? v.lo[i] : v.hi[i-4];
+}
+
+kernel void dotori_gemv(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                        device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                        device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
+                        uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    uint row = g.x*4 + simd;
+    if (row >= p.y || g.z >= p.z) return;
+    const uint flat = g.z * max(e.x, 1u) + g.y;
+    dotlinear::project_row(w, x, y, p, e, flat, e.x ? ids[flat] : 0, row, lane);
+}
+
+// Specialized GEMV for quantized rows with K divisible by 256 and rows divisible by R.
+// Dispatch ceil(rows/(4*R)) x max(routes,1) x tokens/T, 128 threads.
+// R consecutive rows share each activation load. For T=2, the two dense
+// input vectors also share the same decoded coefficients. Routed calls
+// always use T=1 so independent token-specific expert IDs are preserved.
+namespace dotlinear {
+template <Format F, uint R, uint T>
+inline void decode_rows(device const uchar *w, device const float4 *x, device float *y,
+                        uint4 p, uint2 e, uint3 g, uint expert, uint row, uint lane) {
+    uint step = stride(p.x, F);
+    uint flat = g.z * max(e.x, 1u) + g.y;
+    w += (ulong(expert) * p.y + row) * step;
+    x += (e.y ? flat : g.z) * (p.x / 4);
+    y += flat * p.y + row;
+    float acc[R][T] = {};
+    for (uint k = lane*8; k < p.x; k += 256) {
+        Octet a[T];
+        for (uint j = 0; j < T; j++) {
+            uint src = (k + p.x*j) / 4;
+            a[j] = {x[src], x[src+1]};
+        }
+        for (uint r = 0; r < R; r++) {
+            auto b = unpack(w + step*r, k, p.x, F);
+            for (uint j = 0; j < T; j++)
+                acc[r][j] += dot(a[j].lo, b.lo) + dot(a[j].hi, b.hi);
+        }
+    }
+    for (uint r = 0; r < R; r++)
+        for (uint j = 0; j < T; j++) {
+            float value = simd_sum(acc[r][j]);
+            if (!lane) y[r + p.y*j] = value;
+        }
+}
+}
+template <uint R, uint T>
+kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                        device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                        device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
+                        uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    using namespace dotlinear;
+    uint row = (g.x*4 + simd) * R;
+    if (row >= p.y) return;
+    uint id = e.x ? ids[g.z*e.x + g.y] : 0;
+    switch (p.w) {
+        case IQ3S: decode_rows<IQ3S,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case IQ3XXS: decode_rows<IQ3XXS,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case IQ4XS: decode_rows<IQ4XS,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case Q4K: decode_rows<Q4K,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case MXFP4: decode_rows<MXFP4,R,T>(w,x,y,p,e,g,id,row,lane); break;
+    }
+}
+template [[host_name("dotori_decode21")]] kernel decltype(proj_decode<2,1>) proj_decode<2,1>;
+template [[host_name("dotori_decode22")]] kernel decltype(proj_decode<2,2>) proj_decode<2,2>;
+template [[host_name("dotori_decode41")]] kernel decltype(proj_decode<4,1>) proj_decode<4,1>;
+template [[host_name("dotori_decode42")]] kernel decltype(proj_decode<4,2>) proj_decode<4,2>;
+
+// Each record in the transient routing map holds the expert number, the
+// number of rows, and up to 16 original token-route indices. Assignment
+// order is intentionally unspecified. The final store restores caller order.
+// Dispatch one group of 128 threads. Scratch (uint32 words):
+// 1 + 18 * min(assignments, 512 + ceil(assignments / 16)).
+kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
+                                device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
+                                device uint *map [[buffer(6)]], uint t [[thread_index_in_threadgroup]]) {
+    threadgroup atomic_uint counts[512];
+    threadgroup uint start[512];
+    threadgroup atomic_uint tiles;
+    const uint n = p.z * e.x;
+    for (uint i = t; i < 512; i += 128) atomic_store_explicit(counts+i, 0u, memory_order_relaxed);
+    if (t == 0) atomic_store_explicit(&tiles, 0u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint i = t; i < n; i += 128)
+        atomic_fetch_add_explicit(counts + ids[i], 1u, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint id = t; id < 512; id += 128) {
+        uint m = atomic_load_explicit(counts + id, memory_order_relaxed);
+        if (m == 0) continue;
+        uint first = atomic_fetch_add_explicit(&tiles, (m + 15) / 16, memory_order_relaxed);
+        start[id] = first;
+        for (uint j = 0; j < m; j += 16) {
+            uint offset = 1 + (first + j / 16) * 18;
+            map[offset] = id;
+            map[offset + 1] = min(m - j, 16u);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t == 0) map[0] = atomic_load_explicit(&tiles, memory_order_relaxed);
+    for (uint i = t; i < n; i += 128) {
+        uint id = ids[i];
+        uint j = atomic_fetch_sub_explicit(counts + id, 1u, memory_order_relaxed) - 1;
+        map[3 + (start[id] + j / 16) * 18 + j % 16] = i;
+    }
+}
+
+namespace dotlinear {
+
+// One tile contains 16 input vectors and 32 output channels. The group
+// cooperatively decodes 32 coefficients per channel in each K step.
+// Dense and grouped paths share the same math and packed weight layout.
+template <typename T>
+inline void matmul(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
+                   uint expert, uint row, uint first, uint n, device const uint *scatter, uint tid,
+                   threadgroup float *arena) {
+    using namespace mpp::tensor_ops;
+    threadgroup T *weights = reinterpret_cast<threadgroup T *>(arena);
+    threadgroup T *inputs = weights + 1024;
+    threadgroup float *outputs = arena + 1536;
+    const uint r = tid / 4;
+    const uint part = 8 * (tid % 4);
+    const uint step = stride(p.x, p.w);
+    const uint origin = (r < n) ? (e.x ? scatter[r] : first + r) : 0;
+    const uint vec = e.y ? origin : (origin / max(e.x, 1u));
+    const ulong offset = (ulong(expert)*p.y + row + r)*step;
+
+    auto a = tensor(inputs, dextents<int,2>(32,16));
+    auto b = tensor(weights, dextents<int,2>(32,32));
+    auto c = tensor(outputs, dextents<int,2>(32,16));
+    constexpr auto problem = matmul2d_descriptor(16,32,32,false,true,false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<problem, execution_simdgroups<4>> op;
+    auto partial = op.get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    for (uint step_k = 0; step_k < p.x; step_k += 32) {
+        uint col = step_k + part;
+        Octet v = {float4(0), float4(0)};
+        if (row + r < p.y && col < p.x) v = unpack(w + offset, col, p.x, p.w);
+        uint dst = tid*8;
+        for (uint j = 0; j < 4; ++j) {
+            weights[dst+j] = T(v.lo[j]);
+            weights[dst+4+j] = T(v.hi[j]);
+        }
+        if (r < 16) {
+            Octet q = {float4(0), float4(0)};
+            if (r < n && col < p.x) q = read_input(x + ulong(vec)*p.x, col, p.x);
+            for (uint j = 0; j < 4; ++j) {
+                inputs[dst+j] = T(q.lo[j]);
+                inputs[dst+4+j] = T(q.hi[j]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(a, b, partial);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    partial.store(c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const uint channel = row + tid % 32;
+    for (uint r_out = tid / 32; r_out < n; r_out += 4) {
+        const uint slot = e.x ? scatter[r_out] : first + r_out;
+        if (channel < p.y) y[ulong(slot)*p.y + channel] = outputs[r_out*32 + tid%32];
+    }
+}
+
+inline void panel(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
+                  uint expert, uint row, uint first, uint n, device const uint *scatter, uint tid,
+                  threadgroup float *arena) {
+    if (p.w == F32 || p.w == BF16 || p.w == Q4K)
+        matmul<float>(w, x, y, p, e, expert, row, first, n, scatter, tid, arena);
+    else
+        matmul<half>(w, x, y, p, e, expert, row, first, n, scatter, tid, arena);
+}
+
+} // namespace dotlinear
+
+// Grid shape (ceil(rows / 32), ceil(tokens / 16), max(routes, 1)).
+// If the caller skips grouping, routed rows can involve different experts.
+kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                        device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                        device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
+                        uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    threadgroup float arena[2048];
+    const uint row = g.x * 32;
+    const uint first = g.y * 16;
+    if (row >= p.y || first >= p.z) return;
+    const uint n = min(16u, p.z - first);
+    if (e.x) {
+        for (uint i = 0; i < n; i++) {
+            uint flat = (first + i)*e.x + g.z;
+            for (uint j = tid / 32; j < 32 && row+j < p.y; j += 4)
+                dotlinear::project_row(w, x, y, p, e, flat, ids[flat], row+j, tid%32);
+        }
+        return;
+    }
+    dotlinear::panel(w, x, y, p, e, 0, row, first, n, ids, tid, arena);
+}
+
+// Grid shape (ceil(rows / 32), routing map tile capacity, 1).
+kernel void dotori_gemm_routed(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                               constant uint2 &e [[buffer(5)]], device const uint *map [[buffer(6)]],
+                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= map[0]) return;
+    threadgroup float arena[2048];
+    device const uint *tile = map + 1 + 18*g.y;
+    const uint row = 32*g.x;
+    // Each expert has consecutive tiles. All its rows must use the same
+    // precision, even when atomic scatter leaves a one-row tail at 16k+1.
+    // Only an expert with exactly one assignment can use the vector path.
+    if (tile[1] == 1 && (g.y == 0 || map[1 + 18 * (g.y - 1)] != tile[0])) {
+        for (uint j = tid / 32; j < 32 && row+j < p.y; j += 4)
+            dotlinear::project_row(w, x, y, p, e, tile[2], tile[0], row+j, tid%32);
+        return;
+    }
+    dotlinear::panel(w, x, y, p, e, tile[0], row, 0, tile[1], tile+2, tid, arena);
+}

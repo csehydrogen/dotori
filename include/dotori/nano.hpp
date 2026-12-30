@@ -1,0 +1,23 @@
+#pragma once
+#include "dotori/engine.hpp"
+#include <memory>
+
+namespace dotori {
+struct Options {
+    std::string model, mtp;
+    std::string kernels = "kernels";
+    unsigned context = 8192;
+    unsigned batch = 32;
+};
+
+// One sequence at a time. The server serializes calls before entering generate.
+class Nano {
+    struct Impl;
+    std::unique_ptr<Impl> impl;
+
+  public:
+    explicit Nano(const Options&);
+    ~Nano();
+    Stats generate(const Request&, const Sink&);
+};
+} // namespace dotori
