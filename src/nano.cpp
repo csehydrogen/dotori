@@ -1,6 +1,7 @@
 #include "dotori/nano.hpp"
 #include "dotori/gguf.hpp"
 #include "dotori/gpu.hpp"
+#include "dotori/linear.hpp"
 #include "dotori/tokenizer.hpp"
 #include <algorithm>
 #include <bit>
@@ -194,7 +195,8 @@ struct Nano::Impl {
             throw std::logic_error("projection scratch buffer too small");
         Arg p(w.cols, w.rows, n, w.type), e(r, per_expert);
         if (n < (r ? 32u : 8u)) {
-            gpu.launch("dotori_gemv", {div_up(w.rows, 4), std::max(1u, r), n}, 128, {w.data, x, y, p, id, e});
+            auto dispatch = vector_projection(w.cols, w.rows, n, w.type, r);
+            gpu.launch(dispatch.kernel, dispatch.groups, 128, {w.data, x, y, p, id, e});
         } else if (r) {
             if (!per_expert) gpu.launch("dotori_group_routes", {1}, 128, {id, id, id, p, id, e, grouped});
             gpu.launch("dotori_gemm_routed", {div_up(w.rows, 32), tile_cap(n)}, 128,

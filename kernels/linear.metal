@@ -239,6 +239,63 @@ kernel void dotori_gemv(device const uchar *w [[buffer(0)]], device const float 
     dotlinear::project_row(w, x, y, p, e, flat, e.x ? ids[flat] : 0, row, lane);
 }
 
+// Specialized GEMV for quantized rows with K divisible by 256 and rows divisible by R.
+// Dispatch ceil(rows/(4*R)) x max(routes,1) x tokens/T, 128 threads.
+// R consecutive rows share each activation load. For T=2, the two dense
+// input vectors also share the same decoded coefficients. Routed calls
+// always use T=1 so independent token-specific expert IDs are preserved.
+namespace dotlinear {
+template <Format F, uint R, uint T>
+inline void decode_rows(device const uchar *w, device const float4 *x, device float *y,
+                        uint4 p, uint2 e, uint3 g, uint expert, uint row, uint lane) {
+    uint step = stride(p.x, F);
+    uint flat = g.z * max(e.x, 1u) + g.y;
+    w += (ulong(expert) * p.y + row) * step;
+    x += (e.y ? flat : g.z) * (p.x / 4);
+    y += flat * p.y + row;
+    float acc[R][T] = {};
+    for (uint k = lane*8; k < p.x; k += 256) {
+        Octet a[T];
+        for (uint j = 0; j < T; j++) {
+            uint src = (k + p.x*j) / 4;
+            a[j] = {x[src], x[src+1]};
+        }
+        for (uint r = 0; r < R; r++) {
+            auto b = unpack(w + step*r, k, p.x, F);
+            for (uint j = 0; j < T; j++)
+                acc[r][j] += dot(a[j].lo, b.lo) + dot(a[j].hi, b.hi);
+        }
+    }
+    for (uint r = 0; r < R; r++)
+        for (uint j = 0; j < T; j++) {
+            float value = simd_sum(acc[r][j]);
+            if (!lane) y[r + p.y*j] = value;
+        }
+}
+}
+template <uint R, uint T>
+kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                        device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                        device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
+                        uint3 g [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                        uint simd [[simdgroup_index_in_threadgroup]]) {
+    using namespace dotlinear;
+    uint row = (g.x*4 + simd) * R;
+    if (row >= p.y) return;
+    uint id = e.x ? ids[g.z*e.x + g.y] : 0;
+    switch (p.w) {
+        case IQ3S: decode_rows<IQ3S,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case IQ3XXS: decode_rows<IQ3XXS,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case IQ4XS: decode_rows<IQ4XS,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case Q4K: decode_rows<Q4K,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case MXFP4: decode_rows<MXFP4,R,T>(w,x,y,p,e,g,id,row,lane); break;
+    }
+}
+template [[host_name("dotori_decode21")]] kernel decltype(proj_decode<2,1>) proj_decode<2,1>;
+template [[host_name("dotori_decode22")]] kernel decltype(proj_decode<2,2>) proj_decode<2,2>;
+template [[host_name("dotori_decode41")]] kernel decltype(proj_decode<4,1>) proj_decode<4,1>;
+template [[host_name("dotori_decode42")]] kernel decltype(proj_decode<4,2>) proj_decode<4,2>;
+
 // Each record in the transient routing map holds the expert number, the
 // number of rows, and up to 16 original token-route indices. Assignment
 // order is intentionally unspecified. The final store restores caller order.

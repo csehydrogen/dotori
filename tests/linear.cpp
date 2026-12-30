@@ -1,5 +1,6 @@
 // Compile with src/gpu.mm and run from the repository root or pass the kernel directory.
 // Fixtures cover the target, its draft, and f16, with no model download.
+#include "dotori/linear.hpp"
 #include "dotori/gpu.hpp"
 #include <algorithm>
 #include <bit>
@@ -152,6 +153,27 @@ static void check(GPU& gpu, Format f) {
                         throw std::runtime_error("projection mismatch");
                     }
                 }
+            }
+        }
+    }
+    if (dotori::decode_format(f.type)) {
+        // Reinterpret a prefix as seven 32-row experts to get a whole number
+        // of SIMD tiles. The general path above has already checked GEMV.
+        constexpr U d = 32;
+        for (U mode = 0; mode <= 2; ++mode) {
+            const U nr = mode ? routes : 1;
+            const Arg p(width, d, 2, f.type), e(mode ? routes : 0, mode == 2);
+            gpu.launch("dotori_gemv", {d / 4, nr, 2}, 128, {w, x, y, p, ids, e});
+            gpu.finish();
+            const std::vector<float> expected(b, b + 2 * d * nr);
+            for (U r : {2u, 4u}) {
+                const char* op = r == 2 ? (mode ? "dotori_decode21" : "dotori_decode22")
+                                        : (mode ? "dotori_decode41" : "dotori_decode42");
+                std::fill_n(b, expected.size(), std::numeric_limits<float>::quiet_NaN());
+                gpu.launch(op, {d / (4 * r), nr, mode ? 2u : 1u}, 128, {w, x, y, p, ids, e});
+                gpu.finish();
+                if (!std::equal(expected.begin(), expected.end(), b))
+                    throw std::runtime_error(std::string(op) + " differs from GEMV");
             }
         }
     }
