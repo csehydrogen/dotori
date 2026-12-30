@@ -34,6 +34,7 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         sink(std::to_string(cancelled));
         return {3, 1, true};
     }
+    if (prompt == "reasoning") return {3, 5, false, 4};
     if (prompt == "options") {
         sink(request.messages.front().role + ":" + request.messages.front().content + " " +
              request.reasoning_effort + " " + std::to_string(request.temperature) + " " +

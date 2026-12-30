@@ -88,6 +88,11 @@ class HttpTest(unittest.TestCase):
         n = len(TEXT.encode())
         self.assertEqual(result["usage"], {"prompt_tokens": 3, "completion_tokens": n,
                                             "total_tokens": 3 + n})
+        self.assertEqual(self.call(chat("options"))["choices"][0]["message"]["content"],
+                         "user:options low 0.000000 2048")
+        reasoning = self.call(chat("reasoning"))["usage"]
+        self.assertEqual(reasoning["completion_tokens_details"]["reasoning_tokens"], 4)
+        self.assertEqual(reasoning["total_tokens"], 8)
         body = chat("options", max_completion_tokens=10, reasoning_effort="max", temperature=0.5)
         body["messages"].insert(0, {"role": "system", "content": "A"})
         self.assertEqual(self.call(body)["choices"][0]["message"]["content"], "system:A max 0.500000 10")

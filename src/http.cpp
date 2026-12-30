@@ -148,9 +148,12 @@ struct Queue {
 };
 
 Json usage(const Stats& stats) {
-    return {{"prompt_tokens", stats.prompt_tokens},
-            {"completion_tokens", stats.completion_tokens},
-            {"total_tokens", stats.prompt_tokens + stats.completion_tokens}};
+    Json result = {{"prompt_tokens", stats.prompt_tokens},
+                   {"completion_tokens", stats.completion_tokens},
+                   {"total_tokens", stats.prompt_tokens + stats.completion_tokens}};
+    if (stats.reasoning_tokens)
+        result["completion_tokens_details"] = {{"reasoning_tokens", stats.reasoning_tokens}};
+    return result;
 }
 
 Json envelope(bool stream) {

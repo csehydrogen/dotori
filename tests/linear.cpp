@@ -111,9 +111,10 @@ static void check(GPU& gpu, Format f) {
     auto* b = static_cast<float*>(gpu.host(y));
     for (U i = 0; i < cap * width; i++)
         a[i] = (int(randbyte(i + 50000)) - 128) / 128.f;
-    // One expert with >16 rows, several partial groups, and one singleton.
+    // Exactly 17 rows force a one-row tail after a full tile. A different
+    // expert receives just one assignment, so both singleton paths run.
     for (U i = 0; i < count; i++) {
-        index[i * routes + 0] = 0;
+        index[i * routes + 0] = i < 17 ? 0 : 1 + (i + 1) % 3;
         index[i * routes + 1] = 1 + i % 3;
         index[i * routes + 2] = i + 1 == count ? 6 : 4 + i % 2;
     }
@@ -133,6 +134,16 @@ static void check(GPU& gpu, Format f) {
                 gpu.launch("dotori_gemm_routed", {(rows + 31) / 32, cap}, 128, {w, x, y, p, ids, e, map});
             }
             gpu.finish();
+            if (path == 2) {
+                const std::vector<float> first(b, b + count * nr * rows);
+                for (int repeat = 0; repeat < 3; repeat++) {
+                    gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+                    gpu.launch("dotori_gemm_routed", {(rows + 31) / 32, cap}, 128, {w, x, y, p, ids, e, map});
+                    gpu.finish();
+                    if (!std::equal(first.begin(), first.end(), b))
+                        throw std::runtime_error("routing changed precision across repeated runs");
+                }
+            }
             for (U i = 0; i < count * nr; i++) {
                 U expert = mode ? index[i] : 0;
                 auto input = a + (mode == 2 ? i : i / nr) * width;

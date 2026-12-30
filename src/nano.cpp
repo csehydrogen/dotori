@@ -399,7 +399,10 @@ struct Nano::Impl {
                 thinking = token == 34;
                 return sink({});
             }
-            if (thinking) return sink({});
+            if (thinking) {
+                ++stats.reasoning_tokens;
+                return sink({});
+            }
             return sink(tokenizer.piece(token));
         };
         int current = winner(), previous = -1;

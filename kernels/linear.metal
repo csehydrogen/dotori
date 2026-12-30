@@ -433,8 +433,10 @@ kernel void dotori_gemm_routed(device const uchar *w [[buffer(0)]], device const
     threadgroup float arena[2048];
     device const uint *tile = map + 1 + 18*g.y;
     const uint row = 32*g.x;
-    // A single vector cannot amortize expansion of a full tensor tile.
-    if (tile[1] == 1) {
+    // Each expert has consecutive tiles. All its rows must use the same
+    // precision, even when atomic scatter leaves a one-row tail at 16k+1.
+    // Only an expert with exactly one assignment can use the vector path.
+    if (tile[1] == 1 && (g.y == 0 || map[1 + 18 * (g.y - 1)] != tile[0])) {
         for (uint j = tid / 32; j < 32 && row+j < p.y; j += 4)
             dotlinear::project_row(w, x, y, p, e, tile[2], tile[0], row+j, tid%32);
         return;

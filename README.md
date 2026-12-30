@@ -31,7 +31,7 @@ Omit `--mtp` for the 39.97 GB main file alone. Use `--mtp-only` to fetch the 3.5
 
 ## Run
 
-With the main model under `models/`, use `make serve` for the local API. Set `PORT=8081` to change the port or `MTP="$MTP"` to enable greedy speculation. For a single prompt or more control, call the binary directly.
+With the files under `models/`, use `make serve` for the main model or `make serve-mtp` to enable greedy speculation. Set `PORT=8081` to change the port. For a single prompt or more control, call the binary directly.
 
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
@@ -45,10 +45,10 @@ curl -sS http://127.0.0.1:8080/health
 curl -sS http://127.0.0.1:8080/v1/models
 curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"max_tokens":512,"stream":true}'
+  -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"stream":true}'
 ```
 
-Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 256), and `stream_options.include_usage`. Reasoning consumes part of the token limit. Its text is omitted from the answer. Increase the limit if a response finishes with `length` before emitting visible text.
+Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 2,048), and `stream_options.include_usage`. Reasoning consumes part of the token limit. The API reports the count of tokens between reasoning markers in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text. Increase the limit if a response finishes with `length` before emitting visible text.
 
 The unauthenticated API binds to 127.0.0.1. One generation runs at a time. Two more requests can wait in FIFO order. Further requests get HTTP 429. Requests start with fresh sequence state. There is no cross-request cache, tool execution, image input or continuous batching.
 
@@ -56,10 +56,23 @@ The unauthenticated API binds to 127.0.0.1. One generation runs at a time. Two m
 
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers and dispatches operations on an ordered compute encoder.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
-- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. For one or two tokens, specialized kernels reuse inputs across two or four output rows. During verification the two dense inputs share each weight unpack, while routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Single-row tiles use vector products. These cutoffs are initial heuristics.
+- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. For one or two tokens, specialized kernels reuse inputs across two or four output rows. During verification the two dense inputs share each weight unpack, while routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products. These cutoffs are initial heuristics.
 - [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps cache state and intermediate activations. Only selected token IDs come back for detokenization.
 - Context supports up to 32,768 tokens including generation. `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
 - Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Nonzero temperature uses target-only categorical sampling.
+
+## Single-request measurements
+
+Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
+
+On a 64 GB M5 Max with a 40-core GPU, an 8,192-token context and a 32-token prompt chunk, the median warm rates were
+
+| Mode | Prefill tokens/s | Decode tokens/s |
+| --- | ---: | ---: |
+| IQ3_S | 457 | 69.6 |
+| IQ3_S with MXFP4 MTP | 454 | 82.8 |
+
+Prefill includes tokenization through first-token selection. Decode measures the remaining tokens. The first request after starting a process can take several extra seconds to load weights and compile pipelines. Prompt content, length and draft acceptance affect throughput. A separate 2,176-token retrieval test exercised sparse attention and produced the correct code word in both modes.
 
 ## Tests and provenance
 

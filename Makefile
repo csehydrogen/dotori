@@ -8,10 +8,11 @@ CXXFLAGS += -O3 -g -std=c++20 -Wall -Wextra -MMD -MP
 LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
 OBJS = build/main.o build/http.o build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
 TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
-.PHONY: all serve test test-model clean
+.PHONY: all serve serve-mtp test test-model bench clean
 all: build/dotori
 
-serve: build/dotori
+serve-mtp: MTP = models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+serve serve-mtp: build/dotori
 	build/dotori serve --model "$(MODEL)" --port "$(PORT)" $(if $(MTP),--mtp "$(MTP)")
 
 build .deps .deps/nlohmann:
@@ -55,6 +56,9 @@ test-model: build/tokenizer_test build/dotori
 	test -n "$(MODEL)"
 	build/tokenizer_test "$(MODEL)"
 	python3 tests/model_test.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
+
+bench: build/dotori
+	python3 tests/benchmark.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
 
 clean:
 	rm -rf build

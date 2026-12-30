@@ -15,7 +15,7 @@ unsigned number(std::string_view text) {
 }
 void usage() {
     std::cout << "dotori serve --model FILE [--port 8080]\n"
-                 "dotori run --model FILE --prompt TEXT [--max-tokens 256] [--effort low|high|max]\n"
+                 "dotori run --model FILE --prompt TEXT [--max-tokens 2048] [--effort low|high|max]\n"
                  "Options: --mtp FILE --ctx 8192 --batch 32 --kernels kernels\n";
 }
 } // namespace
