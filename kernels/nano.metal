@@ -149,7 +149,7 @@ kernel void head_l2(device float* features [[buffer(0)]], uint row [[thread_posi
     uint head = row / 32;
     uint p = (head / 96) * 16896 + (head % 96) * 128 + 4 * lane;
     float4 x = float4(features[p], features[p + 1], features[p + 2], features[p + 3]);
-    x *= rsqrt(max(simd_sum(dot(x, x)), 1.e-12f));
+    x *= rsqrt(simd_sum(dot(x, x)) + 1.e-6f);
     for (uint j = 0; j < 4; j++)
         features[p + j] = x[j];
 }
@@ -184,6 +184,15 @@ kernel void delta_product(device const float* features [[buffer(0)]], device con
         }
     }
     state[i] = s;
+}
+
+// Normalize each head independently. There is a distinct learned weight for
+// every (head, channel) pair, shared across tokens.
+kernel void gdp_rms(device float2* y [[buffer(0)]], device const float2* w [[buffer(1)]],
+                    uint i [[thread_position_in_grid]]) {
+    float2 x=y[i];
+    float mean_square=simd_sum(dot(x,x)) / 64.f;
+    y[i]=x*rsqrt(mean_square+1e-5f)*w[i % (24*32)];
 }
 
 // Lightning indexer. One SIMD group per (query token, cached key).
@@ -290,9 +299,9 @@ kernel void best_block(device const float* logits [[buffer(0)]], device uint* be
                        uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
     threadgroup float tmp[8];
     uint idx = row * 256 + i;
-    float v = logits[idx];
+    float v = isfinite(logits[idx]) ? logits[idx] : -INFINITY;
     float peak = max256(v, i, tmp);
-    uint result = simd_min(v == peak ? idx : 0xffffffffu);
+    uint result = simd_min(isfinite(v) && v == peak ? idx : 0xffffffffu);
     threadgroup uint choices[8];
     if (!(i & 31)) choices[i / 32] = result;
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -318,7 +327,7 @@ kernel void best_token(device const float* logits [[buffer(0)]], device const ui
     if (!(i & 31)) choices[i / 32] = result;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     uint winner = simd_min((i & 31) < 8 ? choices[i & 31] : 0xffffffffu);
-    if (!i) out[row] = winner % 262144;
+    if (!i) out[row] = winner == 0xffffffffu ? winner : winner % 262144;
 }
 
 // Gumbel-max samples the categorical distribution without copying the vocabulary

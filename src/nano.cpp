@@ -231,28 +231,32 @@ struct Nano::Impl {
         map("delta_product", 24 * 64 * 32,
             {conv, alpha, beta, w.floats("ssm_a.weight", 24), w.floats("ssm_dt.bias", 24), s.memory, gate,
              attn, cfg, s.saved_memory});
-        norm(attn, w.floats("ssm_norm.weight", 1536), attn, n, 1536);
+        map("gdp_rms", n * 24 * 32, {attn, w.floats("ssm_norm.weight", 1536)});
         linear(w.matrix("attn_output", 1536, D), attn, update, n);
     }
 
-    void attention(const Weights& w, LayerState& s, U n, U pos) {
-        linear(w.matrix("attn_q", D, 4096), normed, q, n);
+    void fill_kv(const Weights& w, LayerState& s, U n, U pos) {
         linear(w.matrix("attn_k", D, 256), normed, rows(s.k, pos, n, 256), n);
         linear(w.matrix("attn_v", D, 256), normed, rows(s.v, pos, n, 256), n);
         if (opt.context > 2048) {
             linear(w.matrix("indexer.attn_k", D, 128), normed, k, n);
             norm(k, w.floats("indexer.k_norm.weight", 128), rows(s.index_k, pos, n, 128), n, 128,
                  w.floats("indexer.k_norm.bias", 128));
-            if (pos + n > 2048) {
-                norm(normed, w.floats("indexer.q_norm.weight", D), index_norm, n, D,
-                     w.floats("indexer.q_norm.bias", D));
-                linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
-                linear(w.matrix("indexer.proj", D, 4), normed, index_gate, n);
-                Arg shape(pos, opt.context);
-                gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
-                           {index_q, s.index_k, index_gate, index_scores, shape});
-                gpu.launch("select_keys", {n}, 256, {index_scores, selected, shape});
-            }
+        }
+    }
+
+    void attention(const Weights& w, LayerState& s, U n, U pos) {
+        fill_kv(w, s, n, pos);
+        linear(w.matrix("attn_q", D, 4096), normed, q, n);
+        if (pos + n > 2048) {
+            norm(normed, w.floats("indexer.q_norm.weight", D), index_norm, n, D,
+                 w.floats("indexer.q_norm.bias", D));
+            linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
+            linear(w.matrix("indexer.proj", D, 4), normed, index_gate, n);
+            Arg shape(pos, opt.context);
+            gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
+                       {index_q, s.index_k, index_gate, index_scores, shape});
+            gpu.launch("select_keys", {n}, 256, {index_scores, selected, shape});
         }
         gpu.launch("causal_mqa", {16, n}, 256, {q, s.k, s.v, selected, attn, pos});
         linear(w.matrix("attn_output", 4096, D), attn, update, n);
@@ -334,16 +338,20 @@ struct Nano::Impl {
         map("concat_pair", n * D, {normed, draft_hidden, wide});
         linear(w.matrix("nextn.eh_proj", D * 2, D), wide, draft_hidden, n);
         norm(draft_hidden, w.floats("attn_norm.weight", D), normed, n);
+        if (!need_logits) {
+            // The only draft block has no downstream layer. Prefill needs just its KV cache.
+            fill_kv(w, cache[layers], n, pos);
+            gpu.finish();
+            return;
+        }
         attention(w, cache[layers], n, pos);
         norm(draft_hidden, w.floats("ffn_pre_exp_norm.weight", D), shortcut, n);
         map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
         norm(draft_hidden, w.floats("ffn_norm.weight", D), normed, n);
         moe(w, n);
-        if (need_logits) {
-            map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
-            norm(rows(draft_hidden, n - 1, 1), w.floats("nextn.shared_head_norm.weight", D), normed, 1);
-            project(aux, normed, 1, 0);
-        }
+        map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
+        norm(rows(draft_hidden, n - 1, 1), w.floats("nextn.shared_head_norm.weight", D), normed, 1);
+        project(aux, normed, 1, 0);
         gpu.finish();
     }
     void reject() {
@@ -363,8 +371,8 @@ struct Nano::Impl {
             throw std::invalid_argument("prompt exceeds context");
         if (r.max_tokens <= 0 || !(r.temperature >= 0 && r.temperature <= 2))
             throw std::invalid_argument("invalid sampling parameters");
-        const bool speculate = draft && r.temperature == 0;
         U length = U(prompt.size()), remaining = std::min(U(r.max_tokens), opt.context - length);
+        const bool speculate = draft && r.temperature == 0 && remaining >= 3;
         U pos = 0, last = 0, accepted = 0, tested = 0;
         Stats stats{int(length)};
         while (pos < length) {

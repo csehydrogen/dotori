@@ -188,7 +188,9 @@ void conv(GPU& g) {
             check("conv.step.state", i * 3 + j, step[i * 3 + j], hist[j], 0);
         }
     }
-    // Only the Q and K heads get unit length. V must not be touched.
+    // Include a low-norm query where the stabilizer changes the scale.
+    for (U j = 0; j < 128; ++j) outputs[j] = split[j] = 1.e-4f;
+    // Only the Q and K heads get normalized. V must not be touched.
     g.launch("head_l2", {rows * 96 * 32 / 256}, 256, {outputs});
     g.finish();
     for (U t = 0; t < rows; ++t)
@@ -197,7 +199,7 @@ void conv(GPU& g) {
             double ss = 0;
             for (U j = 0; j < 128; ++j)
                 ss += double(split[p + j]) * split[p + j];
-            double length = h < 96 ? std::sqrt(std::max(ss, 1e-12)) : 1.;
+            double length = h < 96 ? std::sqrt(ss + 1e-6) : 1.;
             for (U j = 0; j < 128; ++j)
                 check("head_l2", p + j, outputs[p + j], split[p + j] / length);
         }
@@ -349,6 +351,22 @@ void attention(GPU& g, U offset) {
         }
 }
 
+void head_norm(GPU& g) {
+    Array x(g, rows * 1536), w(g, 1536);
+    for (U i = 0; i < x.size; i++)
+        x[i] *= (1 + (i / 64) % 24);
+    std::vector<float> input(x.data, x.data + x.size);
+    g.launch("gdp_rms", {rows * 3}, 256, {x, w});
+    g.finish();
+    for (U a = 0; a < x.size; a += 64) {
+        double sum = 0;
+        for (U j = 0; j < 64; j++)
+            sum += double(input[a + j]) * input[a + j];
+        for (U j = 0; j < 64; j++)
+            check("gdp_rms", a + j, x[a + j], input[a + j] * w[(a + j) % 1536] / std::sqrt(sum / 64 + 1e-5));
+    }
+}
+
 void greedy(GPU& g) {
     constexpr U vocab = 262144;
     Array logits(g, vocab * rows);
@@ -368,6 +386,11 @@ void greedy(GPU& g) {
         auto p = logits.data + t * vocab;
         check("best_token", t, tokens[t], std::max_element(p, p + vocab) - p, 0);
     }
+    std::fill_n(logits.data, vocab, std::numeric_limits<float>::quiet_NaN());
+    g.launch("best_block", {1024}, 256, {logits, blocks});
+    g.launch("best_token", {1}, 256, {logits, blocks, tokens});
+    g.finish();
+    if (tokens[0] != UINT32_MAX) throw std::runtime_error("invalid logits became a valid token");
 }
 } // namespace
 
@@ -383,6 +406,7 @@ int main(int argc, char** argv) try {
     attention(gpu, 0);
     attention(gpu, 2047);
     attention(gpu, 4097);
+    head_norm(gpu);
     greedy(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;
