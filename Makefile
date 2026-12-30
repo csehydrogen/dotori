@@ -1,4 +1,6 @@
 CXX = clang++
+MODEL ?= models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+PORT ?= 8080
 PCRE_CFLAGS := $(shell pkg-config --cflags libpcre2-8)
 PCRE_LIBS := $(shell pkg-config --libs libpcre2-8)
 CPPFLAGS += -Iinclude -isystem .deps $(PCRE_CFLAGS)
@@ -6,8 +8,11 @@ CXXFLAGS += -O3 -g -std=c++20 -Wall -Wextra -MMD -MP
 LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
 OBJS = build/main.o build/http.o build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
 TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
-.PHONY: all test test-model clean
+.PHONY: all serve test test-model clean
 all: build/dotori
+
+serve: build/dotori
+	build/dotori serve --model "$(MODEL)" --port "$(PORT)" $(if $(MTP),--mtp "$(MTP)")
 
 build .deps .deps/nlohmann:
 	mkdir -p "$@"
@@ -49,7 +54,7 @@ test: build/dotori $(TESTS)
 test-model: build/tokenizer_test build/dotori
 	test -n "$(MODEL)"
 	build/tokenizer_test "$(MODEL)"
-	build/dotori run --model "$(MODEL)" --prompt "What is 6 times 7? Reply with the number only." --max-tokens 256
+	python3 tests/model_test.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
 
 clean:
 	rm -rf build

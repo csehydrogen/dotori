@@ -127,6 +127,8 @@ void moe(GPU& g) {
     // The two lane-local candidates can both win. For the first row all
     // uncorrected scores tie, so selecting with bias and weighting without it matter.
     std::fill_n(logits.data, 512, 0.f);
+    // Exercise the denominator floor with ten tiny but nonzero scores.
+    std::fill_n(logits.data + 512, 512, -15.f);
     bias[17] = bias[273] = 2;
     g.launch("route10", {rows}, 256, {logits, bias, ids, weights});
     g.launch("merge10", {rows * 3}, 256, {x, weights, out});
@@ -144,7 +146,7 @@ void moe(GPU& g) {
         }
         double scale[10];
         for (U j = 0; j < 10; ++j) {
-            scale[j] = 3.16 * score(rank[j]) / sum;
+            scale[j] = 3.16 * score(rank[j]) / std::max(sum, 0x1p-14);
             check("route10.weight", t * 10 + j, weights[t * 10 + j], scale[j]);
         }
         for (U k = 0; k < 768; ++k) {

@@ -430,10 +430,14 @@ struct Nano::Impl {
                 last = 1;
             }
         }
-        auto elapsed = std::chrono::duration<double>(Clock::now() - first).count();
-        std::cerr << "prompt=" << length
-                  << " prefill_s=" << std::chrono::duration<double>(first - begin).count()
+        const double prefill = std::chrono::duration<double>(first - begin).count();
+        const double elapsed = std::chrono::duration<double>(Clock::now() - first).count();
+        std::cerr << "prompt=" << length << " prefill_s=" << prefill
                   << " generated=" << stats.completion_tokens << " decode_s=" << elapsed;
+        if (prefill > 0) std::cerr << " prefill_tps=" << length / prefill;
+        // The last prompt row already produced the first completion token.
+        if (stats.completion_tokens > 1 && elapsed > 0)
+            std::cerr << " decode_tps=" << (stats.completion_tokens - 1) / elapsed;
         if (tested) std::cerr << " accepted=" << accepted << "/" << tested;
         std::cerr << '\n';
         return stats;

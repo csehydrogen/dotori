@@ -110,7 +110,7 @@ kernel void route10(device const float* logits [[buffer(0)]], device const float
     }
     sum = total256(sum, i, tmp);
     threadgroup_barrier(mem_flags::mem_device);
-    if (i < 10) weights[t * 10 + i] *= 3.16f / max(sum, 1e-20f);
+    if (i < 10) weights[t * 10 + i] *= 3.16f / max(sum, 0x1p-14f);
 }
 kernel void merge10(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                     device float* out [[buffer(2)]], uint i [[thread_position_in_grid]]) {

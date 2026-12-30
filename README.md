@@ -31,6 +31,8 @@ Omit `--mtp` for the 39.97 GB main file alone. Use `--mtp-only` to fetch the 3.5
 
 ## Run
 
+With the main model under `models/`, use `make serve` for the local API. Set `PORT=8081` to change the port or `MTP="$MTP"` to enable greedy speculation. For a single prompt or more control, call the binary directly.
+
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
 build/dotori serve --model "$MODEL" --ctx 8192 --batch 32 --port 8080
@@ -46,7 +48,7 @@ curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"max_tokens":512,"stream":true}'
 ```
 
-Remove `"stream":true` for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 256), and `stream_options.include_usage`. Reasoning consumes part of the token limit. Its text is omitted from the answer. Increase the limit if a response finishes with `length` before emitting visible text.
+Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 256), and `stream_options.include_usage`. Reasoning consumes part of the token limit. Its text is omitted from the answer. Increase the limit if a response finishes with `length` before emitting visible text.
 
 The unauthenticated API binds to 127.0.0.1. One generation runs at a time. Two more requests can wait in FIFO order. Further requests get HTTP 429. Requests start with fresh sequence state. There is no cross-request cache, tool execution, image input or continuous batching.
 
@@ -61,6 +63,6 @@ The unauthenticated API binds to 127.0.0.1. One generation runs at a time. Two m
 
 ## Tests and provenance
 
-`make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. `make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors and runs a short generation. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
+`make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. `make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. Add `MTP="$MTP"` to that command to compare greedy replies with and without speculative decoding. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

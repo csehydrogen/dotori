@@ -18,8 +18,8 @@ def chat(prompt="hello", **options):
     return {"model": "dotori", "messages": [{"role": "user", "content": prompt}], **options}
 
 
-def request(port, path, body=None, content_type="application/json"):
-    conn = HTTPConnection(HOST, port, timeout=4)
+def request(port, path, body=None, content_type="application/json", timeout=4):
+    conn = HTTPConnection(HOST, port, timeout=timeout)
     try:
         data = json.dumps(body).encode() if isinstance(body, dict) else body
         conn.request("GET" if data is None else "POST", path, data, {"Content-Type": content_type})
