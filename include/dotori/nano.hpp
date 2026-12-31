@@ -8,6 +8,7 @@ struct Options {
     std::string kernels = "kernels";
     unsigned context = 8192;
     unsigned batch = 32;
+    bool cache = true;
 };
 
 // One sequence at a time. The server serializes calls before entering generate.

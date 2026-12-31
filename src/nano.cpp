@@ -10,6 +10,7 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <list>
 #include <random>
 #include <span>
 #include <sstream>
@@ -79,6 +80,13 @@ struct LayerState {
     Buffer k, v, index_k;
     Buffer memory, history, saved_memory, saved_history;
 };
+struct Prefix {
+    U pos;
+    bool speculate;
+    std::vector<int> key;
+    std::unique_ptr<std::byte[]> state;
+    size_t bytes;
+};
 void check_metadata(const GGUF& file, bool draft) {
     if (file.string("general.architecture") != "nemochonk" ||
         file.integer("nemochonk.block_count") != (draft ? 41 : 40) ||
@@ -104,6 +112,8 @@ struct Nano::Impl {
     Weights target;
     std::unique_ptr<Weights> auxiliary;
     LayerState cache[layers + 1];
+    std::list<Prefix> prefixes;
+    size_t prefix_bytes = 0;
     Buffer tokens, streams, normed, shortcut, update, q, k, v, gate, alpha, beta, conv, attn, hidden;
     Buffer shared, wide, latent, router, id, probs, up, down, merged, grouped;
     Buffer index_q, index_gate, index_norm, index_scores, selected;
@@ -365,6 +375,61 @@ struct Nano::Impl {
         // KV entries for the rejected position are overwritten on the next step.
     }
 
+    // Only visit live state at a completed batch boundary, after gpu.finish().
+    // The recurrent layers cannot rewind by merely shortening the attention KV.
+    void prefix_buffers(U pos, bool speculate, auto visit) {
+        for (U i = 0; i < layers + unsigned(speculate); ++i) {
+            auto& s = cache[i];
+            if (mqa(i)) {
+                visit(rows(s.k, 0, pos, 256));
+                visit(rows(s.v, 0, pos, 256));
+                if (opt.context > 2048) visit(rows(s.index_k, 0, pos, 128));
+            } else {
+                visit(s.memory);
+                visit(s.history);
+            }
+        }
+    }
+
+    U restore_prefix(std::span<const int> prompt, bool speculate) {
+        auto best = prefixes.end();
+        for (auto it = prefixes.begin(); it != prefixes.end(); ++it) {
+            if (it->speculate != speculate || it->pos >= prompt.size()) continue;
+            if (best != prefixes.end() && it->pos <= best->pos) continue;
+            if (std::equal(it->key.begin(), it->key.end(), prompt.begin())) best = it;
+        }
+        if (best == prefixes.end()) return 0;
+        prefixes.splice(prefixes.begin(), prefixes, best);
+        auto* src = best->state.get();
+        prefix_buffers(best->pos, speculate, [&](Buffer b) {
+            std::memcpy(gpu.host(b), src, b.bytes);
+            src += b.bytes;
+        });
+        return best->pos;
+    }
+
+    void save_prefix(std::span<const int> prompt, U pos, bool speculate) {
+        // Draft row pos-1 already consumed token pos. Include it in the exact match.
+        auto key = prompt.first(pos + unsigned(speculate));
+        size_t bytes = 0;
+        prefix_buffers(pos, speculate, [&](Buffer b) { bytes += b.bytes; });
+        constexpr size_t budget = 1ull << 30;
+        size_t total = bytes + key.size_bytes();
+        if (total > budget) return;
+        while (prefix_bytes + total > budget) {
+            prefix_bytes -= prefixes.back().bytes;
+            prefixes.pop_back();
+        }
+        auto state = std::make_unique_for_overwrite<std::byte[]>(bytes);
+        auto* dst = state.get();
+        prefix_buffers(pos, speculate, [&](Buffer b) {
+            std::memcpy(dst, gpu.host(b), b.bytes);
+            dst += b.bytes;
+        });
+        prefixes.push_front({pos, speculate, {key.begin(), key.end()}, std::move(state), total});
+        prefix_bytes += total;
+    }
+
     Stats generate(const Request& r, const Sink& sink) {
         using Clock = std::chrono::steady_clock;
         auto begin = Clock::now();
@@ -375,8 +440,9 @@ struct Nano::Impl {
             throw std::invalid_argument("invalid sampling parameters");
         U length = U(prompt.size()), remaining = std::min(U(r.max_tokens), opt.context - length);
         const bool speculate = draft && r.temperature == 0 && remaining >= 3;
-        U pos = 0, last = 0, accepted = 0, tested = 0;
+        U pos = restore_prefix(prompt, speculate), last = 0, accepted = 0, tested = 0;
         Stats stats{int(length)};
+        stats.cached_tokens = int(pos);
         while (pos < length) {
             if (pos && !sink({})) {
                 std::cerr << "cancelled prefill=" << pos << "/" << length << '\n';
@@ -389,6 +455,8 @@ struct Nano::Impl {
                 predict(std::span(prompt).subspan(pos + 1, n - unsigned(final)), hidden, pos, false);
             pos += n;
             last = n - 1;
+            // Replay the final batch for fresh logits and the same batch shapes as a cold run.
+            if (opt.cache && !final && length - pos <= opt.batch) save_prefix(prompt, pos, speculate);
         }
         auto first = Clock::now();
         bool thinking = false;
@@ -444,9 +512,9 @@ struct Nano::Impl {
         }
         const double prefill = std::chrono::duration<double>(first - begin).count();
         const double elapsed = std::chrono::duration<double>(Clock::now() - first).count();
-        std::cerr << "prompt=" << length << " prefill_s=" << prefill
+        std::cerr << "prompt=" << length << " cached=" << stats.cached_tokens << " prefill_s=" << prefill
                   << " generated=" << stats.completion_tokens << " decode_s=" << elapsed;
-        if (prefill > 0) std::cerr << " prefill_tps=" << length / prefill;
+        if (prefill > 0) std::cerr << " prefill_tps=" << (length - stats.cached_tokens) / prefill;
         // The last prompt row already produced the first completion token.
         if (stats.completion_tokens > 1 && elapsed > 0)
             std::cerr << " decode_tps=" << (stats.completion_tokens - 1) / elapsed;

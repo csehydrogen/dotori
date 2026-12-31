@@ -152,6 +152,7 @@ Json usage(const Stats& stats) {
     Json result = {{"prompt_tokens", stats.prompt_tokens},
                    {"completion_tokens", stats.completion_tokens},
                    {"total_tokens", stats.prompt_tokens + stats.completion_tokens}};
+    if (stats.cached_tokens) result["prompt_tokens_details"] = {{"cached_tokens", stats.cached_tokens}};
     if (stats.reasoning_tokens)
         result["completion_tokens_details"] = {{"reasoning_tokens", stats.reasoning_tokens}};
     return result;

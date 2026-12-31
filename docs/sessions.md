@@ -47,13 +47,32 @@ Keep the provider on loopback and omit credentials. Restart the desktop app and 
 
 1. Open a disposable project containing `sample.txt` with a random value. Ask the app to run `cat sample.txt` and return just the file contents. Confirm the command ran and compare the answer with the file.
 2. Restart the app, open the same chat and ask for the previous answer in uppercase without using tools. Confirm there is no second command.
-3. In a fresh chat, ask for two parallel subagents to compute 17 × 5 and 23 × 5 separately. Ask the parent to wait and collect both answers. Verify two distinct subagents and the results 85 and 115.
+3. In a fresh chat, send the prompt below. Verify two distinct subagents, the wait results and the parent's reply.
 
-These checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1 and a separate test profile. Both subagents can be active at once. Dotori processes one generation at a time and queues up to two more. The server has no prompt cache, so each tool result or follow-up requires another prefill.
+> Please launch two subagents in parallel. Ask one to calculate 17 times 5 and the other to calculate 23 times 5. Each should reply with digits only. Use wait_agent to collect both answers, then report them together.
+
+These checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1 and a separate test profile. Both subagents can be active at once. Dotori processes one generation at a time and queues up to two more. Its [prompt cache](../README.md#prompt-cache) can restore a parent's state after a child runs, or share an identical prefix between siblings.
+
+### Desktop timing
+
+We timed one fresh chat per configuration from Send until the Stop button disappeared. Each used a separate server process warmed with the same unrelated prompt. Both ran IQ3_S on an M5 Max with a 32,768-token context, batch size 32 and MTP disabled.
+
+| Cache | Elapsed | Requests | Input tokens | Reused tokens | Prefill time |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Off | 98.1 s | 6 | 28,745 | 0 | 88.2 s |
+| On | 42.0 s | 7 | 34,594 | 25,312 | 27.7 s |
+
+Both runs returned 85 and 115. The cached run also closed the agents, adding one request. Tool choices and generated lengths can vary. Use `--no-cache` on the server to repeat the baseline.
 
 ### Repeat with the CLI
 
-The optional [Codex test](../tests/codex_probe.py) starts a temporary native server and creates a separate Codex home. It runs the same scenarios in a read-only sandbox. It checks command output, session identity, child IDs, tool results and the final reply. Run it with the CLI bundled in ChatGPT for macOS or omit `--codex` for the executable on `PATH`.
+For quick tests, keep the server running and use the [Codex test](../tests/codex_probe.py) with the port above. It creates a separate Codex home and uses a read-only sandbox. Each repetition starts a fresh thread in the same temporary workspace. The test checks the two child IDs, their wait results and the final reply. Omit `--repeat` to run once.
+
+```sh
+python3 tests/codex_probe.py --port 8080 --subagents-only --repeat 3
+```
+
+The CLI uses a different set of tools and typically sends smaller prompts. Use its timings for CLI comparisons. To also check file access and session resume, omit `--subagents-only`. To launch a temporary server, supply the binary and model paths instead of `--port`. This example uses the CLI bundled in ChatGPT for macOS. Omit `--codex` for the executable on `PATH`.
 
 ```sh
 python3 tests/codex_probe.py build/dotori "$MODEL" \

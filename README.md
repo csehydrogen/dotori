@@ -78,22 +78,32 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 - `max_output_tokens` and `temperature` follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and never returns hidden reasoning.
 - Replay history on every turn. Omit `store` or use `false`. Stored responses and `previous_response_id` are unsupported.
 
+### Prompt cache
+
+`serve` reuses exact token prefixes across both API routes. Keep sending the full history, including tool definitions and results. Each request still has to fit the context window. Use `--no-cache` to disable reuse.
+
+Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
+
+The in-memory cache shares a 1 GiB budget across local clients and evicts the least recently used checkpoints first. It holds token IDs, attention keys and values, index keys, recurrent state and convolution history. Restarting the server clears it.
+
+Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
+
 ### Server limits
 
-The unauthenticated API binds to 127.0.0.1. Both routes share one generation slot. Two more requests can wait in FIFO order. Further requests get HTTP 429. The server checks for client disconnects between prompt batches and during decoding. Requests start with fresh sequence state. There is no cross-request cache, tool execution, image input or continuous batching.
+The unauthenticated API binds to 127.0.0.1. Both routes share one generation slot. Two more requests can wait in FIFO order. Further requests get HTTP 429. The server checks for client disconnects between prompt batches and during decoding. Tool execution, image input and continuous batching are unsupported.
 
 ## Execution
 
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers and dispatches operations on an ordered compute encoder.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
 - [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. For one or two tokens, specialized kernels reuse inputs across two or four output rows. During verification the two dense inputs share each weight unpack, while routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products. These cutoffs are initial heuristics.
-- [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps cache state and intermediate activations. Only selected token IDs come back for detokenization.
+- [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
 - Context supports up to 32,768 tokens including generation. `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
 - Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Nonzero temperature uses target-only categorical sampling.
 
 ## Single-request measurements
 
-Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
+Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark disables the prompt cache for a full prefill on each trial. It launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
 
 On a 64 GB M5 Max with a 40-core GPU, an 8,192-token context and a 32-token prompt chunk, the median warm rates were
 
@@ -108,6 +118,6 @@ Prefill includes tokenization through first-token selection. Decode measures the
 
 `make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
-`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It verifies a native Responses tool call and replay of its result. It also disconnects a client during prefill and verifies that a queued request completes. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
+`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It checks prefix reuse across interleaved prompts, sparse attention and a Responses tool round trip. It also disconnects a client during prefill and verifies that a queued request completes. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

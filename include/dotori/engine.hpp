@@ -26,6 +26,7 @@ struct Stats {
     int prompt_tokens = 0, completion_tokens = 0;
     bool stopped = false;
     int reasoning_tokens = 0;
+    int cached_tokens = 0;
 };
 enum class ToolMarker { call, arguments };
 struct Sink {

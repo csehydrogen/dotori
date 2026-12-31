@@ -122,6 +122,7 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.call(chat("options"))["choices"][0]["message"]["content"],
                          "user:options low 0.000000 2048")
         reasoning = self.call(chat("reasoning"))["usage"]
+        self.assertEqual(reasoning["prompt_tokens_details"]["cached_tokens"], 2)
         self.assertEqual(reasoning["completion_tokens_details"]["reasoning_tokens"], 4)
         self.assertEqual(reasoning["total_tokens"], 8)
         body = chat("options", max_completion_tokens=10, reasoning_effort="max", temperature=0.5)
@@ -188,6 +189,8 @@ class HttpTest(unittest.TestCase):
         limited = self.call(response("reasoning"), path=RESPONSES)
         self.assertEqual(limited["status"], "incomplete")
         self.assertEqual(limited["incomplete_details"]["reason"], "max_output_tokens")
+        self.assertEqual(limited["usage"]["input_tokens_details"]["cached_tokens"], 2)
+        self.assertEqual(limited["usage"]["total_tokens"], 8)
         self.assertEqual(limited["usage"]["output_tokens_details"]["reasoning_tokens"], 4)
 
     def test_responses_stream(self):

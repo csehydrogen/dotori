@@ -12,13 +12,17 @@ import time
 
 from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
+DEFAULT_BATCH = 32
+
 
 @contextmanager
-def server(args, draft, stderr=None):
+def server(args, draft, stderr=None, *, cache=True):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [args.binary, "serve", "--port", str(port), "--model", args.model]
+    if not cache:
+        command.append("--no-cache")
     if draft:
         command.extend(["--mtp", args.mtp])
     with subprocess.Popen(command, stderr=stderr) as process:
@@ -100,6 +104,9 @@ def tool_roundtrip(port):
     history.append({"type": "function_call_output", "call_id": call["call_id"],
                     "output": json.dumps({"temperature_c": 17.625})})
     reply, second_usage = turn()
+    assert first_usage["input_tokens_details"]["cached_tokens"] == 0, first_usage
+    cached = second_usage["input_tokens_details"]["cached_tokens"]
+    assert cached == (first_usage["input_tokens"] - 1) // DEFAULT_BATCH * DEFAULT_BATCH, second_usage
     message, = reply
     assert message["type"] == "message", reply
     text = message["content"][0]["text"]
@@ -108,7 +115,34 @@ def tool_roundtrip(port):
     return call["arguments"], text, first_usage, second_usage
 
 
-def exercise(port):
+def prefix_cache(port, draft):
+    # The distinguishing word is before the first checkpoint. A wrong hit would
+    # carry the other request's recurrent state through the identical padding.
+    def prompt(word, padding):
+        return (f"The secret word is {word}. Ignore this padding:" + " red" * padding +
+                "\nReply with the secret word only.")
+
+    def turn(text, word, expected=0, *, stream=False):
+        answer, usage = ask(port, text, stream)
+        assert word in answer.upper(), answer
+        cached = usage.pop("prompt_tokens_details", {}).get("cached_tokens", 0)
+        assert cached == expected < usage["prompt_tokens"], (cached, expected, usage)
+        return answer, usage
+
+    # Exercise sparse attention with a full final batch, then a one-token tail.
+    original, other = prompt("MAPLE", 2142), prompt("BIRCH", 127)
+    cold = turn(original, "MAPLE")
+    short = turn(other, "BIRCH")
+    assert cold[1]["prompt_tokens"] == 2176 and short[1]["prompt_tokens"] == 161
+    warm = turn(original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
+    assert warm == cold, (warm, cold)
+    assert turn(other, "BIRCH", 160, stream=True) == short
+    # Extending the message replaces [/INST] at token 160, already read by the draft.
+    extended = turn(other + " Use uppercase letters.", "BIRCH", 0 if draft else 160)
+    return cold, short, extended
+
+
+def exercise(port, draft):
     english = "What is 6 times 7? Reply with the number only."
     korean = "다음 문장을 읽고 질문에 한국어 한 단어로 답하세요. 다람쥐가 도토리를 주웠어요. 다람쥐가 주운 것은 무엇인가요?"
     answer = ask(port, english, False)
@@ -117,7 +151,7 @@ def exercise(port):
     assert "도토리" in second[0] and second[1]["prompt_tokens"] >= 32
     # State must reset across unrelated requests and transport modes.
     assert ask(port, english, True) == answer
-    return answer, second, tool_roundtrip(port)
+    return answer, second, tool_roundtrip(port), prefix_cache(port, draft)
 
 
 def cancel_prefill(port):
@@ -155,7 +189,7 @@ def run_model(args, draft):
     with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
         try:
             with server(args, draft, stderr=log) as port:
-                answers = exercise(port)
+                answers = exercise(port, draft)
                 cancel_prefill(port)
         finally:
             log.seek(0)

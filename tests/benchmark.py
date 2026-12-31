@@ -19,13 +19,16 @@ def measure(args, draft):
               "\nIgnore the padding. Write a detailed onboarding guide for a new contributor "
               "to an open source C++ inference engine on macOS. Include 12 numbered sections, "
               "with a paragraph in each section.")
-    with server(args, draft) as port:
+    # This benchmark measures the full 512-token prefill on every trial.
+    with server(args, draft, cache=False) as port:
         print("Warm-up", flush=True)
         send(port, "What is 6 times 7? Reply with the number only.", 128)
         for i in range(3):
             print(f"Trial {i + 1}", flush=True)
             result = send(port, prompt, 256)
             usage = result["usage"]
+            if usage.get("prompt_tokens_details", {}).get("cached_tokens", 0):
+                raise ValueError(f"Unexpected cache hit: {usage}")
             if (usage["prompt_tokens"], usage["completion_tokens"]) != (512, 256):
                 raise ValueError(f"Unexpected workload size: {usage}")
             print(usage, flush=True)

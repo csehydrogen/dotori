@@ -14,7 +14,7 @@ unsigned number(std::string_view text) {
     return n;
 }
 void usage() {
-    std::cout << "dotori serve --model FILE [--port 8080]\n"
+    std::cout << "dotori serve --model FILE [--port 8080] [--no-cache]\n"
                  "dotori run --model FILE --prompt TEXT [--max-tokens 2048] [--effort low|high|max]\n"
                  "Options: --mtp FILE --ctx 8192 --batch 32 --kernels kernels\n";
 }
@@ -27,12 +27,17 @@ int main(int argc, char** argv) try {
     std::string_view cmd = argv[1];
     if (cmd != "serve" && cmd != "run") throw std::invalid_argument("use serve or run");
     dotori::Options opt;
+    opt.cache = cmd == "serve";
     dotori::Request req;
     unsigned port = 8080;
-    for (int i = 2; i < argc; i += 2) {
-        std::string_view key = argv[i];
-        if (i + 1 >= argc) throw std::invalid_argument("missing option value");
-        const char* v = argv[i + 1];
+    for (int i = 2; i < argc;) {
+        std::string_view key = argv[i++];
+        if (key == "--no-cache" && cmd == "serve") {
+            opt.cache = false;
+            continue;
+        }
+        if (i >= argc) throw std::invalid_argument("missing option value");
+        const char* v = argv[i++];
         if (key == "--model")
             opt.model = v;
         else if (key == "--mtp")
