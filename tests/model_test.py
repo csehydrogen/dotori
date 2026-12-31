@@ -1,4 +1,4 @@
-"""Exercise the real GGUF and Metal graph via the local Chat Completions API."""
+"""Exercise the real GGUF and Metal graph via Chat Completions and Responses."""
 import argparse
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 
-from http_test import HOST, CHAT, chat, request
+from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
 
 @contextmanager
@@ -40,6 +40,13 @@ def server(args, draft, stderr=None):
             process.terminate()
 
 
+def sse_packets(data, *, chat_stream=False):
+    lines = [line[6:] for line in data.decode().splitlines() if line.startswith("data: ")]
+    if chat_stream:
+        assert lines.pop() == "[DONE]"
+    return [json.loads(line) for line in lines]
+
+
 def ask(port, prompt, stream):
     body = chat(prompt, temperature=0, max_tokens=256, stream=stream)
     if stream:
@@ -48,9 +55,7 @@ def ask(port, prompt, stream):
     assert status == 200, data[:512]
     if stream:
         assert mime == "text/event-stream"
-        lines = [line[6:] for line in data.decode().splitlines() if line.startswith("data: ")]
-        assert lines.pop() == "[DONE]"
-        packets = [json.loads(line) for line in lines]
+        packets = sse_packets(data, chat_stream=True)
         for packet in packets:
             assert "error" not in packet, packet
         usage = packets.pop()["usage"]
@@ -72,6 +77,37 @@ def ask(port, prompt, stream):
     return text, usage
 
 
+def tool_roundtrip(port):
+    tool = {"type": "function", "name": "get_temperature", "description": "Current temperature in Celsius.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
+    history = [{"role": "user", "content": "Use get_temperature for Tokyo. Reply with the exact number only."}]
+
+    def turn():
+        body = response(history, tools=[tool], stream=True, temperature=0, max_output_tokens=256)
+        status, mime, data = request(port, RESPONSES, body, timeout=300)
+        assert status == 200 and mime == "text/event-stream", data[:512]
+        events = sse_packets(data)
+        assert events[-1]["type"] == "response.completed", events[-1]
+        result = events[-1]["response"]
+        assert [e["item"] for e in events if e["type"] == "response.output_item.done"] == result["output"]
+        return result["output"], result["usage"]
+
+    output, first_usage = turn()
+    call, = [item for item in output if item["type"] == "function_call"]
+    assert call["name"] == tool["name"] and json.loads(call["arguments"]) == {"city": "Tokyo"}, call
+    # Only the tool output supplies this synthetic reading. Replay the exact model-generated call ID.
+    history.extend(output)
+    history.append({"type": "function_call_output", "call_id": call["call_id"],
+                    "output": json.dumps({"temperature_c": 17.625})})
+    reply, second_usage = turn()
+    message, = reply
+    assert message["type"] == "message", reply
+    text = message["content"][0]["text"]
+    assert re.search(r"\b17\.625\b", text), reply
+    print(f"Responses tool {call['name']}({call['arguments']}) returned {text!r}", flush=True)
+    return call["arguments"], text, first_usage, second_usage
+
+
 def exercise(port):
     english = "What is 6 times 7? Reply with the number only."
     korean = "다음 문장을 읽고 질문에 한국어 한 단어로 답하세요. 다람쥐가 도토리를 주웠어요. 다람쥐가 주운 것은 무엇인가요?"
@@ -81,7 +117,7 @@ def exercise(port):
     assert "도토리" in second[0] and second[1]["prompt_tokens"] >= 32
     # State must reset across unrelated requests and transport modes.
     assert ask(port, english, True) == answer
-    return answer, second
+    return answer, second, tool_roundtrip(port)
 
 
 def cancel_prefill(port):
@@ -100,11 +136,17 @@ def cancel_prefill(port):
 
 
 def check_mtp(output):
-    counts = [(int(accepted), int(tested))
-              for accepted, tested in re.findall(r"\baccepted=(\d+)/(\d+)\b", output)]
-    assert len(counts) == 3, f"expected MTP counters for all three requests, got {counts}"
-    for accepted, tested in counts:
+    counts = []
+    for line in output.splitlines():
+        generated = re.search(r"\bgenerated=(\d+)\b", line)
+        # Ignore startup, cancelled prefill and the one-token queue check.
+        if not generated or int(generated[1]) < 3:
+            continue
+        counters = re.search(r"\baccepted=(\d+)/(\d+)\b", line)
+        assert counters, f"missing MTP counters for {line}"
+        accepted, tested = map(int, counters.groups())
         assert tested > 0 and 0 <= accepted <= tested, f"invalid MTP counters {accepted}/{tested}"
+        counts.append((accepted, tested))
     assert any(accepted for accepted, _ in counts), "no MTP proposals accepted"
     assert any(accepted < tested for accepted, tested in counts), "no MTP proposals rejected"
 

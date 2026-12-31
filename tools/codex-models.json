@@ -1,0 +1,22 @@
+{
+  "models": [{
+    "slug": "dotori",
+    "display_name": "Dotori",
+    "base_instructions": "You are a concise coding assistant. Use the provided tools when needed. Respond with the result after receiving tool outputs.",
+    "default_reasoning_level": "low",
+    "supported_reasoning_levels": [
+      {"effort": "low", "description": "Use low reasoning effort."},
+      {"effort": "high", "description": "Use high reasoning effort."},
+      {"effort": "xhigh", "description": "Use the model's maximum reasoning effort."}
+    ],
+    "shell_type": "shell_command",
+    "visibility": "list",
+    "supported_in_api": true,
+    "priority": 0,
+    "support_verbosity": false,
+    "context_window": 32768,
+    "input_modalities": ["text"],
+    "experimental_supported_tools": [],
+    "truncation_policy": {"mode": "tokens", "limit": 2048}
+  }]
+}

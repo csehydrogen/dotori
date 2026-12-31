@@ -52,7 +52,7 @@ struct Tokenizer::Impl {
     std::unordered_map<std::string_view, int> ranks;
     std::unordered_map<std::string_view, int> controls;
     std::unique_ptr<pcre2_code, decltype(&pcre2_code_free)> regex{nullptr, pcre2_code_free};
-    int bos, eos;
+    int bos, eos, tool_call, arguments;
 
     explicit Impl(const GGUF& model) {
         if (model.string("tokenizer.ggml.model") != "gpt2" ||
@@ -80,6 +80,8 @@ struct Tokenizer::Impl {
         }
         bos = controls.at("<s>");
         eos = controls.at("</s>");
+        tool_call = controls.at("[TOOL_CALLS]");
+        arguments = controls.at("[ARGS]");
         if (bos != model.integer("tokenizer.ggml.bos_token_id") ||
             eos != model.integer("tokenizer.ggml.eos_token_id"))
             throw std::runtime_error("inconsistent BOS or EOS metadata");
@@ -181,8 +183,8 @@ std::vector<int> Tokenizer::chat(const Request& request) const {
     std::vector<int> ids{impl_->bos};
     auto control = [&](std::string_view name) { ids.push_back(impl_->controls.at(name)); };
     bool first_user = true;
-    // Implement the GGUF template's text roles only. Control tokens are inserted
-    // separately so literal strings like "[/INST]" in a message stay plain text.
+    std::vector<std::string_view> call_ids;
+    // Insert controls separately so literal strings like "[/INST]" stay plain text.
     for (size_t i = 0; i < messages.size();) {
         const auto& role = messages[i].role;
         if (role == "system") {
@@ -191,15 +193,42 @@ std::vector<int> Tokenizer::chat(const Request& request) const {
             control("[/SYSTEM_PROMPT]");
             continue;
         }
+        if (role == "tool") {
+            // Parallel calls may finish out of order. The template omits IDs
+            // and pairs results with calls by their position in the prompt.
+            std::unordered_map<std::string_view, std::string_view> results;
+            do {
+                const auto& msg = messages[i++];
+                if (!results.emplace(msg.tool_call_id, msg.content).second)
+                    throw std::invalid_argument("duplicate tool result");
+            } while (i < messages.size() && messages[i].role == role);
+            if (results.size() != call_ids.size())
+                throw std::invalid_argument("expected one result per tool call");
+            for (auto id : call_ids) {
+                auto result = results.find(id);
+                if (result == results.end()) throw std::invalid_argument("missing tool result");
+                control("[TOOL_RESULTS]");
+                impl_->append(result->second, ids);
+                control("[/TOOL_RESULTS]");
+            }
+            call_ids.clear();
+            continue;
+        }
         if (role != "user" && role != "assistant")
             throw std::invalid_argument("unsupported message role: " + role);
         if (role == "user" && first_user) {
+            if (!request.tools_json.empty()) {
+                control("[AVAILABLE_TOOLS]");
+                impl_->append(request.tools_json, ids);
+                control("[/AVAILABLE_TOOLS]");
+            }
             control("[MODEL_SETTINGS]");
             impl_->append("{\"reasoning_effort\": \"" + effort + "\"}", ids);
             control("[/MODEL_SETTINGS]");
             first_user = false;
         }
         if (role == "user") control("[INST]");
+        const auto start = i;
         std::string content;
         do {
             const auto& part = messages[i++].content;
@@ -208,10 +237,22 @@ std::vector<int> Tokenizer::chat(const Request& request) const {
             content += part;
         } while (i < messages.size() && messages[i].role == role);
         impl_->append(content, ids);
-        if (role == "user")
+        if (role == "user") {
             control("[/INST]");
-        else
+        } else {
+            // Assistant text precedes all calls in the turn and a single EOS.
+            call_ids.clear();
+            for (auto j = start; j < i; ++j) {
+                for (const auto& call : messages[j].tool_calls) {
+                    call_ids.push_back(call.id);
+                    control("[TOOL_CALLS]");
+                    impl_->append(call.name, ids);
+                    control("[ARGS]");
+                    impl_->append(call.arguments, ids);
+                }
+            }
             ids.push_back(impl_->eos);
+        }
     }
     return ids;
 }
@@ -222,5 +263,11 @@ std::string Tokenizer::piece(int token) const {
 
 bool Tokenizer::is_stop(int token) const {
     return token == impl_->eos;
+}
+
+std::optional<ToolMarker> Tokenizer::tool_marker(int token) const {
+    if (token == impl_->tool_call) return ToolMarker::call;
+    if (token == impl_->arguments) return ToolMarker::arguments;
+    return std::nullopt;
 }
 } // namespace dotori

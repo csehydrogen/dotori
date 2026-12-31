@@ -1,10 +1,10 @@
 # dotori · 도토리
 
-Dotori is a local, text-only inference server for Mistral 5 Nano Preview (NemoChonk 95B-A7B) on Apple Silicon. It reads the packed GGUF tensors directly, runs the model on Metal, and exposes an OpenAI-compatible subset of Chat Completions on the loopback interface.
+Dotori is a local, text-only inference server for Mistral 5 Nano Preview (NemoChonk 95B-A7B) on Apple Silicon. It reads packed GGUF tensors directly and runs the model on Metal. It serves OpenAI-compatible subsets of Chat Completions and Responses on loopback.
 
 **Experimental.** The supported checkpoint is ISTA-DASLab GSQ-RCO IQ3_S. The main model and optional prediction head are separate downloads. The engine has its own inference graph, scheduler, tokenizer and GPU kernels. It has no llama.cpp, MLX, PyTorch or Python runtime dependency.
 
-See [Sessions and the Codex experiment](docs/sessions.md) for the proposed phone and laptop experience and an optional test with a local Codex client.
+See [Sessions and Codex](docs/sessions.md) for the phone and laptop design, desktop provider setup and direct Codex tests.
 
 ## Build
 
@@ -52,7 +52,35 @@ curl -NsS http://127.0.0.1:8080/v1/chat/completions \
 
 Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 2,048), and `stream_options.include_usage`. Reasoning consumes part of the token limit. The API reports the count of tokens between reasoning markers in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text. Increase the limit if a response finishes with `length` before emitting visible text.
 
-The unauthenticated API binds to 127.0.0.1. One generation runs at a time. Two more requests can wait in FIFO order. Further requests get HTTP 429. The server checks for client disconnects between prompt batches and during decoding. Requests start with fresh sequence state. There is no cross-request cache, tool execution, image input or continuous batching.
+### Responses and tools
+
+Use `POST /v1/responses` for stateless text turns with optional function calls. Set `stream` to `true` for named server-sent events. The terminal event is `response.completed`, `response.incomplete` or `response.failed`. The existing Chat Completions route retains its text-only request format and stream framing.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "dotori",
+    "input": "Use get_temperature for Tokyo. Reply with the number only.",
+    "tools": [{
+      "type": "function", "name": "get_temperature",
+      "description": "Current temperature in Celsius.",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }]
+  }'
+```
+
+The client owns tool execution. When Dotori returns a `function_call`, check the function name, validate the JSON in `arguments` against your schema, and authorize the operation. For the next request, send the original user message, the returned output items, and a `function_call_output` for each call. Use the original `call_id` and put the result in `output`. See the [two-turn example](tests/model_test.py) for a synthetic tool result.
+
+- `input` accepts text or a list of messages, calls and matching results. Messages support system, developer, user and assistant roles, with strings or text parts. `instructions` supplies a system message.
+- `tools` accepts functions and namespaces of functions. `tool_choice` accepts `auto`, `none`, `required` or a named function. `parallel_tool_calls` defaults to true. A required choice guides generation and fails if the model returns no call.
+- Dotori validates declared names and JSON object syntax before emitting any calls from a group. It buffers arguments until generation stops. Truncated calls are discarded. Strict schema enforcement, hosted tools and image inputs are unsupported.
+- `max_output_tokens` and `temperature` follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and never returns hidden reasoning.
+- Replay history on every turn. Omit `store` or use `false`. Stored responses and `previous_response_id` are unsupported.
+
+### Server limits
+
+The unauthenticated API binds to 127.0.0.1. Both routes share one generation slot. Two more requests can wait in FIFO order. Further requests get HTTP 429. The server checks for client disconnects between prompt batches and during decoding. Requests start with fresh sequence state. There is no cross-request cache, tool execution, image input or continuous batching.
 
 ## Execution
 
@@ -80,6 +108,6 @@ Prefill includes tokenization through first-token selection. Decode measures the
 
 `make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
-`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It also disconnects a client during prefill and verifies that a queued request completes. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
+`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It verifies a native Responses tool call and replay of its result. It also disconnects a client during prefill and verifies that a queued request completes. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

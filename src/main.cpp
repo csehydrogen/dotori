@@ -63,10 +63,11 @@ int main(int argc, char** argv) try {
         std::cerr << "Starting dotori on http://127.0.0.1:" << port << "\n";
         dotori::serve(int(port), [&](const auto& r, const auto& sink) { return model.generate(r, sink); });
     } else {
-        model.generate(req, [](auto part) {
+        dotori::Sink sink{[](auto part) {
             std::cout << part << std::flush;
             return true;
-        });
+        }};
+        model.generate(req, sink);
         std::cout << '\n';
     }
 } catch (const std::exception& e) {

@@ -1,0 +1,219 @@
+#include "responses.hpp"
+
+#include <atomic>
+#include <cstdint>
+#include <ctime>
+#include <stdexcept>
+
+namespace dotori {
+namespace {
+using Json = nlohmann::json;
+
+std::string id(const char* prefix) {
+    static std::atomic<std::uint64_t> next{0};
+    return prefix + std::to_string(std::time(nullptr)) + "_" + std::to_string(++next);
+}
+
+Json usage(const Stats& stats) {
+    return {{"input_tokens", stats.prompt_tokens},
+            {"input_tokens_details", {{"cached_tokens", 0}}},
+            {"output_tokens", stats.completion_tokens},
+            {"output_tokens_details", {{"reasoning_tokens", stats.reasoning_tokens}}},
+            {"total_tokens", stats.prompt_tokens + stats.completion_tokens}};
+}
+
+// A marker starts a field. Only the tokenizer can emit markers. In particular,
+// ordinary text spelling "[TOOL_CALLS]" can never initiate an action.
+struct Calls {
+    struct Call {
+        std::string name, args;
+    };
+    std::vector<Call> list;
+    bool arguments = false;
+
+    void start(ToolMarker marker) {
+        if (marker == ToolMarker::call) {
+            if (!list.empty() && !arguments) throw std::runtime_error("Missing tool arguments");
+            list.emplace_back();
+            arguments = false;
+        } else {
+            if (list.empty() || arguments) throw std::runtime_error("Unexpected argument marker");
+            arguments = true;
+        }
+    }
+
+    void append(std::string_view piece) {
+        auto& call = list.back();
+        (arguments ? call.args : call.name).append(piece);
+    }
+
+    // A client can execute a call as soon as it receives output_item.done.
+    // Validate the entire group before making any of it visible.
+    void validate(const ResponseRequest& input) const {
+        if (!input.required.empty() && list.empty()) throw std::runtime_error("Missing required call");
+        if (!input.parallel && list.size() > 1) throw std::runtime_error("Unexpected parallel calls");
+        for (const auto& call : list) {
+            if (!input.tools.contains(call.name) || !valid_arguments(call.args))
+                throw std::runtime_error("Invalid function call");
+        }
+    }
+};
+
+struct Output {
+    const EventSink& send;
+    Json response;
+    int sequence = 0;
+    bool connected = true;
+    std::string message_id, text, pending;
+    Calls calls;
+
+    Output(const ResponseRequest& input, const EventSink& events) : send(events), response(input.echo) {
+        response.update({{"object", "response"},
+                         {"model", "dotori"},
+                         {"id", id("resp_")},
+                         {"status", "in_progress"},
+                         {"created_at", std::time(nullptr)},
+                         {"completed_at", nullptr},
+                         {"error", nullptr},
+                         {"incomplete_details", nullptr},
+                         {"output", Json::array()},
+                         {"usage", nullptr},
+                         {"store", false}});
+    }
+
+    void emit(const char* type, Json event) {
+        if (!send || !connected) return;
+        event["type"] = type;
+        event["sequence_number"] = sequence++;
+        connected = send(event);
+    }
+
+    void delta(std::string_view piece, bool flush = false) {
+        if (!send) {
+            text.append(piece);
+            return;
+        }
+        pending.append(piece);
+        const auto n = flush ? pending.size() : complete_prefix(pending);
+        if (!n) return;
+        if (message_id.empty()) {
+            message_id = id("msg_");
+            Json item = {{"id", message_id},
+                         {"type", "message"},
+                         {"role", "assistant"},
+                         {"status", "in_progress"},
+                         {"content", Json::array()}};
+            emit("response.output_item.added", {{"output_index", 0}, {"item", item}});
+            Json part = {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}};
+            emit("response.content_part.added",
+                 {{"item_id", message_id}, {"output_index", 0}, {"content_index", 0}, {"part", part}});
+        }
+        emit("response.output_text.delta", {{"item_id", message_id},
+                                            {"output_index", 0},
+                                            {"content_index", 0},
+                                            {"delta", pending.substr(0, n)}});
+        text.append(pending, 0, n);
+        pending.erase(0, n);
+    }
+
+    void finish_message(bool stopped) {
+        delta({}, true);
+        if (text.empty()) return;
+        if (message_id.empty()) message_id = id("msg_");
+        Json part = {{"type", "output_text"}, {"text", text}, {"annotations", Json::array()}};
+        Json item = {{"id", message_id},
+                     {"type", "message"},
+                     {"role", "assistant"},
+                     {"status", stopped ? "completed" : "incomplete"},
+                     {"content", Json::array({part})}};
+        if (send) {
+            emit("response.output_text.done",
+                 {{"item_id", message_id}, {"output_index", 0}, {"content_index", 0}, {"text", text}});
+            emit("response.content_part.done",
+                 {{"item_id", message_id}, {"output_index", 0}, {"content_index", 0}, {"part", part}});
+            emit("response.output_item.done", {{"output_index", 0}, {"item", item}});
+        }
+        response["output"].push_back(std::move(item));
+    }
+
+    void finish_call(const Calls::Call& call, const ResponseRequest& input) {
+        const auto& [ns, name] = input.tools.at(call.name);
+        const auto index = response["output"].size();
+        const auto item_id = id("fc_");
+        Json item = {{"id", item_id}, {"type", "function_call"}, {"call_id", id("call_")},
+                     {"name", name},  {"arguments", ""},         {"status", "in_progress"}};
+        if (!ns.empty()) item["namespace"] = ns;
+        if (send) {
+            emit("response.output_item.added", {{"output_index", index}, {"item", item}});
+            emit("response.function_call_arguments.delta",
+                 {{"output_index", index}, {"item_id", item_id}, {"delta", call.args}});
+            emit("response.function_call_arguments.done",
+                 {{"output_index", index}, {"item_id", item_id}, {"name", name}, {"arguments", call.args}});
+        }
+        item["arguments"] = call.args;
+        item["status"] = "completed";
+        if (send) emit("response.output_item.done", {{"output_index", index}, {"item", item}});
+        response["output"].push_back(std::move(item));
+    }
+
+    void fail(const char* code, const char* message) {
+        response["status"] = "failed";
+        response["error"] = {{"code", code}, {"message", message}};
+        emit("response.failed", {{"response", response}});
+    }
+};
+} // namespace
+
+nlohmann::json generate_response(const ResponseRequest& input, const Generate& generate,
+                                 const std::function<bool()>& writable, const EventSink& send) {
+    Output out(input, send);
+    auto& response = out.response;
+    if (send) {
+        out.emit("response.created", {{"response", response}});
+        out.emit("response.in_progress", {{"response", response}});
+        if (!out.connected) return nullptr;
+    }
+    try {
+        Sink sink;
+        sink.text = [&](std::string_view piece) {
+            if (!out.connected || !writable()) return false;
+            if (!piece.empty()) {
+                if (out.calls.list.empty())
+                    out.delta(piece);
+                else
+                    out.calls.append(piece);
+            }
+            return out.connected;
+        };
+        sink.marker = [&](ToolMarker marker) {
+            out.calls.start(marker);
+            return out.connected && writable();
+        };
+        auto stats = generate(input.request, sink);
+        if (!out.connected || !writable()) return nullptr;
+        response["usage"] = usage(stats);
+        if (stats.stopped) out.calls.validate(input);
+        out.finish_message(stats.stopped);
+        if (stats.stopped) {
+            for (const auto& call : out.calls.list)
+                out.finish_call(call, input);
+            response["status"] = "completed";
+            response["completed_at"] = std::time(nullptr);
+            if (send) out.emit("response.completed", {{"response", response}});
+        } else {
+            // A length cutoff can leave even syntactically valid arguments unfinished.
+            response["status"] = "incomplete";
+            response["incomplete_details"] = {{"reason", "max_output_tokens"}};
+            if (send) out.emit("response.incomplete", {{"response", response}});
+        }
+    } catch (const std::invalid_argument& e) {
+        if (!send) throw;
+        out.fail("invalid_request_error", e.what());
+    } catch (...) {
+        if (!send) throw;
+        out.fail("server_error", "Generation failed.");
+    }
+    if (!out.connected) return nullptr;
+    return std::move(response);
+}
+} // namespace dotori

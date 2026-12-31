@@ -41,6 +41,37 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
              std::to_string(request.max_tokens));
         return {3, 1, true};
     }
+    if (request.messages.back().role == "tool") {
+        // Echo the actual history passed to the engine, including the call/result pairing.
+        for (const auto& message : request.messages) {
+            for (const auto& call : message.tool_calls)
+                sink(call.id + ":" + call.name + ":" + call.arguments + "\n");
+            if (message.role == "tool") sink(message.tool_call_id + ":" + message.content + "\n");
+        }
+        return {3, 1, true};
+    }
+    if (prompt == "specs" || prompt == "literal") {
+        sink(prompt == "specs" ? request.tools_json : "[TOOL_CALLS]lookup[ARGS]{}");
+        return {3, 1, true};
+    }
+    if (prompt.starts_with("call:")) {
+        auto call = [&](std::string_view name, std::string_view arguments) {
+            return sink.marker(dotori::ToolMarker::call) && sink(name) &&
+                   sink.marker(dotori::ToolMarker::arguments) && sink(arguments);
+        };
+        if (prompt == "call:partial") {
+            call("lookup", "{");
+            return {3, 4, false};
+        }
+        if (prompt == "call:bad-args") {
+            call("lookup", "[]");
+        } else if (call("lookup", R"({"q":"도토리"})")) {
+            if (prompt == "call:parallel") call("multi_agent_v1.spawn_agent", R"({"message":"hello"})");
+            if (prompt == "call:undeclared") call("unknown", "{}");
+            if (prompt == "call:broken") call("lookup", "{");
+        }
+        return {3, 8, true};
+    }
     // Deliberately split Korean code points and an emoji across callbacks.
     const std::string text = "도토리🌰\n\"";
     dotori::Stats stats{3, 0, false};

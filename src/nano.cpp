@@ -407,6 +407,9 @@ struct Nano::Impl {
                 ++stats.reasoning_tokens;
                 return sink({});
             }
+            if (sink.marker) {
+                if (auto marker = tokenizer.tool_marker(token)) return sink.marker(*marker);
+            }
             return sink(tokenizer.piece(token));
         };
         int current = winner(), previous = -1;

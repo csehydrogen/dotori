@@ -6,7 +6,8 @@ PCRE_LIBS := $(shell pkg-config --libs libpcre2-8)
 CPPFLAGS += -Iinclude -isystem .deps $(PCRE_CFLAGS)
 CXXFLAGS += -O3 -g -std=c++20 -Wall -Wextra -MMD -MP
 LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
-OBJS = build/main.o build/http.o build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
+HTTP_OBJS = build/http.o build/responses.o build/responses_request.o
+OBJS = build/main.o $(HTTP_OBJS) build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
 TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
 .PHONY: all serve serve-mtp test test-model bench clean
 all: build/dotori
@@ -28,7 +29,8 @@ build .deps .deps/nlohmann:
 	echo "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63  $@.tmp" | shasum -a 256 -c -
 	mv "$@.tmp" "$@"
 
-build/http.o: .deps/httplib.h .deps/nlohmann/json.hpp
+build/http.o: .deps/httplib.h
+$(HTTP_OBJS): .deps/nlohmann/json.hpp
 build/%.o: src/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 build/gpu.o: src/gpu.mm | build
@@ -42,8 +44,8 @@ build/gguf_test: tests/gguf_test.cpp build/gguf.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/gguf.o $(LDLIBS) -o $@
 build/tokenizer_test: tests/tokenizer_test.cpp build/tokenizer.o build/gguf.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/tokenizer.o build/gguf.o $(LDLIBS) -o $@
-build/http_fixture: tests/http_fixture.cpp build/http.o
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/http.o $(LDLIBS) -o $@
+build/http_fixture: tests/http_fixture.cpp $(HTTP_OBJS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(HTTP_OBJS) $(LDLIBS) -o $@
 
 test: build/dotori $(TESTS)
 	build/gguf_test

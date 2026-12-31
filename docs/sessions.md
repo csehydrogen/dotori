@@ -1,4 +1,4 @@
-# Sessions and the Codex experiment
+# Sessions and Codex
 
 ## Design goals
 
@@ -15,41 +15,49 @@ On the laptop, show the same cloud conversations alongside clearly labeled local
 
 Keep history, scheduling, notifications, approvals and tool execution with the session worker. The worker sends the necessary context to inference and routes tool results back to the right turn. The [current inference server](../src/http.cpp) stays on loopback. Cloud sessions will need their own reachable inference service.
 
-## First experiment on the laptop
+## Connect local Codex to Dotori
 
-Use local Codex in the ChatGPT desktop app as the session worker. OpenAI documents [custom providers for desktop chats](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway) under **Settings → Model Providers**. This setting controls model requests for local Codex work. It does not redirect ChatGPT cloud chats or provide phone synchronization.
+The ChatGPT desktop app can run local Codex sessions with Dotori as a [custom model provider](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway). Codex sends `POST /v1/responses` directly to Dotori. The app holds the conversation history, runs approved commands and manages subagents. Changing the provider does not redirect ChatGPT cloud chats or synchronize these sessions to a phone.
 
-Codex [requires Responses](https://learn.chatgpt.com/docs/enterprise/gateway-compatibility). The bundled CLI rejected `wire_api = "chat"`. Pointing it directly at Dotori's `/v1` sent `POST /v1/responses` and returned HTTP 404. Even an empty `tools` list returns HTTP 400 on the current Chat Completions route.
+Build the server and set `MODEL` as described in the [README](../README.md#get-the-model). Start it from the repository root with the context size advertised in the [model catalog](../tools/codex-models.json).
 
-The optional [probe](../tests/codex_probe.py) runs this path in a temporary workspace.
-
-```text
-Codex CLI  →  POST /v1/responses  →  test adapter  →  POST /v1/chat/completions  →  Dotori
-           ←  Responses events    ←                ←  Chat Completions chunks   ←
+```sh
+build/dotori serve --model "$MODEL" --ctx 32768 --port 8080
 ```
 
-Build the server and set `MODEL` as described in [Get the model](../README.md#get-the-model). Run from the repository root with the CLI bundled in ChatGPT for macOS.
+Use a dedicated Codex profile for the test. The local [catalog replaces the built-in model list](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#model-catalog-reference) while active. In the test user's `~/.codex/config.toml`, put top-level keys before the first table and use the absolute catalog path. Merge existing keys without duplicating them.
+
+```toml
+model = "dotori"
+model_provider = "dotori"
+model_catalog_json = "/absolute/path/to/dotori/tools/codex-models.json"
+web_search = "disabled"
+sandbox_mode = "read-only"
+
+[model_providers.dotori]
+name = "Dotori"
+base_url = "http://127.0.0.1:8080/v1"
+wire_api = "responses"
+requires_openai_auth = false
+```
+
+Keep the provider on loopback and omit credentials. Restart the desktop app and select Codex mode. Check **Settings → Model Providers** and confirm Dotori appears in the composer for a new local chat. The provider receives the text, tool definitions and tool results in each request. A large tool catalog and accumulated history count against the context limit.
+
+### Verify in the desktop app
+
+1. Open a disposable project containing `sample.txt` with a random value. Ask the app to run `cat sample.txt` and return just the file contents. Confirm the command ran and compare the answer with the file.
+2. Restart the app, open the same chat and ask for the previous answer in uppercase without using tools. Confirm there is no second command.
+3. In a fresh chat, ask for two parallel subagents to compute 17 × 5 and 23 × 5 separately. Ask the parent to wait and collect both answers. Verify two distinct subagents and the results 85 and 115.
+
+These checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1 and a separate test profile. Both subagents can be active at once. Dotori processes one generation at a time and queues up to two more. The server has no prompt cache, so each tool result or follow-up requires another prefill.
+
+### Repeat with the CLI
+
+The optional [Codex test](../tests/codex_probe.py) starts a temporary native server and creates a separate Codex home. It runs the same scenarios in a read-only sandbox. It checks command output, session identity, child IDs, tool results and the final reply. Run it with the CLI bundled in ChatGPT for macOS or omit `--codex` for the executable on `PATH`.
 
 ```sh
 python3 tests/codex_probe.py build/dotori "$MODEL" \
   --codex /Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex
 ```
 
-Omit `--codex` to use `codex` on `PATH`. The probe starts both servers on temporary loopback ports and uses a separate Codex home, model catalog and read-only sandbox. It leaves the desktop provider settings alone. The test configuration disables web search, plugins and apps.
-
-1. Codex reads a random value from a disposable file. The test checks the command output and the model's answer.
-2. Codex resumes that session. The model must repeat the value with a new prefix without reading the file again.
-3. The model requests two subagents. The test checks distinct agent IDs, their results and the parent's combined answer. Both agents can be active while Dotori serves one generation at a time.
-
-The adapter describes three tools in the prompt and converts validated JSON replies into Codex calls. It permits only `cat sample.txt`, `spawn_agent` and `wait_agent`. Codex runs the tools. The adapter streams plain text and buffers each tool list until it can validate the entire list.
-
-The initial experiment used Codex 0.180.0-alpha.5.1 bundled with ChatGPT for macOS 26.1218.102019 and standalone Codex 0.180.0. It leaves the desktop UI, arbitrary tools, web search and cloud sessions untested. Model choices and Codex versions can affect results.
-
-## Before using the desktop app directly
-
-1. Add a Responses interface alongside Chat Completions. Start with stateless HTTP, streamed text, completion and error events, and replay of prior turns. Supply a [Codex model catalog](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#model-catalog-reference) matching the actual context limit.
-2. Use the checkpoint's tool template. Preserve tool schemas, namespaces, call IDs and matching outputs across turns. Keep ordinary text separate from executable requests. Return explicit errors for unsupported features.
-3. Run the same scenarios without translation. Add tests for cancellation, malformed requests, context limits and queue saturation. One active generation and two queued requests fill the current server. Check that the next request receives HTTP 429 and can retry.
-4. Select the custom provider for a new local desktop chat and verify the route, file operation, resume and subagent workflow there. Test web search separately with a configured search service.
-
-Codex exercises the request shapes it uses. Keep [HTTP contract tests](../tests/http_test.py) for cases a normal conversation will never generate.
+This test depends on Codex's available tools and the model's choices. The [HTTP tests](../tests/http_test.py) use a deterministic engine for streaming, invalid requests, malformed tool calls, cancellation and queue saturation.
