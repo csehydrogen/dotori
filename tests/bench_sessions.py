@@ -1,5 +1,6 @@
 """Small reproducible agent sessions. Each run(*requests) is a fork followed by a join."""
 import json
+import re
 
 
 def user(text):
@@ -14,12 +15,18 @@ def turn(*items, tools=()):
 def answer(items):
     if len(items) != 1 or items[0]["type"] != "message":
         raise ValueError(f"Expected an assistant message, got {items}")
-    return items[0]["content"][0]["text"]
+    return "".join(part["text"] for part in items[0]["content"])
 
 
-def check(items, expected):
+def check_contains(items, expected):
     if expected not in answer(items):
         raise ValueError(f"Missing {expected!r} in {items}")
+
+
+def check_lines(items, *expected):
+    lines = tuple(line.strip() for line in answer(items).strip().splitlines())
+    if lines != expected:
+        raise ValueError(f"Expected {expected!r}, got {lines!r}")
 
 
 def result(items, name, arguments, output):
@@ -40,12 +47,12 @@ def conversation(run):
     history = [user("My group is planning a walking tour. Here is our draft itinerary.\n" + notes +
                     "Change day 12 to meet at the museum at 10:30. Write a short message to the group.")]
     reply, = run(turn(*history))
-    check(reply, "10:30")
+    check_contains(reply, "10:30")
     history.extend([*reply, user("Now write a packing checklist for that day, in five short bullet points.")])
     reply, = run(turn(*history))
     history.extend([*reply, user("Remind me of the new meeting time on day 12. Use HH:MM only.")])
     reply, = run(turn(*history))
-    check(reply, "10:30")
+    check_lines(reply, "10:30")
 
 
 def test_cases(count):
@@ -65,10 +72,10 @@ def coding(run):
         reply, = run(turn(*history, tools=tools))
         history.extend([*reply, result(reply, "read_file", {"path": path}, contents)])
     reply, = run(turn(*history, tools=tools))
-    check(reply, "max(")
+    check_contains(reply, "max(")
     history.extend([*reply, user("Write one new assert statement covering a nonzero lower bound. No tools.")])
     reply, = run(turn(*history, tools=tools))
-    check(reply, "assert")
+    check_contains(reply, "assert")
 
 
 def build_log(start, end):
@@ -81,16 +88,15 @@ def long_session(run):
                     "FAILED tests/test_worker.py::test_backpressure - AssertionError: queue was full\n"
                     "Which test failed? Reply with only its function name.")]
     reply, = run(turn(*history))
-    check(reply, "test_backpressure")
+    check_lines(reply, "test_backpressure")
     history.extend([*reply, user("Here is the next part of the same log.\n" + build_log(1850, 2140) +
                                  "FAILED tests/test_cache.py::test_reuse - wrong cache key\n"
                                  "Give the name of the new failure only.")])
     reply, = run(turn(*history))
-    check(reply, "test_reuse")
+    check_lines(reply, "test_reuse")
     history.extend([*reply, user("List both failed test names in order, one per line.")])
     reply, = run(turn(*history))
-    check(reply, "test_backpressure")
-    check(reply, "test_reuse")
+    check_lines(reply, "test_backpressure", "test_reuse")
 
 
 def subagents(run):
@@ -103,13 +109,15 @@ def subagents(run):
     history.extend([*launch, result(launch, "launch_pair", {}, shared + "Both workers are running. Call wait_pair.")])
     workers = [turn(user(shared + f"How much for 5 units of item {i}? Reply with digits only.")) for i in (17, 23)]
     left, right, wait = run(*workers, turn(*history, tools=tools))
-    check(left, "85")
-    check(right, "115")
+    check_lines(left, "85")
+    check_lines(right, "115")
     results = json.dumps([answer(left), answer(right)])
     history.extend([*wait, result(wait, "wait_pair", {}, results)])
     reply, = run(turn(*history, tools=tools))
-    check(reply, "85")
-    check(reply, "115")
+    # The parent can format the two results as a numbered list.
+    text = re.sub(r"^[ \t]*[12][.)][ \t]+", "", answer(reply), flags=re.MULTILINE)
+    if re.findall(r"-?\d+", text) != ["85", "115"]:
+        raise ValueError(f"Expected worker results 85 then 115, got {answer(reply)!r}")
 
 
 def background(run):
@@ -117,8 +125,8 @@ def background(run):
                     "Write a detailed review in four short paragraphs about testing clamp."))
     question = turn(user("What is 6 times 7? Reply with the number only."))
     review, reply = run(job, question, stagger=True)
-    check(review, "clamp")
-    check(reply, "42")
+    check_contains(review, "clamp")
+    check_lines(reply, "42")
 
 
 SESSIONS = [(conversation, 0.20), (coding, 0.35), (long_session, 0.20), (subagents, 0.15), (background, 0.10)]

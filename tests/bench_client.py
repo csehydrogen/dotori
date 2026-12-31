@@ -18,6 +18,7 @@ def fingerprint(value):
 def read_stream(stream, start, visible):
     text_at = tool_at = None
     done = []
+    deltas = {}
     terminal = None
     sequence = 0
     for line in stream:
@@ -29,12 +30,22 @@ def read_stream(stream, start, visible):
             raise ValueError("Unexpected event order")
         sequence += 1
         kind = event["type"]
-        if kind == "response.output_text.delta" and event["delta"] and text_at is None:
-            text_at = elapsed
-            visible.set()
+        if kind == "response.output_text.delta" and event["delta"]:
+            key = (event["output_index"], event["content_index"])
+            deltas.setdefault(key, []).append(event["delta"])
+            if text_at is None:
+                text_at = elapsed
+                visible.set()
         elif kind == "response.output_item.done":
-            done.append(event["item"])
-            if event["item"]["type"] == "function_call" and tool_at is None:
+            item = event["item"]
+            if event["output_index"] != len(done):
+                raise ValueError("Unexpected completed output index")
+            for index, part in enumerate(item.get("content", [])):
+                key = (event["output_index"], index)
+                if part["type"] == "output_text" and "".join(deltas.pop(key, ())) != part["text"]:
+                    raise ValueError(f"Streamed text differs from completed output at {key}")
+            done.append(item)
+            if item["type"] == "function_call" and tool_at is None:
                 tool_at = elapsed
         elif kind in ("response.completed", "response.incomplete", "response.failed"):
             terminal = event["response"]
@@ -42,6 +53,8 @@ def read_stream(stream, start, visible):
                 raise RuntimeError(f"Generation failed: {terminal['error']}")
     if not terminal or done != terminal["output"]:
         raise ValueError("Missing terminal event or inconsistent output items")
+    if deltas:
+        raise ValueError("Unexpected text deltas outside completed output parts")
     return terminal, text_at, tool_at
 
 

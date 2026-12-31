@@ -2,9 +2,10 @@
 import json
 from threading import Event
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from bench_client import read_stream
+from bench_sessions import background, long_session, subagents
 from benchmark import Replay, normalize, score, validate
 
 
@@ -13,7 +14,48 @@ def stream(*events):
             for i, (kind, data) in enumerate(events)]
 
 
+def reply(text):
+    return [{"type": "message", "content": [{"type": "output_text", "text": text}]}]
+
+
 class BenchmarkTest(unittest.TestCase):
+    def test_digits_only_answer(self):
+        def run(text):
+            background(Mock(return_value=[reply("Review of clamp"), reply(text)]))
+
+        run(" 42\n")
+        for wrong in ("142", "420", "42 or 43"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                run(wrong)
+
+    def test_failure_order(self):
+        def run(text):
+            long_session(Mock(side_effect=[[reply("test_backpressure")], [reply("test_reuse")],
+                                           [reply(text)]]))
+
+        run("test_backpressure\ntest_reuse\n")
+        for wrong in ("test_reuse\ntest_backpressure", "test_backpressure\ntest_reuse_extra"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                run(wrong)
+
+    def test_worker_results(self):
+        def call(name):
+            return [{"type": "function_call", "call_id": name, "name": name, "arguments": "{}"}]
+
+        def run(text, left="85", right="115"):
+            subagents(Mock(side_effect=[[call("launch_pair")],
+                                        [reply(left), reply(right), call("wait_pair")], [reply(text)]]))
+
+        run("1. 85\n2. 115")
+        run("85, 115")
+        for wrong in ("1. 115\n2. 85", "185, 115", "85, 115, 42"):
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                run(wrong)
+        with self.assertRaises(ValueError):
+            run("85, 115", left="185")
+        with self.assertRaises(ValueError):
+            run("85, 115", right="1150")
+
     def test_weighted_speedup(self):
         baseline = {"a": {"wall_s": 4}, "b": {"wall_s": 2}}
         candidate = {"a": {"wall_s": 1}, "b": {"wall_s": 8}}
@@ -71,12 +113,15 @@ class BenchmarkTest(unittest.TestCase):
             play(reference)
 
     def test_visible_and_executable_latency(self):
-        message = {"type": "message"}
+        message = {"type": "message", "content": [{"type": "output_text", "text": "Hi"}]}
         call = {"type": "function_call", "status": "completed"}
         response = {"status": "completed", "error": None, "output": [message, call]}
-        events = stream(("in_progress", {}), ("output_text.delta", {"delta": ""}),
-                        ("output_text.delta", {"delta": "Hi"}), ("output_item.done", {"item": message}),
-                        ("output_item.added", {"item": call}), ("output_item.done", {"item": call}),
+        part = {"output_index": 0, "content_index": 0}
+        events = stream(("in_progress", {}), ("output_text.delta", {**part, "delta": ""}),
+                        ("output_text.delta", {**part, "delta": "Hi"}),
+                        ("output_item.done", {"output_index": 0, "item": message}),
+                        ("output_item.added", {"output_index": 1, "item": call}),
+                        ("output_item.done", {"output_index": 1, "item": call}),
                         ("completed", {"response": response}))
         visible = Event()
         with patch("bench_client.perf_counter", side_effect=range(11, 18)):
@@ -88,6 +133,37 @@ class BenchmarkTest(unittest.TestCase):
         failed = stream(("failed", {"response": {"status": "failed", "error": {"code": "server_error"}}}))
         with self.assertRaises(RuntimeError):
             read_stream(failed, 0, Event())
+
+    def test_streamed_text_matches_each_part(self):
+        def message(*texts):
+            return {"type": "message", "content": [{"type": "output_text", "text": t} for t in texts]}
+
+        def replay(*pieces):
+            outputs = [message("42", "!"), message("ok")]
+            response = {"status": "completed", "error": None, "output": outputs}
+            deltas = [("output_text.delta", {"output_index": i, "content_index": j, "delta": text})
+                      for i, j, text in pieces]
+            done = [("output_item.done", {"output_index": i, "item": item}) for i, item in enumerate(outputs)]
+            return read_stream(stream(*deltas, *done, ("completed", {"response": response})), 0, Event())
+
+        valid = [(0, 0, "4"), (0, 1, "!"), (0, 0, "2"), (1, 0, "ok")]
+        replay(*valid)
+        for invalid in (
+            [], valid[1:], [(0, 0, "9"), *valid[1:]], [*valid, (0, 0, "2")],
+            [*valid, (2, 0, "extra")], [(0, 1, "4"), *valid[1:]], [(1, 0, "4"), *valid[1:]],
+        ):
+            with self.subTest(pieces=invalid), self.assertRaises(ValueError):
+                replay(*invalid)
+
+    def test_no_visible_text(self):
+        for output in ([], [{"type": "function_call"}],
+                       [{"type": "message", "content": [{"type": "output_text", "text": ""}]}]):
+            response = {"status": "completed", "error": None, "output": output}
+            done = [("output_item.done", {"output_index": 0, "item": item}) for item in output]
+            visible = Event()
+            _, text_at, _ = read_stream(stream(*done, ("completed", {"response": response})), 0, visible)
+            self.assertIsNone(text_at)
+            self.assertFalse(visible.is_set())
 
 
 if __name__ == "__main__":
