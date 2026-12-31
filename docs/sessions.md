@@ -1,6 +1,8 @@
-# Sessions and Codex
+# Clients and sessions
 
 ## Design goals
+
+Dotori is a general-purpose assistant for multiple clients. A chat app, a scheduled cloud worker and a local coding tool can all use the same inference API. Each client supplies the instructions, history and available tools for its session.
 
 Give each conversation a persistent session. The session determines where work runs and which tools it can use. Opening a session on another device keeps those choices intact.
 
@@ -46,7 +48,9 @@ If you see `Expected model 'dotori'.` after switching providers, Codex may still
 
 ### Model instructions
 
-Dotori supplies its coding instructions through `model_messages.instructions_template` in the [model catalog](../tools/codex-models.json). Codex 0.180.0 sends the template as a developer message. Dotori treats that message as system text. Direct API requests receive no extra prompt from the catalog.
+The [Codex catalog](../tools/codex-models.json) provides a general-purpose prompt in `model_messages.instructions_template`. Coding guidance applies only to coding tasks. Codex 0.180.0 sends the template as a developer message, which Dotori treats as system text.
+
+Other clients can supply their own `instructions` in Responses or `system` messages in Chat Completions. Dotori never adds the catalog prompt automatically.
 
 To inspect the instructions served to Codex, run
 

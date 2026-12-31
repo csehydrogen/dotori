@@ -4,7 +4,7 @@ Dotori is a local, text-only inference server for Mistral 5 Nano Preview (NemoCh
 
 **Experimental.** The supported checkpoint is ISTA-DASLab GSQ-RCO IQ3_S. The main model and optional prediction head are separate downloads. The engine has its own inference graph, scheduler, tokenizer and GPU kernels. It has no llama.cpp, MLX, PyTorch or Python runtime dependency.
 
-See [Sessions and Codex](docs/sessions.md) for the phone and laptop design, desktop provider setup and direct Codex tests.
+See [Clients and sessions](docs/sessions.md) for the phone and laptop design, desktop provider setup and direct Codex tests.
 
 ## Build
 
