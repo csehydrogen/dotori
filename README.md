@@ -98,7 +98,9 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 
 Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
 
-The in-memory cache shares a 1 GiB budget across local clients and evicts the least recently used checkpoints first. It holds token IDs, attention keys and values, index keys, recurrent state and convolution history. Dotori skips checkpoints larger than the budget, roughly 50,000 tokens without MTP. Long prompts can still restore a matching shorter checkpoint. Restarting the server clears the cache.
+Shared checkpoints have a 1 GiB budget across local clients. Dotori evicts the least recently used checkpoints first. Each holds token IDs, attention keys and values, index keys, recurrent state and convolution history.
+
+Beyond roughly 50,000 tokens without MTP, a checkpoint exceeds that budget. Dotori can keep one such checkpoint in the last slot to finish when the worker becomes idle. It leaves attention buffers in place and copies only token IDs and about 30 MiB of recurrent state and convolution history. The next request can reuse that slot if its prefix and draft mode match. On a miss, Dotori frees the slot's buffers and checks for a shorter shared checkpoint. Restarting the server clears both caches.
 
 Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
 
@@ -106,9 +108,9 @@ Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. C
 
 Both API routes share three active slots by default. Use `--slots 1` for serial execution or `--slots 2` for a smaller memory footprint. Two more requests can wait in FIFO order. Further requests get HTTP 429. The unauthenticated API binds to 127.0.0.1. Tool execution and image input are unsupported.
 
-Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. When two prompts share an upcoming cache checkpoint, the later request waits for it. HTTP threads handle streaming and disconnects independently of the Metal worker.
+Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. A later request can wait for an upcoming shared checkpoint. Oversized checkpoints are private to their slot. HTTP threads handle streaming and disconnects independently of the Metal worker.
 
-Each slot has separate attention, convolution and recurrent state. Model weights, projection scratch space and the 1 GiB prompt cache are shared. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. Dotori releases it when a request ends or is cancelled. The log field `kv_capacity` reports allocated positions for that request.
+Each slot has separate attention, convolution and recurrent state. Slots share model weights and projection scratch space. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. The log field `kv_capacity` reports allocated positions for that request. An idle slot holding an oversized checkpoint retains this allocation in addition to the shared cache. Use `--no-cache` to release all KV buffers after each request.
 
 FP32 attention keys, values and index keys cost 20 KiB per allocated position, or 20 GiB for one full window. Active MTP adds 2.5 GiB at full length. Several long requests can exceed available memory alongside model weights. Use fewer slots or a smaller `--ctx` to bound peak memory.
 
@@ -123,22 +125,17 @@ Server logs show `batched_steps` for the number of shared decode steps and `peak
 - `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
 - Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Once a sequence shares a decode step, it uses the target alone for the rest of that request. Nonzero temperature uses target-only categorical sampling.
 
-## Single-request measurements
+## Benchmarks
 
-Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark disables the prompt cache for a full prefill on each trial. It launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
+Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both use a temporary server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
 
-On a 64 GB M5 Max with a 40-core GPU, an 8,192-token context and a 32-token prompt chunk, the median warm rates were
+The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the reference machine. Higher scores mean faster sessions with matching outputs.
 
-| Mode | Prefill tokens/s | Decode tokens/s |
-| --- | ---: | ---: |
-| IQ3_S | 457 | 69.6 |
-| IQ3_S with MXFP4 MTP | 454 | 82.8 |
-
-Prefill includes tokenization through first-token selection. Decode measures the remaining tokens. The first request after starting a process can take several extra seconds to load weights and compile pipelines. Prompt content, length and draft acceptance affect throughput. A separate 2,176-token retrieval test exercised sparse attention and produced the correct code word in both modes.
+See [benchmarking](docs/benchmarking.md) for the measurements, score calculation, workload checks and instructions for comparing builds.
 
 ## Tests and provenance
 
-`make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
+`make test` runs synthetic GGUF, GPU numerical, local HTTP and benchmark tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
 `make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. It also checks shared prefix reuse, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 

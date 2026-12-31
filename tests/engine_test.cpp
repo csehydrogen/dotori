@@ -1,16 +1,11 @@
 #include "dotori/nano.hpp"
 #include <iostream>
 #include <stdexcept>
+#include <tuple>
 
 using namespace dotori;
 
-int main(int argc, char** argv) try {
-    if (argc != 2) {
-        std::cerr << "usage: engine_test MODEL.gguf\n";
-        return 2;
-    }
-    Options options;
-    options.model = argv[1];
+void cancellation(Options options) {
     options.batch = 16;
     Nano model(options);
     Request request;
@@ -38,6 +33,80 @@ int main(int argc, char** argv) try {
         !full.reasoning_tokens || partial.reasoning_tokens != full.reasoning_tokens || partial.stopped)
         throw std::runtime_error("incorrect usage at first visible token cancellation");
     std::cout << "Engine callback and cancellation checks passed\n";
+}
+
+void oversized_prefix(Options options) {
+    // Force the same cache boundary as a long session with a short sparse prompt.
+    options.prefix_budget = 32u << 20;
+    options.slots = 3;
+    Nano model(options);
+    auto turn = [&](const std::string& prompt, int cached, int limit = 4) {
+        Request request;
+        request.messages = {{"user", prompt}};
+        request.max_tokens = limit;
+        std::string answer;
+        auto stats = model.generate(request, [&](std::string_view piece) {
+            answer += piece;
+            return true;
+        });
+        if (stats.cached_tokens != cached)
+            throw std::runtime_error("expected " + std::to_string(cached) + " cached tokens, got " +
+                                     std::to_string(stats.cached_tokens));
+        if (limit == 256 && (!stats.stopped || answer.empty()))
+            throw std::runtime_error("missing answer on sparse prompt");
+        return std::tuple(answer, stats.prompt_tokens, stats.completion_tokens, stats.reasoning_tokens);
+    };
+    auto prompt = [](std::string word, int padding) {
+        std::string text = "The secret word is " + word + ". Ignore this padding:";
+        for (int i = 0; i < padding; ++i) text += " red";
+        return text + "\nReply with the secret word only.";
+    };
+
+    // The 2,176-token prompt ends on a batch boundary. Appending a few tokens
+    // must advance the checkpoint, even after an exact replay.
+    auto original = prompt("MAPLE", 2142);
+    auto cold = turn(original, 0, 256);
+    if (turn(original, 2144, 256) != cold) throw std::runtime_error("sparse replay changed the reply");
+    auto extended = original + " Use uppercase letters.";
+    turn(extended, 2144);
+    turn(extended, 2176);
+
+    // Keep a shared checkpoint while switching between oversized prefixes.
+    auto small = prompt("MAPLE", 16);
+    turn(small, 0);
+    auto other = prompt("BIRCH", 127);
+    turn(other, 0);
+    turn(other, 160);
+    // Extending this prompt changes the draft's extra token at position 160.
+    auto longer = other + " Use uppercase letters.";
+    turn(longer, options.mtp.empty() ? 160 : 0);
+    // Grow the retained KV past its initial 256 positions, then fall back
+    // to the shared cache on a mismatch. The previous slot must be gone.
+    for (int i = 0; i < 128; ++i) longer += " red";
+    turn(longer, 160);
+    turn(longer, 288);
+    turn(small, 32);
+    turn(other, 0);
+    if (!options.mtp.empty()) {
+        turn(other, 0, 2); // Same tokens, target-only mode.
+        turn(other, 0);
+    }
+    std::cout << "Oversized prefix checks passed\n";
+}
+
+int main(int argc, char** argv) try {
+    if (argc != 2 && argc != 3) {
+        std::cerr << "usage: engine_test MODEL.gguf [MTP.gguf]\n";
+        return 2;
+    }
+    Options options;
+    options.model = argv[1];
+    cancellation(options);
+    oversized_prefix(options);
+    if (argc == 3) {
+        options.mtp = argv[2];
+        oversized_prefix(options);
+    }
     return 0;
 } catch (const std::exception& e) {
     std::cerr << e.what() << '\n';

@@ -1,5 +1,6 @@
 #pragma once
 #include "dotori/engine.hpp"
+#include <cstddef>
 #include <memory>
 
 namespace dotori {
@@ -10,6 +11,7 @@ struct Options {
     unsigned batch = 32;
     bool cache = true;
     unsigned slots = 1;
+    std::size_t prefix_budget = 1ull << 30; // Bytes for shared, copied checkpoints.
 };
 
 // Concurrent callers share one Metal worker. Each caller runs its own sink.
