@@ -1,9 +1,11 @@
 #include "dotori/gpu.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <cstring>
 #include <stdexcept>
 #include <unistd.h>
 #include <unordered_map>
+#include <vector>
 
 namespace dotori {
 namespace {
@@ -23,12 +25,14 @@ struct GPU::Impl {
     id<MTLLibrary> library;
     id<MTLCommandBuffer> commands;
     id<MTLComputeCommandEncoder> encoder;
-    NSMutableArray<id<MTLBuffer>>* buffers = [[NSMutableArray alloc] init];
+    // Index zero denotes a default-constructed Buffer. Vacant slots retain
+    // their index across requests without retaining the old Metal allocation.
+    std::vector<id<MTLBuffer>> buffers = {nil};
     std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
     Buffer keep(id<MTLBuffer> b, size_t n) {
         if (!b) throw std::runtime_error("Metal allocation failed for " + std::to_string(n) + " bytes");
-        [buffers addObject:b];
-        return {buffers.count - 1, 0, n};
+        buffers.push_back(b);
+        return {buffers.size() - 1, 0, n};
     }
     id<MTLComputePipelineState> pipeline(const char* op) {
         auto found = pipelines.find(op);
@@ -69,8 +73,36 @@ void GPU::discard() noexcept {
 std::string GPU::name() const {
     return impl->device.name.UTF8String;
 }
+size_t GPU::allocated_bytes() const {
+    return impl->device.currentAllocatedSize;
+}
 Buffer GPU::allocate(size_t n) {
     return impl->keep([impl->device newBufferWithLength:n options:MTLResourceStorageModeShared], n);
+}
+void GPU::resize(Buffer& b, size_t n, size_t preserve) {
+    if (impl->commands) throw std::logic_error("cannot resize during Metal encoding");
+    if (b.offset || b.index >= impl->buffers.size() || b.bytes != impl->buffers[b.index].length ||
+        preserve > b.bytes || preserve > n)
+        throw std::invalid_argument("invalid Metal buffer resize");
+    if (n == b.bytes) return;
+    // The inference worker has no run loop. Drain Metal's temporary references
+    // per buffer so earlier allocations can be reclaimed during the same growth.
+    @autoreleasepool {
+        if (!b.index) {
+            b = allocate(n);
+            return;
+        }
+        auto& current = impl->buffers[b.index];
+        id<MTLBuffer> next = nil;
+        if (n) {
+            next = [impl->device newBufferWithLength:n options:MTLResourceStorageModeShared];
+            if (!next)
+                throw std::runtime_error("Metal allocation failed for " + std::to_string(n) + " bytes");
+            if (preserve) std::memcpy(next.contents, current.contents, preserve);
+        }
+        current = next;
+        b.bytes = n;
+    }
 }
 Buffer GPU::bind(const void* address, size_t n) {
     size_t page = getpagesize();
@@ -85,7 +117,11 @@ Buffer GPU::bind(const void* address, size_t n) {
     return impl->keep(buffer, n);
 }
 void* GPU::host(Buffer b) {
-    return static_cast<std::byte*>([impl->buffers[b.index] contents]) + b.offset;
+    // ARC extends the owner's lifetime for -contents. The buffer table
+    // already keeps it alive until resize, including during prefix copies.
+    @autoreleasepool {
+        return static_cast<std::byte*>([impl->buffers[b.index] contents]) + b.offset;
+    }
 }
 void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_list<Arg> args) try {
     auto& g = *impl;
@@ -106,7 +142,7 @@ void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_lis
             [g.encoder setBytes:a.data.data() length:a.n atIndex:i];
         else {
             auto b = a.buffer;
-            if (!b.bytes || b.index >= g.buffers.count || b.offset + b.bytes > g.buffers[b.index].length)
+            if (!b.bytes || b.index >= g.buffers.size() || b.offset + b.bytes > g.buffers[b.index].length)
                 throw std::out_of_range(std::string("invalid buffer for ") + op);
             [g.encoder setBuffer:g.buffers[b.index] offset:b.offset atIndex:i];
         }

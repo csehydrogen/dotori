@@ -235,8 +235,9 @@ ResponseRequest parse_response_request(const std::string& body) {
     result.parallel = j.value("parallel_tool_calls", true);
     if (j.contains("max_output_tokens")) {
         const auto& n = j.at("max_output_tokens");
-        require(n.is_number_unsigned() && n.get<std::uint64_t>() >= 1 && n.get<std::uint64_t>() <= 32768,
-                "max_output_tokens must be an integer from 1 to 32768.");
+        require(n.is_number_unsigned() && n.get<std::uint64_t>() >= 1 &&
+                    n.get<std::uint64_t>() <= max_output_tokens,
+                "max_output_tokens must be an integer from 1 to 262144.");
         request.max_tokens = n.get<int>();
     }
     if (j.contains("temperature")) {

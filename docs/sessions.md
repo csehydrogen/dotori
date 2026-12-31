@@ -19,10 +19,10 @@ Keep history, scheduling, notifications, approvals and tool execution with the s
 
 The ChatGPT desktop app can run local Codex sessions with Dotori as a [custom model provider](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway). Codex sends `POST /v1/responses` directly to Dotori. The app holds the conversation history, runs approved commands and manages subagents. Changing the provider does not redirect ChatGPT cloud chats or synchronize these sessions to a phone.
 
-Build the server and set `MODEL` as described in the [README](../README.md#get-the-model). Start it from the repository root. Dotori advertises the configured context size in its Codex model catalog.
+Build the server and set `MODEL` as described in the [README](../README.md#get-the-model). Start it from the repository root.
 
 ```sh
-build/dotori serve --model "$MODEL" --ctx 32768 --port 8080
+build/dotori serve --model "$MODEL" --port 8080
 ```
 
 Add or update this table in the local client's `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). Match the port in both URLs to the running server. The [provider-specific catalog](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#serve-a-remote-catalog) lets Codex discover Dotori while preserving OpenAI's model list.
@@ -43,6 +43,19 @@ Restart the client after editing its configuration. In the desktop app, select C
 The catalog enables client-side tool search. Codex sends a smaller initial set of tools and looks up additional definitions when Dotori requests them. The provider receives the text, tool definitions and tool results in each request. Loaded tool definitions and accumulated history count against the context limit.
 
 If you see `Expected model 'dotori'.` after switching providers, Codex may still be sending the previous model name. Check that `curl -fsS http://127.0.0.1:8080/v1/codex/models` returns a model with `"slug": "dotori"`. Verify the catalog URL and port in the active client's configuration. Restart the client and check the new chat's model picker.
+
+### Context and compaction
+
+Dotori advertises `context_window = 262144` and `max_context_window = 786432` at `/v1/codex/models`. Leave the client setting unset for the default. To use the maximum, set `model_context_window = 786432` at the top level of the Dotori profile's `config.toml`.
+
+The [engine window](../README.md#token-limits) holds 1,048,576 tokens. Even at the largest advertised input, 262,144 tokens remain for output. A smaller server `--ctx` caps both advertised values and can reduce available output.
+
+| Codex window | Normal compaction threshold (90%) | Usable window (95%) |
+| --- | ---: | ---: |
+| 262,144 (default) | 235,929 | 249,036 |
+| 786,432 (maximum) | 707,788 | 747,110 |
+
+[Codex 0.180.0 computes both percentages](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630) from its selected window. By default, both checks count the entire active context, so the 90% threshold wins. The [95% check](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/context_window.rs#L93-L146) still includes the initial prefix when the compaction scope excludes it. Neither check interrupts a running generation.
 
 ### Verify in the desktop app
 

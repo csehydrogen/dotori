@@ -12,7 +12,7 @@ namespace {
 dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink) {
     static std::atomic<int> cancelled{0};
     const auto& prompt = request.messages.back().content;
-    if (prompt == "too-long") throw std::invalid_argument("Prompt exceeds the context.");
+    if (prompt == "too-long") throw dotori::ContextWindowExceeded("Prompt exceeds the context.");
     if (prompt == "fail") throw std::runtime_error("Private engine details");
     if (prompt == "hold") {
         std::cout << "generating" << std::endl;
@@ -85,14 +85,17 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
 
 int main(int argc, char** argv) {
     if (argc == 3) {
-        dotori::serve(std::stoi(argv[1]), generate, std::stoul(argv[2]), 32768);
+        dotori::serve(std::stoi(argv[1]), generate, std::stoul(argv[2]));
     } else if (argc == 2) {
         std::mutex active;
-        dotori::serve(std::stoi(argv[1]), [&](const auto& request, const auto& sink) {
-            std::unique_lock lock(active, std::try_to_lock);
-            if (!lock) throw std::logic_error("Concurrent inference");
-            return generate(request, sink);
-        });
+        dotori::serve(
+            std::stoi(argv[1]),
+            [&](const auto& request, const auto& sink) {
+                std::unique_lock lock(active, std::try_to_lock);
+                if (!lock) throw std::logic_error("Concurrent inference");
+                return generate(request, sink);
+            },
+            1, 8192);
     } else {
         return 2;
     }

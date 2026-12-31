@@ -40,6 +40,12 @@ Json error(const std::string& message, const char* type = "invalid_request_error
     return {{"error", {{"type", type}, {"message", message}, {"param", nullptr}, {"code", nullptr}}}};
 }
 
+Json error(const ContextWindowExceeded& e) {
+    auto body = error(e.what());
+    body["error"]["code"] = "context_length_exceeded";
+    return body;
+}
+
 struct Chat {
     Request request;
     bool stream = false;
@@ -87,8 +93,8 @@ Chat parse_chat(const std::string& body) {
         if (!j.contains(key)) continue;
         const auto& limit = j[key];
         require(limit.is_number_unsigned() && limit.get<std::uint64_t>() >= 1 &&
-                    limit.get<std::uint64_t>() <= 32768,
-                "Token limit must be an integer from 1 to 32768.");
+                    limit.get<std::uint64_t>() <= max_output_tokens,
+                "Token limit must be an integer from 1 to 262144.");
         request.max_tokens = limit.get<int>();
     }
     if (j.contains("temperature")) {
@@ -224,6 +230,8 @@ bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate) 
             packet["usage"] = usage(stats);
             if (!send(out, encode(packet))) return false;
         }
+    } catch (const ContextWindowExceeded& e) {
+        if (!send(out, encode(error(e)))) return false;
     } catch (const std::invalid_argument& e) {
         // HTTP headers have already been sent. Signal generation errors in-band.
         if (!send(out, encode(error(e.what())))) return false;
@@ -263,7 +271,7 @@ void serve(int port, Generate generate, unsigned slots, unsigned context) {
     server.new_task_queue = [workers = size_t(slots) + 5] {
         return new httplib::ThreadPool(workers, workers, 16);
     };
-    server.set_payload_max_length(1 << 20);
+    server.set_payload_max_length(16u << 20);
     server.set_read_timeout(10);
     server.set_write_timeout(10);
     server.set_tcp_nodelay(true);
@@ -279,7 +287,9 @@ void serve(int port, Generate generate, unsigned slots, unsigned context) {
     });
     // Codex needs the tool protocol and instructions in addition to the OpenAI model ID.
     auto catalog = Json::parse(codex_models);
-    catalog.at("models").at(0).at("context_window") = context;
+    auto& info = catalog.at("models").at(0);
+    info.at("context_window") = std::min(context, default_input_tokens);
+    info.at("max_context_window") = std::min(context, max_context_tokens - max_output_tokens);
     server.Get("/v1/codex/models", [body = encode(catalog)](const HttpRequest&, Response& res) {
         res.set_content(body, "application/json");
     });
@@ -311,6 +321,8 @@ void serve(int port, Generate generate, unsigned slots, unsigned context) {
                     [ticket, input = std::move(input), &generate](size_t, httplib::DataSink& out) {
                         return stream(out, input, generate);
                     });
+            } catch (const ContextWindowExceeded& e) {
+                reply(res, 400, error(e));
             } catch (const std::invalid_argument& e) {
                 reply(res, 400, error(e.what()));
             } catch (const Json::exception&) {

@@ -37,7 +37,7 @@ With the files under `models/`, use `make serve` for the main model or `make ser
 
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
-build/dotori serve --model "$MODEL" --ctx 8192 --batch 32 --port 8080
+build/dotori serve --model "$MODEL" --ctx 1048576 --batch 32 --port 8080
 ```
 
 In another terminal
@@ -51,7 +51,15 @@ curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"stream":true}'
 ```
 
-Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 2,048), and `stream_options.include_usage`. Reasoning consumes part of the token limit. The API reports the count of tokens between reasoning markers in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text. Increase the limit if a response finishes with `length` before emitting visible text.
+Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields include `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), and `stream_options.include_usage`. Set either `max_tokens` or `max_completion_tokens` to limit output. The API reports the hidden token count in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text.
+
+### Token limits
+
+The default and maximum context is 1,048,576 tokens per request. Use `--ctx` to set a smaller combined limit. The prompt includes instructions, tools, messages and formatting. Both endpoints accept JSON bodies up to 16 MiB.
+
+The default and maximum output is 262,144 tokens, including hidden reasoning and tool calls. Dotori rejects larger output limits. Generation stops at the requested limit or the remaining context, whichever comes first. A prompt that leaves no output space fails with `context_length_exceeded`.
+
+At the generation limit, Chat Completions reports `length` and Responses reports `incomplete` with reason `max_output_tokens`. See [Codex context settings](docs/sessions.md#context-and-compaction) for the client-side limits.
 
 ### Responses and tools
 
@@ -87,7 +95,7 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 
 Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
 
-The in-memory cache shares a 1 GiB budget across local clients and evicts the least recently used checkpoints first. It holds token IDs, attention keys and values, index keys, recurrent state and convolution history. Restarting the server clears it.
+The in-memory cache shares a 1 GiB budget across local clients and evicts the least recently used checkpoints first. It holds token IDs, attention keys and values, index keys, recurrent state and convolution history. Dotori skips checkpoints larger than the budget, roughly 50,000 tokens without MTP. Long prompts can still restore a matching shorter checkpoint. Restarting the server clears the cache.
 
 Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
 
@@ -97,7 +105,9 @@ Both API routes share three active slots by default. Use `--slots 1` for serial 
 
 Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. When two prompts share an upcoming cache checkpoint, the later request waits for it. HTTP threads handle streaming and disconnects independently of the Metal worker.
 
-Each slot has separate attention, convolution and recurrent state. Model weights, projection scratch space and the 1 GiB prompt cache are shared. Without MTP, each extra slot reserves about 190 MiB at the default context or 670 MiB at 32,768 tokens.
+Each slot has separate attention, convolution and recurrent state. Model weights, projection scratch space and the 1 GiB prompt cache are shared. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. Dotori releases it when a request ends or is cancelled. The log field `kv_capacity` reports allocated positions for that request.
+
+FP32 attention keys, values and index keys cost 20 KiB per allocated position, or 20 GiB for one full window. Active MTP adds 2.5 GiB at full length. Several long requests can exceed available memory alongside model weights. Use fewer slots or a smaller `--ctx` to bound peak memory.
 
 Server logs show `batched_steps` for the number of shared decode steps and `peak_batch` for the largest group that included the request. Per-request times overlap and include time spent waiting for peers. Use wall time for the entire workload.
 
@@ -107,7 +117,7 @@ Server logs show `batched_steps` for the number of shared decode steps and `peak
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
 - [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. Specialized kernels share one weight unpack across up to three dense inputs. Routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products.
 - [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
-- Context supports up to 32,768 tokens including generation. `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
+- `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
 - Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Once a sequence shares a decode step, it uses the target alone for the rest of that request. Nonzero temperature uses target-only categorical sampling.
 
 ## Single-request measurements

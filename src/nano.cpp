@@ -27,6 +27,7 @@ namespace {
 using U = uint32_t;
 using Clock = std::chrono::steady_clock;
 constexpr U max_slots = 3;
+constexpr size_t prefix_budget = 1ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
@@ -91,6 +92,7 @@ struct LayerState {
 struct State {
     LayerState cache[layers + 1];
     Buffer hidden;
+    U capacity = 0;
 };
 
 // The Metal worker owns the live state. Only token IDs and prefill heartbeats
@@ -133,7 +135,7 @@ struct Prefix {
     std::unique_ptr<std::byte[]> state;
     size_t bytes;
 };
-void check_metadata(const GGUF& file, bool draft) {
+void check_metadata(const GGUF& file, bool draft, U context) {
     if (file.string("general.architecture") != "nemochonk" ||
         file.integer("nemochonk.block_count") != (draft ? 41 : 40) ||
         file.integer("nemochonk.embedding_length") != D || file.integer("nemochonk.vocab_size") != vocab ||
@@ -146,6 +148,8 @@ void check_metadata(const GGUF& file, bool draft) {
         std::abs(file.real("nemochonk.expert_weights_scale") - 3.16) > 1e-4)
         throw std::runtime_error(draft ? "incorrect NemoChonk Nano MTP file"
                                        : "unsupported NemoChonk Nano configuration");
+    if (context > file.integer("nemochonk.context_length"))
+        throw std::invalid_argument("context exceeds model metadata");
 }
 } // namespace
 
@@ -168,19 +172,20 @@ struct Nano::Impl {
     Buffer tokens, streams, normed, shortcut, update, q, k, v, gate, alpha, beta, conv, attn;
     Buffer shared, wide, latent, router, id, probs, up, down, merged, grouped;
     Buffer index_q, index_gate, index_norm, index_scores, selected;
+    U index_stride = 0;
     Buffer logits, blocks, winners, draft_hidden;
     std::mt19937 rng{std::random_device{}()};
 
     explicit Impl(const Options& o)
         : opt(o), file(o.model), tokenizer(file), gpu(shaders(o.kernels)), target{file, {}, {}} {
-        if (!opt.batch || opt.batch > 256 || opt.context < 2 || opt.context > 32768)
-            throw std::invalid_argument("context must be 2..32768 and batch 1..256");
+        if (!opt.batch || opt.batch > 256 || opt.context < 2 || opt.context > max_context_tokens)
+            throw std::invalid_argument("context must be 2..1048576 and batch 1..256");
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
-        check_metadata(file, false);
+        check_metadata(file, false, o.context);
         target.mapping = gpu.bind(file.base(), file.size());
         if (!o.mtp.empty()) {
             draft = std::make_unique<GGUF>(o.mtp);
-            check_metadata(*draft, true);
+            check_metadata(*draft, true, o.context);
             auxiliary =
                 std::make_unique<Weights>(Weights{*draft, gpu.bind(draft->base(), draft->size()), {}});
         }
@@ -188,19 +193,14 @@ struct Nano::Impl {
         const U b = std::max(o.batch, outputs);
         for (auto& state : std::span(states).first(o.slots)) {
             state.hidden = floats(b * D);
-            for (U i = 0; i < layers + unsigned(bool(draft)); i++) {
+            for (U i = 0; i < layers; i++) {
+                if (mqa(i)) continue;
                 auto& s = state.cache[i];
-                if (mqa(i)) {
-                    s.k = floats(o.context * 256);
-                    s.v = floats(o.context * 256);
-                    s.index_k = floats(o.context * 128);
-                } else {
-                    s.memory = floats(state_size);
-                    s.history = floats(conv_size);
-                    // Unused checkpoint arguments still need a valid binding.
-                    s.saved_memory = draft ? floats(state_size) : s.memory;
-                    s.saved_history = draft ? floats(conv_size) : s.history;
-                }
+                s.memory = floats(state_size);
+                s.history = floats(conv_size);
+                // Unused checkpoint arguments still need a valid binding.
+                s.saved_memory = draft ? floats(state_size) : s.memory;
+                s.saved_history = draft ? floats(conv_size) : s.history;
             }
         }
         tokens = floats(b);
@@ -230,7 +230,6 @@ struct Nano::Impl {
         index_q = floats(b * 512);
         index_gate = floats(b * 4);
         index_norm = floats(b * D);
-        index_scores = floats(b * o.context);
         selected = floats(b * 2048);
         logits = floats(vocab * outputs);
         blocks = floats(1024 * outputs);
@@ -249,6 +248,38 @@ struct Nano::Impl {
         worker.join();
     }
     Buffer floats(size_t n) { return gpu.allocate(n * sizeof(float)); }
+    void kv_layer(LayerState& s, auto visit) const {
+        visit(s.k, 256 * sizeof(float));
+        visit(s.v, 256 * sizeof(float));
+        if (opt.context > 2048) visit(s.index_k, 128 * sizeof(float));
+    }
+    void kv_buffers(State& state, bool speculate, auto visit) const {
+        for (U i = 0; i < layers + unsigned(speculate); ++i)
+            if (mqa(i)) kv_layer(state.cache[i], visit);
+    }
+    // Grow only between completed dispatches. Keep each layer contiguous and
+    // replace one buffer at a time, so growth never duplicates the whole slot.
+    void reserve_kv(Sequence& seq, U needed) {
+        auto& state = *seq.state;
+        if (needed <= state.capacity) return;
+        if (needed > opt.context) throw std::logic_error("invalid KV position");
+        const U growth = std::clamp(state.capacity / 2, 256u, 65536u);
+        const U target = std::max(needed, state.capacity + growth);
+        const U capacity = std::min(opt.context, div_up(target, 256) * 256);
+        kv_buffers(state, seq.speculate,
+                   [&](Buffer& b, size_t width) { gpu.resize(b, capacity * width, seq.pos * width); });
+        // Indexing runs one sequence at a time, even during batched decode.
+        if (capacity > 2048 && capacity > index_stride) {
+            gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, 2u));
+            index_stride = capacity;
+        }
+        state.capacity = capacity;
+    }
+    void release_kv(State& state) {
+        // Include any partially grown buffers after an allocation failure.
+        kv_buffers(state, bool(draft), [&](Buffer& b, size_t) { gpu.resize(b, 0); });
+        state.capacity = 0;
+    }
     static Buffer rows(Buffer b, U start, U count, U width = D) {
         return b.slice(4ull * start * width, 4ull * count * width);
     }
@@ -347,7 +378,7 @@ struct Nano::Impl {
                  w.floats("indexer.q_norm.bias", D));
             linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
             linear(w.matrix("indexer.proj", D, 4), input, index_gate, n);
-            Arg shape(pos, opt.context);
+            Arg shape(pos, index_stride);
             gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
                        {index_q, s.index_k, index_gate, index_scores, shape});
             gpu.launch("select_keys", {n}, 256, {index_scores, rows(selected, row, n, 2048), shape});
@@ -487,33 +518,36 @@ struct Nano::Impl {
 
     // Only visit live state at a completed batch boundary, after gpu.finish().
     // The recurrent layers cannot rewind by merely shortening the attention KV.
-    void prefix_buffers(State& state, U pos, bool speculate, auto visit) {
-        for (U i = 0; i < layers + unsigned(speculate); ++i) {
+    void prefix_buffers(State& state, U pos, bool speculate, auto visit) const {
+        kv_buffers(state, speculate, [&](Buffer b, size_t width) { visit(b, pos * width); });
+        for (U i = 0; i < layers; ++i) {
+            if (mqa(i)) continue;
             auto& s = state.cache[i];
-            if (mqa(i)) {
-                visit(rows(s.k, 0, pos, 256));
-                visit(rows(s.v, 0, pos, 256));
-                if (opt.context > 2048) visit(rows(s.index_k, 0, pos, 128));
-            } else {
-                visit(s.memory);
-                visit(s.history);
-            }
+            visit(s.memory, s.memory.bytes);
+            visit(s.history, s.history.bytes);
         }
     }
 
-    U restore_prefix(State& state, std::span<const int> prompt, bool speculate) {
+    size_t prefix_size(State& state, U pos, bool speculate) const {
+        size_t bytes = (pos + unsigned(speculate)) * sizeof(int);
+        prefix_buffers(state, pos, speculate, [&](Buffer, size_t size) { bytes += size; });
+        return bytes;
+    }
+
+    U restore_prefix(Sequence& seq) {
         auto best = prefixes.end();
         for (auto it = prefixes.begin(); it != prefixes.end(); ++it) {
-            if (it->speculate != speculate || it->pos >= prompt.size()) continue;
+            if (it->speculate != seq.speculate || it->pos >= seq.prompt.size()) continue;
             if (best != prefixes.end() && it->pos <= best->pos) continue;
-            if (std::equal(it->key.begin(), it->key.end(), prompt.begin())) best = it;
+            if (std::equal(it->key.begin(), it->key.end(), seq.prompt.begin())) best = it;
         }
         if (best == prefixes.end()) return 0;
+        reserve_kv(seq, best->pos);
         prefixes.splice(prefixes.begin(), prefixes, best);
         auto* src = best->state.get();
-        prefix_buffers(state, best->pos, speculate, [&](Buffer b) {
-            std::memcpy(gpu.host(b), src, b.bytes);
-            src += b.bytes;
+        prefix_buffers(*seq.state, best->pos, seq.speculate, [&](Buffer b, size_t bytes) {
+            std::memcpy(gpu.host(b.slice(0, bytes)), src, bytes);
+            src += bytes;
         });
         return best->pos;
     }
@@ -521,20 +555,17 @@ struct Nano::Impl {
     void save_prefix(State& slot, std::span<const int> prompt, U pos, bool speculate) {
         // Draft row pos-1 already consumed token pos. Include it in the exact match.
         auto key = prompt.first(pos + unsigned(speculate));
-        size_t bytes = 0;
-        prefix_buffers(slot, pos, speculate, [&](Buffer b) { bytes += b.bytes; });
-        constexpr size_t budget = 1ull << 30;
-        size_t total = bytes + key.size_bytes();
-        if (total > budget) return;
-        while (prefix_bytes + total > budget) {
+        const size_t total = prefix_size(slot, pos, speculate);
+        if (total > prefix_budget) return;
+        while (prefix_bytes + total > prefix_budget) {
             prefix_bytes -= prefixes.back().bytes;
             prefixes.pop_back();
         }
-        auto state = std::make_unique_for_overwrite<std::byte[]>(bytes);
+        auto state = std::make_unique_for_overwrite<std::byte[]>(total - key.size_bytes());
         auto* dst = state.get();
-        prefix_buffers(slot, pos, speculate, [&](Buffer b) {
-            std::memcpy(dst, gpu.host(b), b.bytes);
-            dst += b.bytes;
+        prefix_buffers(slot, pos, speculate, [&](Buffer b, size_t bytes) {
+            std::memcpy(dst, gpu.host(b.slice(0, bytes)), bytes);
+            dst += bytes;
         });
         prefixes.push_front({pos, speculate, {key.begin(), key.end()}, std::move(state), total});
         prefix_bytes += total;
@@ -558,6 +589,7 @@ struct Nano::Impl {
         if (!opt.cache || older.speculate != next.speculate) return false;
         const auto pos = (older.prompt.size() - 1) / opt.batch * opt.batch;
         if (!pos || older.pos >= pos || next.prompt.size() <= pos) return false;
+        if (prefix_size(*older.state, U(pos), older.speculate) > prefix_budget) return false;
         return std::equal(older.prompt.begin(), older.prompt.begin() + pos + unsigned(older.speculate),
                           next.prompt.begin());
     }
@@ -565,11 +597,12 @@ struct Nano::Impl {
     void prefill(Sequence& s) {
         const std::span<const int> prompt = s.prompt;
         if (s.pos == 0) {
-            s.pos = restore_prefix(*s.state, prompt, s.speculate);
+            s.pos = restore_prefix(s);
             s.stats.cached_tokens = int(s.pos);
         }
         const U n = std::min(opt.batch, U(prompt.size()) - s.pos);
         const bool final = s.pos + n == prompt.size();
+        reserve_kv(s, s.pos + n);
         advance(std::array{&s}, prompt.subspan(s.pos, n), unsigned(final));
         if (s.speculate && n > unsigned(final))
             predict(s, prompt.subspan(s.pos + 1, n - unsigned(final)), s.state->hidden, false);
@@ -624,6 +657,7 @@ struct Nano::Impl {
         for (U i = 0; i < n; ++i) {
             auto& s = *batch[i];
             // A shared step advances only the target. Never resume a stale draft.
+            if (s.speculate) kv_layer(s.state->cache[layers], [&](Buffer& b, size_t) { gpu.resize(b, 0); });
             s.speculate = false;
             s.batched_steps += n > 1;
             s.peak_batch = std::max(s.peak_batch, n);
@@ -654,7 +688,8 @@ struct Nano::Impl {
         if (stats.completion_tokens > 1 && elapsed > 0)
             std::cerr << " decode_tps=" << (stats.completion_tokens - 1) / elapsed;
         if (s.tested) std::cerr << " accepted=" << s.accepted << "/" << s.tested;
-        std::cerr << " batched_steps=" << s.batched_steps << " peak_batch=" << s.peak_batch << '\n';
+        std::cerr << " batched_steps=" << s.batched_steps << " peak_batch=" << s.peak_batch
+                  << " kv_capacity=" << s.state->capacity << '\n';
     }
 
     void schedule() {
@@ -690,7 +725,10 @@ struct Nano::Impl {
                 }
                 try {
                     if (s.pos < s.prompt.size()) prefill(s);
-                    if (s.remaining && s.current >= 0) ready[count++] = &s;
+                    if (s.remaining && s.current >= 0) {
+                        reserve_kv(s, s.pos + (s.speculate && s.remaining >= 2 ? 2 : 1));
+                        ready[count++] = &s;
+                    }
                 } catch (...) {
                     gpu.discard();
                     s.finish(std::current_exception());
@@ -712,8 +750,13 @@ struct Nano::Impl {
                     report(*job);
                     job->finish();
                 }
+                release_kv(*job->state);
                 return true;
             });
+            if (active.empty() && index_stride) {
+                gpu.resize(index_scores, 0);
+                index_stride = 0;
+            }
         }
     }
 
@@ -721,8 +764,9 @@ struct Nano::Impl {
         auto s = std::make_shared<Sequence>();
         s->prompt = tokenizer.chat(r);
         if (s->prompt.empty() || s->prompt.size() >= opt.context)
-            throw std::invalid_argument("prompt exceeds context");
-        if (r.max_tokens <= 0 || !(r.temperature >= 0 && r.temperature <= 2))
+            throw ContextWindowExceeded("prompt exceeds context");
+        if (r.max_tokens <= 0 || U(r.max_tokens) > max_output_tokens ||
+            !(r.temperature >= 0 && r.temperature <= 2))
             throw std::invalid_argument("invalid sampling parameters");
         s->temperature = r.temperature;
         s->stats.prompt_tokens = int(s->prompt.size());

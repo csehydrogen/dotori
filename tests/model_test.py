@@ -15,15 +15,17 @@ import time
 from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
 DEFAULT_BATCH = 32
-LONG_LIMIT = 160
+LONG_LIMIT = 256  # Cross the initial KV allocation during decode.
 
 
 @contextmanager
-def server(args, draft, stderr=None, *, cache=True):
+def server(args, draft, stderr=None, *, cache=True, context=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [args.binary, "serve", "--port", str(port), "--model", args.model]
+    if context is not None:
+        command.extend(["--ctx", str(context)])
     if not cache:
         command.append("--no-cache")
     if draft:
@@ -197,11 +199,25 @@ def exercise(port, draft):
     return answer, second, tool_roundtrip(port), prefix_cache(port, draft)
 
 
+def context_limits(args):
+    # Exercise the true generation boundary cheaply, including hidden output.
+    with server(args, False, context=64) as port:
+        prompt = "Count from 1 to 300. One integer per line."
+        status, _, data = request(port, RESPONSES, response(prompt), timeout=300)
+        result = json.loads(data)
+        assert status == 200 and result["status"] == "incomplete", result
+        assert result["usage"]["total_tokens"] == 64, result
+        assert result["incomplete_details"]["reason"] == "max_output_tokens", result
+        status, _, data = request(port, CHAT, chat(" red" * 64))
+        assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
+
+
 def cancel_prefill(port):
     headers = {"Content-Type": "application/json"}
     with closing(HTTPConnection(HOST, port, timeout=300)) as queued:
         with closing(HTTPConnection(HOST, port, timeout=300)) as active:
-            body = chat(" red" * 2048, stream=True)
+            # Admit a prompt beyond the former 32K limit, then cancel early.
+            body = chat(" red" * 65536, stream=True)
             active.request("POST", CHAT, json.dumps(body), headers)
             with active.getresponse() as stream:
                 # The role event confirms admission of the long request.
@@ -253,6 +269,8 @@ def run_model(args, draft):
     with ThreadPoolExecutor(max_workers=1) as pool, os.fdopen(writer, "w") as log:
         capture_task = pool.submit(capture, reader)
         with server(args, draft, stderr=log) as port:
+            status, _, data = request(port, RESPONSES, response(" red" * 1048576), timeout=60)
+            assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
             answers = exercise(port, draft)
             cold_siblings(port)
             cancel_prefill(port)
@@ -263,6 +281,9 @@ def run_model(args, draft):
     # Count processed tokens so this check is independent of GPU speed.
     cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)
     assert cancelled and 0 < int(cancelled[1]) < int(cancelled[2]), "prefill ran to completion"
+    assert int(cancelled[2]) > 65536, cancelled
+    capacities = [int(n) for n in re.findall(r"kv_capacity=(\d+)", output)]
+    assert min(capacities) == 256 and 2176 <= max(capacities) < 4096, capacities
     check_batching(output)
     if draft:
         check_mtp(output)
@@ -276,6 +297,7 @@ if __name__ == "__main__":
     parser.add_argument("--mtp")
     args = parser.parse_args()
     expected = run_model(args, False)
+    context_limits(args)
     if args.mtp:
         actual = run_model(args, True)
         assert actual == expected, "greedy output or token counts changed with MTP"

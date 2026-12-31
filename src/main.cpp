@@ -15,8 +15,8 @@ unsigned number(std::string_view text) {
 }
 void usage() {
     std::cout << "dotori serve --model FILE [--port 8080] [--slots 3] [--no-cache]\n"
-                 "dotori run --model FILE --prompt TEXT [--max-tokens 2048] [--effort low|high|max]\n"
-                 "Options: --mtp FILE --ctx 8192 --batch 32 --kernels kernels\n";
+                 "dotori run --model FILE --prompt TEXT [--max-tokens 262144] [--effort low|high|max]\n"
+                 "Options: --mtp FILE --ctx 1048576 --batch 32 --kernels kernels\n";
 }
 } // namespace
 int main(int argc, char** argv) try {
@@ -55,9 +55,12 @@ int main(int argc, char** argv) try {
             opt.slots = number(v);
         else if (key == "--prompt" && cmd == "run")
             req.messages.push_back({"user", v});
-        else if (key == "--max-tokens" && cmd == "run")
-            req.max_tokens = int(number(v));
-        else if (key == "--effort" && cmd == "run")
+        else if (key == "--max-tokens" && cmd == "run") {
+            unsigned limit = number(v);
+            if (limit > dotori::max_output_tokens)
+                throw std::invalid_argument("--max-tokens must be 1..262144");
+            req.max_tokens = int(limit);
+        } else if (key == "--effort" && cmd == "run")
             req.reasoning_effort = v;
         else
             throw std::invalid_argument("unknown option " + std::string(key));

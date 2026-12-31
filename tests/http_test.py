@@ -123,6 +123,7 @@ class HttpTest(Fixture):
         model, = self.call(path="/v1/codex/models?client_version=0.180.0")["models"]
         self.assertEqual(model["slug"], models["data"][0]["id"])
         self.assertEqual(model["context_window"], 8192)
+        self.assertEqual(model["max_context_window"], 8192)
         self.assertEqual(model["input_modalities"], ["text"])
         self.assertIs(model["supports_search_tool"], True)
         self.assertTrue(model["base_instructions"])
@@ -138,7 +139,7 @@ class HttpTest(Fixture):
         self.assertEqual(result["usage"], {"prompt_tokens": 3, "completion_tokens": n,
                                             "total_tokens": 3 + n})
         self.assertEqual(self.call(chat("options"))["choices"][0]["message"]["content"],
-                         "user:options low 0.000000 2048")
+                         "user:options low 0.000000 262144")
         reasoning = self.call(chat("reasoning"))["usage"]
         self.assertEqual(reasoning["prompt_tokens_details"]["cached_tokens"], 2)
         self.assertEqual(reasoning["completion_tokens_details"]["reasoning_tokens"], 4)
@@ -166,6 +167,29 @@ class HttpTest(Fixture):
         self.assertNotIn("usage", limited[-1])
         self.assertEqual(limited[-2]["choices"][0]["delta"]["content"], "\ufffd")
 
+    def test_output_limits(self):
+        for key in ("max_tokens", "max_completion_tokens"):
+            with self.subTest(key=key):
+                result = self.call(chat("options", **{key: 262144}))
+                self.assertEqual(result["choices"][0]["message"]["content"], "user:options low 0.000000 262144")
+                self.call(chat(**{key: 262145}), 400)
+        result = self.call(response("options", max_output_tokens=262144), path=RESPONSES)
+        self.assertEqual(result["output"][0]["content"][0]["text"], "user:options low 0.000000 262144")
+        over_limit = self.call(response(max_output_tokens=262145), 400, path=RESPONSES)
+        self.assertIsNone(over_limit["error"]["code"])
+
+    def test_payload_size(self):
+        self.call(response("a" * (1 << 20)), path=RESPONSES)
+        self.call(b"a" * ((16 << 20) + 1), 413)
+
+    def test_context_overflow(self):
+        for result in (self.call(chat("too-long"), 400), self.call(response("too-long"), 400, RESPONSES),
+                       self.stream(prompt="too-long")[-1]):
+            self.assertEqual(result["error"]["type"], "invalid_request_error")
+            self.assertEqual(result["error"]["code"], "context_length_exceeded")
+        failed = self.events(response("too-long"), "failed")[-1]["response"]
+        self.assertEqual(failed["error"]["code"], "context_length_exceeded")
+
     def test_errors(self):
         for invalid in (b"{", b"{}", b"null", b"[" * 2000 + b"]" * 2000, b"\xff",
                         chat(model="wrong"), chat(messages=[]), chat(messages=[{"role": "user"}]),
@@ -175,14 +199,12 @@ class HttpTest(Fixture):
                         chat(max_tokens=1, max_completion_tokens=1), chat(max_tokens=0),
                         chat(max_tokens=True), chat(max_tokens=1.5), chat(max_tokens=2**64 - 1),
                         chat(temperature=-1), chat(temperature=True), chat(temperature=2.1),
-                        chat(tools=[]), chat("too-long"), json.dumps(chat()).encode() + b"\0junk"):
+                        chat(tools=[]), json.dumps(chat()).encode() + b"\0junk"):
             with self.subTest(invalid=repr(invalid)[:100]):
                 self.call(invalid, 400)
         self.call(chat(), 415, content_type="text/plain")
-        self.call(b"a" * (1024 * 1024 + 1), 413)
         self.assertNotIn("Private", str(self.call(chat("fail"), 500)))
         self.assertEqual(self.stream(prompt="fail")[-1]["error"]["type"], "server_error")
-        self.assertEqual(self.stream(prompt="too-long")[-1]["error"]["type"], "invalid_request_error")
 
     def test_responses(self):
         result = self.call(response(), path=RESPONSES)
@@ -203,7 +225,7 @@ class HttpTest(Fixture):
         for level, expected in (("none", "low"), ("medium", "low"), ("xhigh", "max")):
             body = response("options", reasoning={"effort": level, "summary": "detailed"})
             result = self.events(body)[-1]["response"]
-            self.assertEqual(result["output"][0]["content"][0]["text"], f"user:options {expected} 0.000000 2048")
+            self.assertEqual(result["output"][0]["content"][0]["text"], f"user:options {expected} 0.000000 262144")
         limited = self.call(response("reasoning"), path=RESPONSES)
         self.assertEqual(limited["status"], "incomplete")
         self.assertEqual(limited["incomplete_details"]["reason"], "max_output_tokens")
@@ -386,7 +408,6 @@ class HttpTest(Fixture):
             with self.subTest(body=repr(body)[:100]):
                 self.call(body, 400, RESPONSES)
         self.call(response(), 415, RESPONSES, content_type="text/plain")
-        self.call(response("too-long"), 400, RESPONSES)
         self.assertNotIn("Private", str(self.events(response("fail"), "failed")))
 
 
@@ -444,7 +465,8 @@ class ConcurrentQueueTest(QueueTest):
 
     def test_catalog_context(self):
         model, = self.call(path="/v1/codex/models")["models"]
-        self.assertEqual(model["context_window"], 32768)
+        self.assertEqual(model["context_window"], 262144)
+        self.assertEqual(model["max_context_window"], 786432)
 
 
 if __name__ == "__main__":

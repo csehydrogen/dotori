@@ -1,11 +1,20 @@
 #pragma once
 
 #include <functional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace dotori {
+inline constexpr unsigned max_context_tokens = 1u << 20;
+inline constexpr unsigned max_output_tokens = 1u << 18;
+inline constexpr unsigned default_input_tokens = 1u << 18;
+
+struct ContextWindowExceeded : std::invalid_argument {
+    using std::invalid_argument::invalid_argument;
+};
+
 struct ToolCall {
     std::string id, name, arguments;
 };
@@ -16,7 +25,7 @@ struct Message {
 };
 struct Request {
     std::vector<Message> messages;
-    int max_tokens = 2048;
+    int max_tokens = max_output_tokens;
     float temperature = 0;
     std::string reasoning_effort = "low";
     // Serialized Mistral function definitions, or empty for text-only generation.

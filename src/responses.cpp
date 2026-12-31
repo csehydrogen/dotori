@@ -217,6 +217,9 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
             response["incomplete_details"] = {{"reason", "max_output_tokens"}};
             if (send) out.emit("response.incomplete", {{"response", response}});
         }
+    } catch (const ContextWindowExceeded& e) {
+        if (!send) throw;
+        out.fail("context_length_exceeded", e.what());
     } catch (const std::invalid_argument& e) {
         if (!send) throw;
         out.fail("invalid_request_error", e.what());

@@ -6,7 +6,7 @@ namespace dotori {
 struct Options {
     std::string model, mtp;
     std::string kernels = "kernels";
-    unsigned context = 8192;
+    unsigned context = max_context_tokens;
     unsigned batch = 32;
     bool cache = true;
     unsigned slots = 1;
