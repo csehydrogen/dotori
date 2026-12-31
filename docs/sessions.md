@@ -44,6 +44,18 @@ The catalog enables client-side tool search. Codex sends a smaller initial set o
 
 If you see `Expected model 'dotori'.` after switching providers, Codex may still be sending the previous model name. Check that `curl -fsS http://127.0.0.1:8080/v1/codex/models` returns a model with `"slug": "dotori"`. Verify the catalog URL and port in the active client's configuration. Restart the client and check the new chat's model picker.
 
+### Model instructions
+
+Dotori supplies its coding instructions through `model_messages.instructions_template` in the [model catalog](../tools/codex-models.json). Codex 0.180.0 sends the template as a developer message. Dotori treats that message as system text. Direct API requests receive no extra prompt from the catalog.
+
+To inspect the instructions served to Codex, run
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/codex/models | jq -r '.models[0].model_messages.instructions_template'
+```
+
+After editing the template, rebuild with `make`, restart Dotori and start a fresh session once Codex refreshes its catalog. [Codex can recreate the legacy field](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L1135-L1166) in `codex debug models` even though Dotori omits `base_instructions`.
+
 ### Context and compaction
 
 Dotori advertises `context_window = 262144` and `max_context_window = 1048576` at `/v1/codex/models`. Leave `model_context_window` unset for the default. To use the maximum, set `model_context_window = 1048576` at the top level of the Dotori profile's `config.toml`.

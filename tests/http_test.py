@@ -127,7 +127,10 @@ class HttpTest(Fixture):
         self.assertNotIn("effective_context_window_percent", model)
         self.assertEqual(model["input_modalities"], ["text"])
         self.assertIs(model["supports_search_tool"], True)
-        self.assertTrue(model["base_instructions"])
+        self.assertNotIn("base_instructions", model)
+        template = model["model_messages"]["instructions_template"]
+        self.assertIsInstance(template, str)
+        self.assertTrue(template.strip())
         self.call(status=404, path="/missing")
 
     def test_chat(self):
