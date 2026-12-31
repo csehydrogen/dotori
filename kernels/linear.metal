@@ -247,11 +247,10 @@ kernel void dotori_gemv(device const uchar *w [[buffer(0)]], device const float 
 namespace dotlinear {
 template <Format F, uint R, uint T>
 inline void decode_rows(device const uchar *w, device const float4 *x, device float *y,
-                        uint4 p, uint2 e, uint3 g, uint expert, uint row, uint lane) {
+                        uint4 p, uint token, uint flat, uint expert, uint row, uint lane) {
     uint step = stride(p.x, F);
-    uint flat = g.z * max(e.x, 1u) + g.y;
     w += (ulong(expert) * p.y + row) * step;
-    x += (e.y ? flat : g.z) * (p.x / 4);
+    x += token * (p.x / 4);
     y += flat * p.y + row;
     float acc[R][T] = {};
     for (uint k = lane*8; k < p.x; k += 256) {
@@ -282,13 +281,15 @@ kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4
     using namespace dotlinear;
     uint row = (g.x*4 + simd) * R;
     if (row >= p.y) return;
-    uint id = e.x ? ids[g.z*e.x + g.y] : 0;
+    uint flat = g.z * max(e.x, 1u) + g.y;
+    uint token = e.y ? flat : g.z;
+    uint id = e.x ? ids[flat] : 0;
     switch (p.w) {
-        case IQ3S: decode_rows<IQ3S,R,T>(w,x,y,p,e,g,id,row,lane); break;
-        case IQ3XXS: decode_rows<IQ3XXS,R,T>(w,x,y,p,e,g,id,row,lane); break;
-        case IQ4XS: decode_rows<IQ4XS,R,T>(w,x,y,p,e,g,id,row,lane); break;
-        case Q4K: decode_rows<Q4K,R,T>(w,x,y,p,e,g,id,row,lane); break;
-        case MXFP4: decode_rows<MXFP4,R,T>(w,x,y,p,e,g,id,row,lane); break;
+        case IQ3S: decode_rows<IQ3S,R,T>(w,x,y,p,token,flat,id,row,lane); break;
+        case IQ3XXS: decode_rows<IQ3XXS,R,T>(w,x,y,p,token,flat,id,row,lane); break;
+        case IQ4XS: decode_rows<IQ4XS,R,T>(w,x,y,p,token,flat,id,row,lane); break;
+        case Q4K: decode_rows<Q4K,R,T>(w,x,y,p,token,flat,id,row,lane); break;
+        case MXFP4: decode_rows<MXFP4,R,T>(w,x,y,p,token,flat,id,row,lane); break;
     }
 }
 template [[host_name("dotori_decode21")]] kernel decltype(proj_decode<2,1>) proj_decode<2,1>;
@@ -338,41 +339,41 @@ kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
 
 namespace dotlinear {
 
-// One tile contains 16 input vectors and 32 output channels. The group
-// cooperatively decodes 32 coefficients per channel in each K step.
-// Dense and grouped paths share the same math and packed weight layout.
-template <typename T>
+// Decode each 32x32 weight tile once for a full dense batch (M=32).
+// Routed tiles retain the 16 assignment layout of the grouping pass.
+template <uint M, Format F, typename T>
 inline void matmul(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
                    uint expert, uint row, uint first, uint n, device const uint *scatter, uint tid,
                    threadgroup float *arena) {
     using namespace mpp::tensor_ops;
     threadgroup T *weights = reinterpret_cast<threadgroup T *>(arena);
     threadgroup T *inputs = weights + 1024;
-    threadgroup float *outputs = arena + 1536;
+    // The barrier after the last K step frees the input tile for the result.
+    threadgroup float *outputs = arena;
     const uint r = tid / 4;
     const uint part = 8 * (tid % 4);
-    const uint step = stride(p.x, p.w);
+    const uint step = stride(p.x, F);
     const uint origin = (r < n) ? (e.x ? scatter[r] : first + r) : 0;
     const uint vec = e.y ? origin : (origin / max(e.x, 1u));
     const ulong offset = (ulong(expert)*p.y + row + r)*step;
 
-    auto a = tensor(inputs, dextents<int,2>(32,16));
+    auto a = tensor(inputs, dextents<int,2>(32,M));
     auto b = tensor(weights, dextents<int,2>(32,32));
-    auto c = tensor(outputs, dextents<int,2>(32,16));
-    constexpr auto problem = matmul2d_descriptor(16,32,32,false,true,false,
+    auto c = tensor(outputs, dextents<int,2>(32,M));
+    constexpr auto problem = matmul2d_descriptor(M,32,32,false,true,false,
                                                  matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<problem, execution_simdgroups<4>> op;
-    auto partial = op.get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    auto partial = op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
     for (uint step_k = 0; step_k < p.x; step_k += 32) {
         uint col = step_k + part;
         Octet v = {float4(0), float4(0)};
-        if (row + r < p.y && col < p.x) v = unpack(w + offset, col, p.x, p.w);
+        if (row + r < p.y && col < p.x) v = unpack(w + offset, col, p.x, F);
         uint dst = tid*8;
         for (uint j = 0; j < 4; ++j) {
             weights[dst+j] = T(v.lo[j]);
             weights[dst+4+j] = T(v.hi[j]);
         }
-        if (r < 16) {
+        if (r < M) {
             Octet q = {float4(0), float4(0)};
             if (r < n && col < p.x) q = read_input(x + ulong(vec)*p.x, col, p.x);
             for (uint j = 0; j < 4; ++j) {
@@ -393,18 +394,57 @@ inline void matmul(device const uchar *w, device const float *x, device float *y
     }
 }
 
+// Dispatch outside the K loop so each unpack uses a fixed block layout.
+template <uint M>
 inline void panel(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
                   uint expert, uint row, uint first, uint n, device const uint *scatter, uint tid,
                   threadgroup float *arena) {
-    if (p.w == F32 || p.w == BF16 || p.w == Q4K)
-        matmul<float>(w, x, y, p, e, expert, row, first, n, scatter, tid, arena);
-    else
-        matmul<half>(w, x, y, p, e, expert, row, first, n, scatter, tid, arena);
+#define PANEL(F, T) case F: return matmul<M,F,T>(w, x, y, p, e, expert, row, first, n, scatter, tid, arena)
+    switch (p.w) {
+        PANEL(F32, float);
+        PANEL(BF16, float);
+        PANEL(Q4K, float);
+        PANEL(F16, half);
+        PANEL(Q8, half);
+        PANEL(IQ3S, half);
+        PANEL(IQ3XXS, half);
+        PANEL(IQ2XXS, half);
+        PANEL(IQ2S, half);
+        PANEL(IQ4XS, half);
+        PANEL(MXFP4, half);
+    }
+#undef PANEL
+}
+
+// F32 and BF16 need no unpacking. MPP handles edge tiles using the full
+// tensor extents, including the narrow recurrent and routing projections.
+template <typename T>
+inline void dense(device const uchar *w, device const float *x, device float *y,
+                  uint4 p, uint row, uint first) {
+    using namespace mpp::tensor_ops;
+    // MPP requires unqualified tensor element types even for its two read operands.
+    auto inputs = const_cast<device float *>(x);
+    auto weights = reinterpret_cast<device T *>(const_cast<device uchar *>(w));
+    auto a = tensor(inputs, dextents<int,2>(p.x,p.z)).slice(0,first);
+    auto b = tensor(weights, dextents<int,2>(p.x,p.y)).slice(0,row);
+    auto c = tensor(y, dextents<int,2>(p.y,p.z)).slice(row,first);
+    constexpr auto problem = matmul2d_descriptor(32,32,static_cast<int>(dynamic_extent),false,true,false);
+    matmul2d<problem, execution_simdgroups<4>> op;
+    op.run(a, b, c);
+}
+
+template <Format F>
+inline void singleton(device const uchar *w, device const float *x, device float *y,
+                      uint4 p, uint2 e, uint flat, uint expert, uint row, uint tid) {
+    uint token = e.y ? flat : flat / e.x;
+    auto input = reinterpret_cast<device const float4 *>(x);
+    for (uint j = (tid / 32) * 4; j < 32; j += 16)
+        decode_rows<F,4,1>(w, input, y, p, token, flat, expert, row+j, tid%32);
 }
 
 } // namespace dotlinear
 
-// Grid shape (ceil(rows / 32), ceil(tokens / 16), max(routes, 1)).
+// Grid shape (ceil(rows / 32), ceil(tokens / 32), max(routes, 1)).
 // If the caller skips grouping, routed rows can involve different experts.
 kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
                         device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
@@ -412,9 +452,9 @@ kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float 
                         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     threadgroup float arena[2048];
     const uint row = g.x * 32;
-    const uint first = g.y * 16;
+    const uint first = g.y * 32;
     if (row >= p.y || first >= p.z) return;
-    const uint n = min(16u, p.z - first);
+    const uint n = min(32u, p.z - first);
     if (e.x) {
         for (uint i = 0; i < n; i++) {
             uint flat = (first + i)*e.x + g.z;
@@ -423,7 +463,9 @@ kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float 
         }
         return;
     }
-    dotlinear::panel(w, x, y, p, e, 0, row, first, n, ids, tid, arena);
+    if (p.w == dotlinear::F32) return dotlinear::dense<float>(w, x, y, p, row, first);
+    if (p.w == dotlinear::BF16) return dotlinear::dense<bfloat>(w, x, y, p, row, first);
+    dotlinear::panel<32>(w, x, y, p, e, 0, row, first, n, ids, tid, arena);
 }
 
 // Grid shape (ceil(rows / 32), routing map tile capacity, 1).
@@ -432,16 +474,26 @@ kernel void dotori_gemm_routed(device const uchar *w [[buffer(0)]], device const
                                constant uint2 &e [[buffer(5)]], device const uint *map [[buffer(6)]],
                                uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= map[0]) return;
-    threadgroup float arena[2048];
+    threadgroup float arena[1536];
     device const uint *tile = map + 1 + 18*g.y;
     const uint row = 32*g.x;
     // Each expert has consecutive tiles. All its rows must use the same
     // precision, even when atomic scatter leaves a one-row tail at 16k+1.
     // Only an expert with exactly one assignment can use the vector path.
     if (tile[1] == 1 && (g.y == 0 || map[1 + 18 * (g.y - 1)] != tile[0])) {
+        // Full quantized tiles can share one input load across four rows.
+        if (row + 32 <= p.y && p.x % 256 == 0) {
+            using namespace dotlinear;
+            switch (p.w) {
+                case IQ3S: return singleton<IQ3S>(w,x,y,p,e,tile[2],tile[0],row,tid);
+                case IQ3XXS: return singleton<IQ3XXS>(w,x,y,p,e,tile[2],tile[0],row,tid);
+                case IQ2S: return singleton<IQ2S>(w,x,y,p,e,tile[2],tile[0],row,tid);
+                case IQ2XXS: return singleton<IQ2XXS>(w,x,y,p,e,tile[2],tile[0],row,tid);
+            }
+        }
         for (uint j = tid / 32; j < 32 && row+j < p.y; j += 4)
             dotlinear::project_row(w, x, y, p, e, tile[2], tile[0], row+j, tid%32);
         return;
     }
-    dotlinear::panel(w, x, y, p, e, tile[0], row, 0, tile[1], tile+2, tid, arena);
+    dotlinear::panel<16>(w, x, y, p, e, tile[0], row, 0, tile[1], tile+2, tid, arena);
 }

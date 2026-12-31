@@ -3,19 +3,21 @@
 #include <metal_stdlib>
 using namespace metal;
 
-inline float total256(float a, uint i, threadgroup float* tmp) {
-    float s = simd_sum(a);
+template <typename T>
+inline T total256(T a, uint i, threadgroup T* tmp) {
+    T s = simd_sum(a);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!(i & 31)) tmp[i / 32] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return simd_sum((i & 31) < 8 ? tmp[i & 31] : 0.f);
+    return simd_sum((i & 31) < 8 ? tmp[i & 31] : T(0.f));
 }
-inline float max256(float a, uint i, threadgroup float* tmp) {
-    float s = simd_max(a);
+template <typename T>
+inline T max256(T a, uint i, threadgroup T* tmp) {
+    T s = simd_max(a);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (!(i & 31)) tmp[i / 32] = s;
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    return simd_max((i & 31) < 8 ? tmp[i & 31] : -INFINITY);
+    return simd_max((i & 31) < 8 ? tmp[i & 31] : T(-INFINITY));
 }
 
 kernel void hc_init(device const float* x [[buffer(0)]], device float* s [[buffer(1)]],
@@ -281,37 +283,58 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
 }
 
 // Multi-query attention: 16 query heads share one K/V head. No rotary encoding.
+// Prefill uses float2 to share each KV read across adjacent query heads.
+// Keep the scalar reduction order in each component, including the value sum.
+template <typename T>
 inline void mqa_head(device const float* queries, device const float* keys,
                      device const float* values, device const uint* chosen, device float* result,
-                     uint pos, uint2 tile, uint i, threadgroup float* logits, threadgroup float* tmp) {
+                     uint pos, uint2 tile, uint i, threadgroup T* logits, threadgroup T* tmp) {
+    constexpr bool paired = is_same_v<T, float2>;
     uint t = tile.y, n = min(pos + 1, 2048u);
-    uint qidx = (16 * t + tile.x) * 256;
+    uint qidx = (16 * t + tile.x * (paired ? 2 : 1)) * 256;
     uint l = i % 32;
     for (uint a = i / 32; a < n; a += 8) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
-        float accum = 0;
-        for (uint d = l; d < 256; d += 32)
-            accum += queries[qidx + d] * keys[j * 256 + d];
-        float score = simd_sum(accum) * 0.0625f;
+        T accum = 0;
+        for (uint d = l; d < 256; d += 32) {
+            T q = queries[qidx + d];
+            if constexpr (paired) q.y = queries[qidx + 256 + d];
+            accum += q * keys[j * 256 + d];
+        }
+        T score = simd_sum(accum) * 0.0625f;
         if (l == 0) logits[a] = score;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    float high = -INFINITY, sum = 0;
+    T high = -INFINITY, sum = 0;
     for (uint a = i; a < n; a += 256)
         high = max(high, logits[a]);
     high = max256(high, i, tmp);
     for (uint a = i; a < n; a += 256) {
-        float u = exp(logits[a] - high);
+        T u = exp(logits[a] - high);
         logits[a] = u;
         sum += u;
     }
     sum = total256(sum, i, tmp);
-    float acc = 0;
+    T acc = 0;
+    #pragma clang loop unroll_count(8)
     for (uint a = 0; a < n; a++) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
         acc += logits[a] * values[j * 256 + i];
     }
-    result[qidx + i] = acc / sum;
+    if constexpr (paired) {
+        result[qidx + i] = acc.x / sum.x;
+        result[qidx + 256 + i] = acc.y / sum.y;
+    } else {
+        result[qidx + i] = acc / sum;
+    }
+}
+
+kernel void prefill_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
+                        device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
+                        device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
+                        uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float2 logits[2048], tmp[8];
+    mqa_head(queries, keys, values, chosen, result, offset + tile.y, tile, i, logits, tmp);
 }
 
 kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],

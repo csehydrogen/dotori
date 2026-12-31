@@ -355,8 +355,12 @@ void attention(GPU& g, U offset) {
     Array<U> chosen(g, rows * 2048);
     auto selected = select_keys(g, offset, stride, score, chosen);
     Array q(g, rows * 16 * 256), keys(g, stride * 256), values(g, stride * 256), out(g, q.size);
+    Array paired(g, q.size);
     g.launch("causal_mqa", {16, rows}, 256, {q, keys, values, chosen, out, offset});
+    g.launch("prefill_mqa", {8, rows}, 256, {q, keys, values, chosen, paired, offset});
     g.finish();
+    for (U i = 0; i < q.size; ++i)
+        check("prefill_mqa", i, paired[i], out[i], 0);
     for (U t = 0; t < rows; ++t)
         for (U h = 0; h < 16; ++h) {
             const U base = (16 * t + h) * 256;
@@ -445,13 +449,34 @@ void greedy(GPU& g) {
     if (tokens[0] != UINT32_MAX) throw std::runtime_error("invalid logits became a valid token");
 }
 
+void parallel_projections(GPU& g) {
+    Array x(g, 256), input(g, 256), left(g, 256), right(g, 256), output(g, 256);
+    std::iota(x.data, x.data + x.size, 1.f);
+    g.launch("sum_rows2", {1}, 256, {x, x, input});
+    g.parallel(true, [&] {
+        g.launch("sum_rows2", {1}, 256, {x, input, left});
+        g.launch("sum_rows2", {1}, 256, {input, input, right});
+    });
+    g.launch("sum_rows2", {1}, 256, {left, right, output});
+    g.parallel(true, [&] {
+        g.launch("sum_rows2", {1}, 256, {x, output, left});
+        g.launch("sum_rows2", {1}, 256, {input, output, right});
+    });
+    // finish() still has work when the last encoder has already ended.
+    g.finish();
+    for (U i = 0; i < x.size; ++i) {
+        check("parallel.left", i, left[i], 8 * x[i], 0);
+        check("parallel.right", i, right[i], 9 * x[i], 0);
+    }
+}
+
 void failed_batch(GPU& g) {
     Array x(g, 1), abandoned(g, 1), next(g, 1);
     x[0] = 2;
     abandoned[0] = next[0] = 0;
     g.launch("sum_rows2", {1}, 1, {x, x, abandoned});
     try {
-        g.launch("sum_rows2", {0}, 1, {x, x, abandoned});
+        g.launch("sum_rows2", {0}, 1, {x, x, next});
         throw std::runtime_error("invalid grid was accepted");
     } catch (const std::invalid_argument&) {
         // The earlier write must be discarded along with the invalid launch.
@@ -460,6 +485,28 @@ void failed_batch(GPU& g) {
     g.finish();
     check("abandoned write", 0, abandoned[0], 0, 0);
     check("next write", 0, next[0], 4, 0);
+}
+
+void failed_parallel_batch(GPU& g) {
+    struct CallbackFailure {};
+    Array x(g, 1), serial(g, 1), parallel(g, 1), next(g, 1);
+    x[0] = 2;
+    serial[0] = parallel[0] = next[0] = 0;
+    g.launch("sum_rows2", {1}, 1, {x, x, serial});
+    try {
+        g.parallel(true, [&] {
+            g.launch("sum_rows2", {1}, 1, {x, x, parallel});
+            // Fail outside launch() so only parallel() can discard this batch.
+            throw CallbackFailure{};
+        });
+        throw std::runtime_error("parallel callback failure was swallowed");
+    } catch (const CallbackFailure&) {
+    }
+    g.launch("sum_rows2", {1}, 1, {x, x, next});
+    g.finish();
+    check("abandoned serial write", 0, serial[0], 0, 0);
+    check("abandoned parallel write", 0, parallel[0], 0, 0);
+    check("write after failed callback", 0, next[0], 4, 0);
 }
 
 void resize_buffer(GPU& g) {
@@ -547,7 +594,9 @@ int main(int argc, char** argv) try {
     head_norm(gpu);
     greedy(gpu);
     sampling(gpu);
+    parallel_projections(gpu);
     failed_batch(gpu);
+    failed_parallel_batch(gpu);
     resize_buffer(gpu);
     batched_attention(gpu);
     long_selection(gpu);

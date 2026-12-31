@@ -66,6 +66,39 @@ Three more trials on the same M5 Max used [in-place KV reuse](../README.md#promp
 
 The final turn was 21.2× faster. The initial 44,450-token read still took about 139 seconds, so the whole session took 12.2% less time. In this workload the idle slot kept 66,816 KV positions plus a recurrent snapshot and token IDs, about 1.30 GiB beyond the shared cache.
 
+### Cold prefill
+
+The first long-session turn reads 44,450 uncached tokens and generates 28 tokens. A fresh run of the previous build took 139.20 seconds. The server spent 138.57 seconds on prefill and 0.63 seconds on decoding. The weights were already warm.
+
+Separate profiles measured 137.23 GPU seconds before optimization and 87.85 seconds afterward across the 1,389 full 32-token chunks. Metal timestamps sampled 36 chunks spread across the prompt. Each serial dispatch and each concurrent group of dense projections had its own timed encoder. The profiler divided overlapping intervals equally among active encoders. Instrumentation changes scheduling, so the shares below are estimates.
+
+| Share of sampled GPU time | Before | After |
+| --- | ---: | ---: |
+| Routed expert projections | 48.8% | 47.7% |
+| Dense projections | 32.0% | 30.2% |
+| Multi-query attention | 13.1% | 12.1% |
+| Index scoring and key selection | 2.3% | 3.7% |
+| Remaining work and gaps | 3.7% | 6.4% |
+
+The [projection kernels](../kernels/linear.metal) now specialize weight unpacking by format and reuse each dense tile across up to 32 tokens. Single-assignment quantized experts can reuse activation loads across four output rows. Independent projections run concurrently, and [attention](../kernels/nano.metal) shares key and value loads across pairs of query heads.
+
+The following medians cover three uninstrumented trials per build with oversized checkpoint reuse enabled. Both used the same M5 Max, IQ3_S weights, 32-token chunks and three slots with MTP disabled. The optimized build ran `make bench BENCH_ARGS="--repeat 3"`. All 51 requests matched the reference outputs, tool arguments and token counts.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Cold turn prefill | 138.86 s | 88.88 s |
+| Cold turn prefill tokens/s | 320.1 | 500.1 |
+| Cold turn wall time | 139.49 s | 89.39 s |
+| Final turn wall time | 1.13 s | 0.90 s |
+| Whole long session | 164.59 s | 106.06 s |
+| Conversation | 10.00 s | 7.82 s |
+| Coding | 36.49 s | 24.60 s |
+| Subagents | 10.42 s | 6.92 s |
+| Background | 24.26 s | 18.01 s |
+| Weighted session score | 102.64 | 148.04 |
+
+Cold turns took 89.29, 89.39 and 89.74 seconds. The median fell by 50.1 seconds (35.9%). Every final turn still reused 51,424 tokens. The score uses the original reference of 100 from before oversized checkpoint reuse.
+
 ## Reading results
 
 Each invocation saves a timestamped directory under `build/bench/`. It contains a summary, per-trial JSON and the server logs. Save runs you want to keep before `make clean`.
