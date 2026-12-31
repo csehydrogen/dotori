@@ -187,6 +187,17 @@ def cold_siblings(port):
         assert sorted(pool.map(sibling, [17, 23])) == [0, 256]
 
 
+def aligned_prefix(port):
+    # One uncached token beyond a 768-position checkpoint. Restoring 768
+    # positions first would immediately trigger geometric growth to 1,280.
+    for cached in (0, 768):
+        status, _, data = request(port, CHAT, chat(" green" * 754, max_tokens=1), timeout=300)
+        assert status == 200, data[:512]
+        usage = json.loads(data)["usage"]
+        assert usage["prompt_tokens"] == 769, usage
+        assert usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) == cached, usage
+
+
 def exercise(port, draft):
     english = "What is 6 times 7? Reply with the number only."
     korean = "다음 문장을 읽고 질문에 한국어 한 단어로 답하세요. 다람쥐가 도토리를 주웠어요. 다람쥐가 주운 것은 무엇인가요?"
@@ -273,6 +284,7 @@ def run_model(args, draft):
             assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
             answers = exercise(port, draft)
             cold_siblings(port)
+            aligned_prefix(port)
             cancel_prefill(port)
             # The short peer may finish before the disconnected sequence leaves its slot.
             assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
@@ -284,6 +296,7 @@ def run_model(args, draft):
     assert int(cancelled[2]) > 65536, cancelled
     capacities = [int(n) for n in re.findall(r"kv_capacity=(\d+)", output)]
     assert min(capacities) == 256 and 2176 <= max(capacities) < 4096, capacities
+    assert re.search(r"prompt=769 cached=768 .*kv_capacity=1024\b", output), output
     check_batching(output)
     if draft:
         check_mtp(output)

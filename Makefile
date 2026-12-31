@@ -7,7 +7,8 @@ CPPFLAGS += -Iinclude -isystem .deps $(PCRE_CFLAGS)
 CXXFLAGS += -O3 -g -std=c++20 -Wall -Wextra -MMD -MP
 LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
 HTTP_OBJS = build/http.o build/responses.o build/responses_request.o
-OBJS = build/main.o $(HTTP_OBJS) build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
+ENGINE_OBJS = build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
+OBJS = build/main.o $(HTTP_OBJS) $(ENGINE_OBJS)
 TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
 .PHONY: all serve serve-mtp test test-model bench clean
 all: build/dotori
@@ -48,6 +49,8 @@ build/gguf_test: tests/gguf_test.cpp build/gguf.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/gguf.o $(LDLIBS) -o $@
 build/tokenizer_test: tests/tokenizer_test.cpp build/tokenizer.o build/gguf.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/tokenizer.o build/gguf.o $(LDLIBS) -o $@
+build/engine_test: tests/engine_test.cpp $(ENGINE_OBJS)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(ENGINE_OBJS) $(LDLIBS) -o $@
 build/http_fixture: tests/http_fixture.cpp $(HTTP_OBJS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(HTTP_OBJS) $(LDLIBS) -o $@
 
@@ -58,9 +61,10 @@ test: build/dotori $(TESTS)
 	build/linear kernels
 	python3 tests/http_test.py build/http_fixture
 
-test-model: build/tokenizer_test build/dotori
+test-model: build/tokenizer_test build/engine_test build/dotori
 	test -n "$(MODEL)"
 	build/tokenizer_test "$(MODEL)"
+	build/engine_test "$(MODEL)"
 	python3 tests/model_test.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
 
 bench: build/dotori

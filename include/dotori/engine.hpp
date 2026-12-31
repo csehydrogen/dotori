@@ -4,6 +4,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace dotori {
@@ -44,6 +46,12 @@ struct Sink {
     std::function<bool(std::string_view)> text;
     // Only real control token IDs reach this callback. Literal marker text stays text.
     std::function<bool(ToolMarker)> marker = {};
+
+    Sink() = default;
+    template <class F>
+        requires std::is_invocable_r_v<bool, F&, std::string_view>
+    Sink(F text, std::function<bool(ToolMarker)> marker = {})
+        : text(std::move(text)), marker(std::move(marker)) {}
     bool operator()(std::string_view piece) const { return text(piece); }
 };
 using Generate = std::function<Stats(const Request&, const Sink&)>;

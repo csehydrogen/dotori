@@ -95,8 +95,8 @@ struct State {
     U capacity = 0;
 };
 
-// The Metal worker owns the live state. Only token IDs and prefill heartbeats
-// cross back to the caller, so a blocked socket cannot stall its peers.
+// The Metal worker owns the live state. Queue usage with each token or prefill
+// heartbeat so cancellation reports exactly what the caller has received.
 struct Sequence {
     Clock::time_point begin = Clock::now(), first;
     std::vector<int> prompt;
@@ -110,14 +110,18 @@ struct Sequence {
 
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<int> output;
+    struct Output {
+        int token;
+        Stats stats;
+    };
+    std::deque<Output> output;
     std::atomic<bool> cancelled = false;
     bool done = false;
     std::exception_ptr error;
 
     void send(int token) {
         std::lock_guard lock(mutex);
-        output.push_back(token);
+        output.push_back({token, stats});
         changed.notify_one();
     }
     void finish(std::exception_ptr failure = {}) {
@@ -542,7 +546,8 @@ struct Nano::Impl {
             if (std::equal(it->key.begin(), it->key.end(), seq.prompt.begin())) best = it;
         }
         if (best == prefixes.end()) return 0;
-        reserve_kv(seq, best->pos);
+        // Leave room for the first uncached chunk before copying the checkpoint.
+        reserve_kv(seq, std::min(U(seq.prompt.size()), best->pos + opt.batch));
         prefixes.splice(prefixes.begin(), prefixes, best);
         auto* src = best->state.get();
         prefix_buffers(*seq.state, best->pos, seq.speculate, [&](Buffer b, size_t bytes) {
@@ -607,6 +612,7 @@ struct Nano::Impl {
         if (s.speculate && n > unsigned(final))
             predict(s, prompt.subspan(s.pos + 1, n - unsigned(final)), s.state->hidden, false);
         s.pos += n;
+        s.stats.prompt_tokens = int(s.pos);
         if (final) {
             s.first = Clock::now();
             s.last = n - 1;
@@ -714,7 +720,7 @@ struct Nano::Impl {
             // Admit new work every iteration. Bound prefill work per sequence
             // so an arriving long prompt cannot monopolize the Metal stream.
             Sequence* ready[max_slots];
-            U count = 0;
+            auto* end = ready;
             for (auto it = active.begin(); it != active.end(); ++it) {
                 auto& s = **it;
                 if (s.cancelled) continue;
@@ -727,20 +733,24 @@ struct Nano::Impl {
                     if (s.pos < s.prompt.size()) prefill(s);
                     if (s.remaining && s.current >= 0) {
                         reserve_kv(s, s.pos + (s.speculate && s.remaining >= 2 ? 2 : 1));
-                        ready[count++] = &s;
+                        *end++ = &s;
                     }
                 } catch (...) {
                     gpu.discard();
                     s.finish(std::current_exception());
                 }
             }
-            if (count) {
+            // A row can cancel while a peer prefills. Avoid a shared step that
+            // would discard the surviving sequence's draft unnecessarily.
+            end = std::remove_if(ready, end, [](Sequence* s) { return s->cancelled.load(); });
+            Batch batch(ready, end);
+            if (!batch.empty()) {
                 try {
-                    decode({ready, count});
+                    decode(batch);
                 } catch (...) {
                     gpu.discard();
-                    for (U i = 0; i < count; ++i)
-                        ready[i]->finish(std::current_exception());
+                    for (auto* s : batch)
+                        s->finish(std::current_exception());
                 }
             }
             std::erase_if(active, [&](const auto& job) {
@@ -769,7 +779,6 @@ struct Nano::Impl {
             !(r.temperature >= 0 && r.temperature <= 2))
             throw std::invalid_argument("invalid sampling parameters");
         s->temperature = r.temperature;
-        s->stats.prompt_tokens = int(s->prompt.size());
         s->remaining = std::min(U(r.max_tokens), opt.context - U(s->prompt.size()));
         s->speculate = draft && r.temperature == 0 && s->remaining >= 3;
         {
@@ -806,12 +815,13 @@ struct Nano::Impl {
                     stats.reasoning_tokens = reasoning;
                     return stats;
                 }
-                int token = s->output.front();
+                auto [token, stats] = s->output.front();
                 s->output.pop_front();
                 lock.unlock();
                 if (!deliver(token)) {
                     s->cancelled = true;
-                    return {};
+                    stats.reasoning_tokens = reasoning;
+                    return stats;
                 }
             }
         } catch (...) {
