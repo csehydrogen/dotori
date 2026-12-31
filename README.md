@@ -45,6 +45,7 @@ In another terminal
 ```sh
 curl -sS http://127.0.0.1:8080/health
 curl -sS http://127.0.0.1:8080/v1/models
+curl -sS http://127.0.0.1:8080/v1/codex/models
 curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"stream":true}'
@@ -74,7 +75,9 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 
 - `input` accepts text or a list of messages, calls and matching results. Messages support system, developer, user and assistant roles, with strings or text parts. `instructions` supplies a system message.
 - `tools` accepts functions and namespaces of functions. `tool_choice` accepts `auto`, `none`, `required` or a named function. `parallel_tool_calls` defaults to true. A required choice guides generation and fails if the model returns no call.
+- For [client-executed tool search](https://developers.openai.com/api/docs/guides/tools-tool-search/), declare `tool_search` with `execution: "client"`. When Dotori emits a `tool_search_call`, look up its argument object and return a matching `tool_search_output`. Include the call ID and the functions or namespaces that the client authorizes for this request.
 - Dotori validates declared names and JSON object syntax before emitting any calls from a group. It buffers arguments until generation stops. Truncated calls are discarded. Strict schema enforcement, hosted tools and image inputs are unsupported.
+- Codex can include optional cached search by default. Dotori skips `{"type":"web_search","external_web_access":false}` for `auto` and `none`. Live or required search is rejected.
 - `max_output_tokens` and `temperature` follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and never returns hidden reasoning.
 - Replay history on every turn. Omit `store` or use `false`. Stored responses and `previous_response_id` are unsupported.
 

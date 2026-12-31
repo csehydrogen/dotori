@@ -56,7 +56,7 @@ std::string qualified(const Json& item) {
                : name(item);
 }
 
-void input_messages(const Json& input, Request& request) {
+void input_messages(const Json& input, Request& request, const auto& load_tools) {
     auto& messages = request.messages;
     if (input.is_string()) {
         messages.push_back({"user", input.get<std::string>()});
@@ -64,41 +64,63 @@ void input_messages(const Json& input, Request& request) {
     }
     require(input.is_array() && !input.empty(), "Expected text or a nonempty input array.");
     // A parallel batch may return results in any order. The tokenizer restores call order.
-    std::set<std::string> seen, pending;
+    std::set<std::string> seen;
+    std::map<std::string, std::string> pending;
     for (const auto& item : input) {
         const auto type = item.value("type", "message");
         if (type == "message") {
             fields(item, {"type", "role", "content", "id", "status", "phase"});
-            require(pending.empty(), "Missing function_call_output before next message.");
+            require(pending.empty(), "Missing tool output before next message.");
             auto role = item.at("role").get<std::string>();
             if (role == "developer") role = "system";
             require(role == "system" || role == "user" || role == "assistant", "Unsupported input role.");
             messages.push_back({role, content(item.at("content"))});
-        } else if (type == "function_call") {
-            fields(item, {"type", "name", "namespace", "arguments", "call_id", "id", "status"});
+        } else if (type == "function_call" || type == "tool_search_call") {
             require(pending.empty() || messages.back().role == "assistant",
                     "Finish the previous batch of function calls first.");
             auto id = item.at("call_id").get<std::string>();
             require(!id.empty() && seen.insert(id).second, "Expected a unique, nonempty call_id.");
-            pending.insert(id);
-            auto args = item.at("arguments").get<std::string>();
-            require(valid_arguments(args), "Function arguments must encode a JSON object.");
+            ToolCall call{id, {}, {}};
+            if (type == "tool_search_call") {
+                fields(item, {"type", "execution", "arguments", "call_id", "id", "status"});
+                require(item.at("execution") == "client" && item.at("arguments").is_object() &&
+                            item.value("status", "completed") == "completed",
+                        "Expected a completed client tool search with object arguments.");
+                call.name = "tool_search";
+                call.arguments = item.at("arguments").dump();
+                pending.emplace(id, "tool_search_output");
+            } else {
+                fields(item, {"type", "name", "namespace", "arguments", "call_id", "id", "status"});
+                call.name = qualified(item);
+                call.arguments = item.at("arguments").get<std::string>();
+                require(valid_arguments(call.arguments), "Function arguments must encode a JSON object.");
+                pending.emplace(id, "function_call_output");
+            }
             if (messages.empty() || messages.back().role != "assistant")
                 messages.push_back({"assistant", ""});
-            messages.back().tool_calls.push_back({id, qualified(item), std::move(args)});
-        } else if (type == "function_call_output") {
-            fields(item, {"type", "call_id", "output", "id", "status"});
+            messages.back().tool_calls.push_back(std::move(call));
+        } else if (type == "function_call_output" || type == "tool_search_output") {
             auto id = item.at("call_id").get<std::string>();
-            require(pending.erase(id) == 1, "Unexpected or duplicate function_call_output call_id.");
-            messages.push_back({"tool", content(item.at("output")), {}, id});
+            auto it = pending.find(id);
+            require(it != pending.end() && it->second == type, "Missing or mismatched call for tool output.");
+            pending.erase(it);
+            if (type == "tool_search_output") {
+                fields(item, {"type", "call_id", "execution", "tools", "id", "status"});
+                require(item.at("execution") == "client" && item.value("status", "completed") == "completed",
+                        "Expected completed client tool search output.");
+                messages.push_back({"tool", load_tools(item.at("tools")), {}, id});
+            } else {
+                fields(item, {"type", "call_id", "output", "id", "status"});
+                messages.push_back({"tool", content(item.at("output")), {}, id});
+            }
         } else {
             throw std::invalid_argument("Unsupported input item: " + type.substr(0, 80));
         }
     }
-    require(pending.empty(), "Missing function_call_output for a function call.");
+    require(pending.empty(), "Missing tool output for a call.");
 }
 
-void parse_tools(const Json& body, ResponseRequest& result) {
+void parse_tools_and_input(const Json& body, ResponseRequest& result) {
     const auto choice = body.contains("tool_choice") ? body.at("tool_choice") : Json("auto");
     if (choice.is_object()) {
         fields(choice, {"type", "name", "namespace"});
@@ -111,47 +133,78 @@ void parse_tools(const Json& body, ResponseRequest& result) {
     }
 
     Json specs = Json::array();
-    std::set<std::string> seen;
-    auto add = [&](const Json& tool, const std::string& ns) {
-        fields(tool, {"type", "name", "parameters", "description", "strict", "defer_loading"});
-        require(tool.at("type") == "function", "Only function tools are supported.");
-        require(!tool.value("strict", false), "Strict schema validation is unsupported.");
-        require(!tool.value("defer_loading", false), "Deferred tools are unsupported.");
-        auto fn = name(tool);
+    std::map<std::string, const Json*> seen;
+    bool client_search = false;
+    auto add = [&](const Json& tool, const std::string& ns, Json* loaded) {
+        const bool search = tool.at("type") == "tool_search";
+        if (search) {
+            fields(tool, {"type", "execution", "parameters", "description"});
+            require(!loaded && ns.empty() && tool.at("execution") == "client",
+                    "Only top-level client tool search is supported.");
+            client_search = true;
+        } else {
+            fields(tool, {"type", "name", "parameters", "description", "strict", "defer_loading"});
+            require(tool.at("type") == "function", "Expected a function tool.");
+            require(!tool.value("strict", false), "Strict schema validation is unsupported.");
+            require(!tool.value("defer_loading", false) || loaded, "Expected an already loaded function.");
+        }
+        auto fn = search ? "tool_search" : name(tool);
         auto key = ns.empty() ? fn : ns + "." + fn;
-        require(seen.insert(key).second, "Duplicate function name.");
+        if (loaded) loaded->push_back(key);
+        auto [prior, inserted] = seen.emplace(key, &tool);
+        if (!inserted) {
+            // Repeated searches may return the same function, but never replace a schema.
+            require(loaded && *prior->second == tool, "Duplicate or conflicting function name.");
+            return;
+        }
         auto parameters = tool.value("parameters", Json::object());
         require(parameters.is_object() && parameters.value("type", "object") == "object",
                 "Function parameters must be an object schema.");
         auto description = tool.value("description", "");
-        if (choice == "none" || (choice.is_object() && key != result.required)) return;
-        result.tools.emplace(key, std::pair{ns, fn});
+        if (choice == "none" || (choice.is_object() && (search || key != result.required))) return;
+        result.tools.emplace(key, ResponseRequest::Tool{ns, fn, search});
         Json spec = {{"name", key}, {"description", description}, {"parameters", std::move(parameters)}};
         specs.push_back({{"type", "function"}, {"function", std::move(spec)}});
     };
-    if (body.contains("tools")) {
-        const auto& tools = body.at("tools");
+    auto add_tools = [&](const Json& tools, Json* loaded) {
         require(tools.is_array(), "Expected a tools array.");
         for (const auto& tool : tools) {
-            if (tool.at("type") == "namespace") {
+            if (tool.at("type") == "web_search") {
+                // Codex includes optional cached search even on a local gateway. There is no
+                // hosted search backend here, so never offer this tool to the checkpoint.
+                require(!loaded && (choice == "auto" || choice == "none") && tool.size() == 2 &&
+                            tool.contains("external_web_access") && tool.at("external_web_access") == false,
+                        "Hosted web search is unsupported.");
+            } else if (tool.at("type") == "namespace") {
                 fields(tool, {"type", "name", "description", "tools"});
                 auto ns = name(tool);
                 const auto& members = tool.at("tools");
                 require(members.is_array() && !members.empty(), "Expected a nonempty namespace.");
                 for (const auto& member : members)
-                    add(member, ns);
+                    add(member, ns, loaded);
             } else {
-                add(tool, "");
+                add(tool, "", loaded);
             }
         }
-    }
+    };
+    if (body.contains("tools")) add_tools(body.at("tools"), nullptr);
+    auto& messages = result.request.messages;
+    const auto prefix = messages.size();
+    input_messages(body.at("input"), result.request, [&](const Json& tools) {
+        require(client_search, "Tool search output requires a declared client search tool.");
+        // Put schemas in the checkpoint's normal tool catalog only once. The call result
+        // tells the model which qualified names this particular search made available.
+        Json loaded = Json::array();
+        add_tools(tools, &loaded);
+        return Json{{"loaded_tools", std::move(loaded)}}.dump();
+    });
     require(result.required.empty() || !specs.empty(), "tool_choice requires an available function.");
     if (specs.empty()) return;
     result.request.tools_json = specs.dump();
     std::string guidance;
     if (!result.required.empty()) guidance = "Call an available function on this turn.";
     if (!result.parallel) guidance += " Make at most one function call on this turn.";
-    if (!guidance.empty()) result.request.messages.push_back({"system", std::move(guidance)});
+    if (!guidance.empty()) messages.insert(messages.begin() + prefix, Message{"system", std::move(guidance)});
 }
 } // namespace
 
@@ -170,7 +223,9 @@ ResponseRequest parse_response_request(const std::string& body) {
     fields(j, {"model", "instructions", "input", "stream", "tools", "tool_choice", "parallel_tool_calls",
                "max_output_tokens", "temperature", "reasoning", "store", "previous_response_id", "text",
                "include", "prompt_cache_key", "metadata", "client_metadata"});
-    require(j.at("model") == "dotori", "Expected model 'dotori'.");
+    require(j.at("model") == "dotori",
+            "Expected model 'dotori'. For Codex, set this provider's model_catalog_url to the "
+            "server's /v1/codex/models endpoint and select Dotori.");
     require(!j.value("store", false), "Response storage is unsupported. Set store=false.");
     require(!j.contains("previous_response_id") || j.at("previous_response_id").is_null(),
             "Replay prior input and output items instead of using previous_response_id.");
@@ -223,8 +278,7 @@ ResponseRequest parse_response_request(const std::string& body) {
     }
     if (j.contains("instructions") && !j.at("instructions").is_null())
         request.messages.push_back({"system", j.at("instructions").get<std::string>()});
-    parse_tools(j, result);
-    input_messages(j.at("input"), request);
+    parse_tools_and_input(j, result);
     if (!request.tools_json.empty()) {
         // The checkpoint inserts the tool catalog before the first user turn.
         require(std::any_of(request.messages.begin(), request.messages.end(),

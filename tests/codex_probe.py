@@ -15,6 +15,7 @@ from http_test import HOST, request
 from model_test import server
 
 
+CATALOG_PATH = "/v1/codex/models"
 SUBAGENT_PROMPT = ("Please launch two subagents in parallel. Ask one to calculate 17 times 5 and the other "
                    "to calculate 23 times 5. Each should reply with digits only. Use wait_agent to collect "
                    "both answers, then report them together.")
@@ -48,14 +49,7 @@ def exercise(cli, port, root, subagents_only=False, repeat=1):
         folder.mkdir()
     env = dict(HOME=str(root), CODEX_HOME=str(home), TMPDIR=str(scratch), PATH=os.environ["PATH"],
                LANG="en_US.UTF-8", TERM="dumb", NO_PROXY=HOST)
-    catalog = Path(__file__).resolve().parents[1] / "tools" / "codex-models.json"
-    models = json.loads(catalog.read_text())
-    models["models"][0]["context_window"] = 8192  # model_test.server uses the default context.
-    (home / "models.json").write_text(json.dumps(models))
-    (home / "config.toml").write_text(f'''model = "dotori"
-model_provider = "dotori"
-model_catalog_json = {json.dumps(str(home / 'models.json'))}
-web_search = "disabled"
+    (home / "config.toml").write_text(f'''model_provider = "dotori"
 check_for_update_on_startup = false
 sandbox_mode = "read-only"
 approval_policy = "never"
@@ -68,6 +62,7 @@ apps = false
 [model_providers.dotori]
 name = "Dotori"
 base_url = "http://{HOST}:{port}/v1"
+model_catalog_url = "http://{HOST}:{port}{CATALOG_PATH}"
 wire_api = "responses"
 requires_openai_auth = false
 request_max_retries = 0
@@ -124,12 +119,12 @@ if __name__ == "__main__":
         if args.binary or args.model or not 1 <= args.port <= 65535:
             parser.error("Use --port 1..65535 without binary or model paths.")
         try:
-            status, _, data = request(args.port, "/v1/models")
-            available = status == 200 and any(m["id"] == "dotori" for m in json.loads(data)["data"])
+            status, _, data = request(args.port, CATALOG_PATH)
+            available = status == 200 and any(m["slug"] == "dotori" for m in json.loads(data)["models"])
         except (OSError, HTTPException, ValueError, KeyError, TypeError) as error:
-            parser.error(f"Could not verify Dotori at {HOST}:{args.port} ({error}).")
+            parser.error(f"Could not read {HOST}:{args.port}{CATALOG_PATH} ({error}).")
         if not available:
-            parser.error(f"Expected Dotori at {HOST}:{args.port}.")
+            parser.error(f"Expected a Dotori catalog at {HOST}:{args.port}{CATALOG_PATH}.")
         endpoint = nullcontext(args.port)
     else:
         if not args.binary or not args.model:

@@ -5,5 +5,5 @@
 namespace dotori {
 // Blocks while serving the loopback interface. Up to slots calls can enter
 // generate concurrently. Two additional requests can wait for a free slot.
-void serve(int port, Generate generate, unsigned slots = 1);
+void serve(int port, Generate generate, unsigned slots = 1, unsigned context = 8192);
 } // namespace dotori

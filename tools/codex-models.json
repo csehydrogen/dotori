@@ -14,6 +14,7 @@
     "supported_in_api": true,
     "priority": 0,
     "support_verbosity": false,
+    "supports_search_tool": true,
     "context_window": 32768,
     "input_modalities": ["text"],
     "experimental_supported_tools": [],

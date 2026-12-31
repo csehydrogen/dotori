@@ -19,29 +19,30 @@ Keep history, scheduling, notifications, approvals and tool execution with the s
 
 The ChatGPT desktop app can run local Codex sessions with Dotori as a [custom model provider](https://learn.chatgpt.com/docs/enterprise/connect-to-a-gateway). Codex sends `POST /v1/responses` directly to Dotori. The app holds the conversation history, runs approved commands and manages subagents. Changing the provider does not redirect ChatGPT cloud chats or synchronize these sessions to a phone.
 
-Build the server and set `MODEL` as described in the [README](../README.md#get-the-model). Start it from the repository root with the context size advertised in the [model catalog](../tools/codex-models.json).
+Build the server and set `MODEL` as described in the [README](../README.md#get-the-model). Start it from the repository root. Dotori advertises the configured context size in its Codex model catalog.
 
 ```sh
 build/dotori serve --model "$MODEL" --ctx 32768 --port 8080
 ```
 
-Use a dedicated Codex profile for the test. The local [catalog replaces the built-in model list](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#model-catalog-reference) while active. In the test user's `~/.codex/config.toml`, put top-level keys before the first table and use the absolute catalog path. Merge existing keys without duplicating them.
+Add or update this table in the local client's `~/.codex/config.toml` (or `$CODEX_HOME/config.toml`). Match the port in both URLs to the running server. The [provider-specific catalog](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#serve-a-remote-catalog) lets Codex discover Dotori while preserving OpenAI's model list.
 
 ```toml
-model = "dotori"
-model_provider = "dotori"
-model_catalog_json = "/absolute/path/to/dotori/tools/codex-models.json"
-web_search = "disabled"
-sandbox_mode = "read-only"
-
 [model_providers.dotori]
 name = "Dotori"
 base_url = "http://127.0.0.1:8080/v1"
+model_catalog_url = "http://127.0.0.1:8080/v1/codex/models"
 wire_api = "responses"
 requires_openai_auth = false
 ```
 
-Keep the provider on loopback and omit credentials. Restart the desktop app and select Codex mode. Check **Settings → Model Providers** and confirm Dotori appears in the composer for a new local chat. The provider receives the text, tool definitions and tool results in each request. A large tool catalog and accumulated history count against the context limit.
+Keep the provider on loopback and omit credentials. Avoid pinning a global `model` when switching providers. A top-level `model_catalog_json` takes precedence over the URL, so remove any previous Dotori catalog override. For isolated tests, you can set `web_search = "disabled"` and `sandbox_mode = "read-only"` before the first TOML table.
+
+Restart the client after editing its configuration. In the desktop app, select Codex mode and choose Dotori under **Settings → Model Providers**. Start a new local chat and choose **Dotori** in the model picker.
+
+The catalog enables client-side tool search. Codex sends a smaller initial set of tools and looks up additional definitions when Dotori requests them. The provider receives the text, tool definitions and tool results in each request. Loaded tool definitions and accumulated history count against the context limit.
+
+If you see `Expected model 'dotori'.` after switching providers, Codex may still be sending the previous model name. Check that `curl -fsS http://127.0.0.1:8080/v1/codex/models` returns a model with `"slug": "dotori"`. Verify the catalog URL and port in the active client's configuration. Restart the client and check the new chat's model picker.
 
 ### Verify in the desktop app
 
@@ -51,7 +52,7 @@ Keep the provider on loopback and omit credentials. Restart the desktop app and 
 
 > Please launch two subagents in parallel. Ask one to calculate 17 times 5 and the other to calculate 23 times 5. Each should reply with digits only. Use wait_agent to collect both answers, then report them together.
 
-These checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1 and a separate test profile. With [continuous batching](../README.md#continuous-batching), a parent and two subagents can now decode together. The [prompt cache](../README.md#prompt-cache) can restore the parent's state after a child runs and share an identical prefix between siblings.
+The original desktop checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1. That separate test profile pinned `dotori` and loaded a local catalog. Those runs predated provider-specific catalog discovery. With [continuous batching](../README.md#continuous-batching), a parent and two subagents can now decode together. The [prompt cache](../README.md#prompt-cache) can restore the parent's state after a child runs and share an identical prefix between siblings.
 
 ### Desktop timing
 
@@ -66,7 +67,7 @@ Both runs returned 85 and 115. The cached run also closed the agents, adding one
 
 ### Repeat with the CLI
 
-For quick tests, keep the server running and use the [Codex test](../tests/codex_probe.py) with the port above. It creates a separate Codex home and uses a read-only sandbox. Each repetition starts a fresh thread in the same temporary workspace. The test checks the two child IDs, their wait results and the final reply. Omit `--repeat` to run once.
+For quick tests, keep the server running and use the [Codex test](../tests/codex_probe.py) with the port above. It creates a separate Codex home and uses a read-only sandbox. The probe selects the Dotori provider and lets Codex discover the model from the server's catalog. Each repetition starts a fresh thread in the same temporary workspace. The test checks the two child IDs, their wait results and the final reply. Omit `--repeat` to run once.
 
 ```sh
 python3 tests/codex_probe.py --port 8080 --subagents-only --repeat 3

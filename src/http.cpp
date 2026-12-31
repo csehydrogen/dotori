@@ -1,4 +1,5 @@
 #include "dotori/http.hpp"
+#include "codex_models.hpp"
 #include "responses.hpp"
 
 #include <httplib.h>
@@ -252,7 +253,7 @@ bool stream(httplib::DataSink& out, const ResponseRequest& input, const Generate
 }
 } // namespace
 
-void serve(int port, Generate generate, unsigned slots) {
+void serve(int port, Generate generate, unsigned slots, unsigned context) {
     require(port > 0 && port <= 65535, "Port must be between 1 and 65535.");
     require(static_cast<bool>(generate), "Missing generation engine.");
     require(slots > 0, "Expected at least one generation slot.");
@@ -275,6 +276,12 @@ void serve(int port, Generate generate, unsigned slots) {
     server.Get("/v1/models", [created = std::time(nullptr)](const HttpRequest&, Response& res) {
         Json item = {{"id", model}, {"object", "model"}, {"created", created}, {"owned_by", "local"}};
         reply(res, 200, {{"object", "list"}, {"data", Json::array({item})}});
+    });
+    // Codex needs the tool protocol and instructions in addition to the OpenAI model ID.
+    auto catalog = Json::parse(codex_models);
+    catalog.at("models").at(0).at("context_window") = context;
+    server.Get("/v1/codex/models", [body = encode(catalog)](const HttpRequest&, Response& res) {
+        res.set_content(body, "application/json");
     });
     auto handler = [&](auto parse) {
         return [&, parse](const HttpRequest& req, Response& res) {

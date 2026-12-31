@@ -137,8 +137,19 @@ struct Output {
     }
 
     void finish_call(const Calls::Call& call, const ResponseRequest& input) {
-        const auto& [ns, name] = input.tools.at(call.name);
+        const auto& [ns, name, search] = input.tools.at(call.name);
         const auto index = response["output"].size();
+        if (search) {
+            // Search arguments are an object, not a streamed function argument string.
+            Json item = {{"id", id("ts_")}, {"type", "tool_search_call"}, {"call_id", id("call_")},
+                         {"execution", "client"}, {"arguments", Json::parse(call.args)},
+                         {"status", "in_progress"}};
+            if (send) emit("response.output_item.added", {{"output_index", index}, {"item", item}});
+            item["status"] = "completed";
+            if (send) emit("response.output_item.done", {{"output_index", index}, {"item", item}});
+            response["output"].push_back(std::move(item));
+            return;
+        }
         const auto item_id = id("fc_");
         Json item = {{"id", item_id}, {"type", "function_call"}, {"call_id", id("call_")},
                      {"name", name},  {"arguments", ""},         {"status", "in_progress"}};

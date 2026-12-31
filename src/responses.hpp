@@ -10,7 +10,11 @@ struct ResponseRequest {
     Request request;
     bool stream = false, parallel = true;
     // The model has a flat tool list. Keep wire names for Responses output and authorization.
-    std::map<std::string, std::pair<std::string, std::string>> tools;
+    struct Tool {
+        std::string ns, name;
+        bool search;
+    };
+    std::map<std::string, Tool> tools;
     std::string required; // Empty for optional calls, "*" for any tool, otherwise the selected tool.
     nlohmann::json echo = nlohmann::json::object();
 };

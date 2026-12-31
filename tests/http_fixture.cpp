@@ -60,7 +60,9 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
             call("lookup", "{");
             return {3, 4, false};
         }
-        if (prompt == "call:bad-args") {
+        if (prompt == "call:search") {
+            call("tool_search", R"({"query":"lookup"})");
+        } else if (prompt == "call:bad-args") {
             call("lookup", "[]");
         } else if (call("lookup", R"({"q":"도토리"})")) {
             if (prompt == "call:parallel") call("multi_agent_v1.spawn_agent", R"({"message":"hello"})");
@@ -83,7 +85,7 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
 
 int main(int argc, char** argv) {
     if (argc == 3) {
-        dotori::serve(std::stoi(argv[1]), generate, std::stoul(argv[2]));
+        dotori::serve(std::stoi(argv[1]), generate, std::stoul(argv[2]), 32768);
     } else if (argc == 2) {
         std::mutex active;
         dotori::serve(std::stoi(argv[1]), [&](const auto& request, const auto& sink) {

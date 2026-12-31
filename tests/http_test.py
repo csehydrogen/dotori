@@ -15,6 +15,8 @@ TEXT = '도토리🌰\n"'
 HOST = "127.0.0.1"
 LOOKUP = {"type": "function", "name": "lookup", "description": "Look up a term.", "strict": False,
           "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}
+SEARCH = {"type": "tool_search", "execution": "client", "description": "Find a tool.",
+          "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}
 AGENTS = {"type": "namespace", "name": "multi_agent_v1", "description": "Agent tools",
           "tools": [{"type": "function", "name": "spawn_agent", "description": "Launch an agent.",
                      "parameters": {"type": "object", "properties": {"message": {"type": "string"}}}}]}
@@ -26,6 +28,11 @@ def chat(prompt="hello", **options):
 
 def response(prompt="hello", **options):
     return {"model": "dotori", "input": prompt, **options}
+
+
+def search_output(call, tools):
+    return {"type": "tool_search_output", "execution": "client", "status": "completed",
+            "call_id": call["call_id"], "tools": tools}
 
 
 def request(port, path, body=None, content_type="application/json", timeout=4):
@@ -113,6 +120,12 @@ class HttpTest(Fixture):
         models = self.call(path="/v1/models")
         self.assertEqual(models["object"], "list")
         self.assertEqual([m["id"] for m in models["data"]], ["dotori"])
+        model, = self.call(path="/v1/codex/models?client_version=0.180.0")["models"]
+        self.assertEqual(model["slug"], models["data"][0]["id"])
+        self.assertEqual(model["context_window"], 8192)
+        self.assertEqual(model["input_modalities"], ["text"])
+        self.assertIs(model["supports_search_tool"], True)
+        self.assertTrue(model["base_instructions"])
         self.call(status=404, path="/missing")
 
     def test_chat(self):
@@ -215,6 +228,85 @@ class HttpTest(Fixture):
         self.assertEqual(events[-3]["part"], item["content"][0])
         partial = self.events(response(max_output_tokens=4), "incomplete")
         self.assertEqual(partial[-1]["response"]["output"][0]["content"][0]["text"], "도\ufffd")
+
+    def test_codex_optional_cached_search(self):
+        cached = {"type": "web_search", "external_web_access": False}
+        body = response("specs", tools=[LOOKUP, cached])
+        result = self.events(body)[-1]["response"]
+        specs = json.loads(result["output"][0]["content"][0]["text"])
+        self.assertEqual([s["function"]["name"] for s in specs], ["lookup"])
+        for invalid in (response(tools=[cached], tool_choice="required"),
+                        response(tools=[{**cached, "external_web_access": True}]),
+                        response(tools=[{**cached, "external_web_access": 0}]),
+                        response(tools=[{**cached, "filters": {}}])):
+            self.call(invalid, 400, RESPONSES)
+
+    def test_client_tool_search(self):
+        history = [{"role": "user", "content": "call:search"}]
+        body = response(history, tools=[SEARCH])
+        item, = self.call(body, path=RESPONSES)["output"]
+        events = self.events(body)
+        streamed, = events[-1]["response"]["output"]
+        for call in (item, streamed):
+            self.assertEqual((call["type"], call["execution"], call["status"]),
+                             ("tool_search_call", "client", "completed"))
+            self.assertTrue(call["call_id"].startswith("call_"))
+            self.assertEqual(call["arguments"], {"query": "lookup"})
+        self.assertEqual([e["type"] for e in events[2:-1]],
+                         ["response.output_item.added", "response.output_item.done"])
+        self.assertEqual(events[2]["item"], {**streamed, "status": "in_progress"})
+        self.assertEqual(events[3]["item"], streamed)
+
+        # Search results are the only source of the lookup definition on replay.
+        followup = {"role": "user", "content": "call:one"}
+        self.call(response([followup], tools=[SEARCH]), 500, RESPONSES)
+        result = search_output(streamed, [LOOKUP])
+        replay = response(history + [streamed, result, followup], tools=[SEARCH])
+        lookup, = self.call(replay, path=RESPONSES)["output"]
+        self.assertEqual((lookup["type"], lookup["name"]), ("function_call", "lookup"))
+        self.assertEqual(json.loads(lookup["arguments"]), {"q": "도토리"})
+
+    def test_repeated_tool_search(self):
+        # Codex can return the same deferred functions across multiple searches.
+        agents = {**AGENTS, "tools": [{**AGENTS["tools"][0], "defer_loading": True}]}
+        history = []
+        for _ in range(2):
+            history.append({"role": "user", "content": "call:search"})
+            search, = self.call(response(history, tools=[SEARCH]), path=RESPONSES)["output"]
+            history.extend([search, search_output(search, [LOOKUP, agents])])
+        specs = response(history + [{"role": "user", "content": "specs"}], tools=[SEARCH])
+        message, = self.call(specs, path=RESPONSES)["output"]
+        tools = json.loads(message["content"][0]["text"])
+        self.assertCountEqual([t["function"]["name"] for t in tools],
+                              ["tool_search", "lookup", "multi_agent_v1.spawn_agent"])
+        replay = response(history + [{"role": "user", "content": "call:parallel"}], tools=[SEARCH])
+        lookup, spawn = self.events(replay)[-1]["response"]["output"]
+        self.assertEqual(lookup["name"], "lookup")
+        self.assertEqual((spawn["namespace"], spawn["name"]), ("multi_agent_v1", "spawn_agent"))
+        replacement = {**LOOKUP, "parameters": {"type": "object"}}
+        conflict = history[:-1] + [search_output(search, [replacement])]
+        self.call(response(conflict, tools=[SEARCH]), 400, RESPONSES)
+
+    def test_tool_search_validation(self):
+        history = [{"role": "user", "content": "call:search"}]
+        search, = self.call(response(history, tools=[SEARCH]), path=RESPONSES)["output"]
+        output = search_output(search, [LOOKUP])
+        function = {"type": "function", "name": "tool_search", "parameters": SEARCH["parameters"]}
+        ordinary, = self.call(response(history, tools=[function]), path=RESPONSES)["output"]
+        self.assertEqual((ordinary["type"], ordinary["name"]), ("function_call", "tool_search"))
+        self.assertEqual(json.loads(ordinary["arguments"]), {"query": "lookup"})
+        wrong_kind = {"type": "function_call_output", "call_id": search["call_id"], "output": "lookup"}
+        for invalid in ([output], [search], [search, wrong_kind], [search, output, output],
+                        [ordinary, search_output(ordinary, [LOOKUP])],
+                        [search, {**output, "call_id": "unknown"}],
+                        [{**search, "execution": "server"}, output],
+                        [search, {**output, "execution": "server"}]):
+            with self.subTest(invalid=invalid):
+                replay = history + invalid + [{"role": "user", "content": "call:one"}]
+                self.call(response(replay, tools=[SEARCH]), 400, RESPONSES)
+        self.call(response(history, tools=[{**SEARCH, "execution": "server"}]), 400, RESPONSES)
+        self.call(response(history + [search, output], tools=[]), 400, RESPONSES)
+        self.call(response(history, tools=[SEARCH, function]), 400, RESPONSES)
 
     def test_responses_tools(self):
         tools = [LOOKUP, AGENTS]
@@ -349,6 +441,10 @@ class QueueTest(Fixture):
 
 class ConcurrentQueueTest(QueueTest):
     slots = 3
+
+    def test_catalog_context(self):
+        model, = self.call(path="/v1/codex/models")["models"]
+        self.assertEqual(model["context_window"], 32768)
 
 
 if __name__ == "__main__":

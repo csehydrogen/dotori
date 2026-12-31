@@ -29,7 +29,11 @@ build .deps .deps/nlohmann:
 	echo "aaf127c04cb31c406e5b04a63f1ae89369fccde6d8fa7cdda1ed4f32dfc5de63  $@.tmp" | shasum -a 256 -c -
 	mv "$@.tmp" "$@"
 
-build/http.o: .deps/httplib.h
+# Ship the same catalog whether launched from the checkout or a background service.
+build/codex_models.hpp: tools/codex-models.json | build
+	{ echo 'namespace dotori { constexpr char codex_models[] = R"json('; cat $<; echo ')json"; }'; } > $@
+build/http.o: CPPFLAGS += -Ibuild
+build/http.o: .deps/httplib.h build/codex_models.hpp
 $(HTTP_OBJS): .deps/nlohmann/json.hpp
 build/%.o: src/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
