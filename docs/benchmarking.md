@@ -137,6 +137,41 @@ The three cold turns took 82.02, 82.55 and 82.65 seconds. The median fell by 7.7
 
 A separate check replayed one sampled chunk's routing decisions with randomized inputs and all 56 routed matrices from the model. The original and optimized kernels produced bit-identical outputs on this check.
 
+### Dense projections
+
+On the preceding build, dense projections took 19.22 ms per sampled chunk, or 33.2% of GPU time. Recurrent layers accounted for 8.70 ms, including 7.15 ms for their input projections. The dense projections inside mixture-of-experts layers accounted for another 6.30 ms.
+
+The [dense kernel](../kernels/linear.metal) writes complete 32×32 tiles directly to the output. When the input width is divisible by 64, the half-precision path stages two panels between barriers. Q4_K retains single-precision arithmetic and stages one panel in the same 8 KiB. Partial tiles keep the original bounds checks. Replaying 428 dense matrices with 32 randomized inputs produced bit-identical outputs across both builds.
+
+The [prefill schedule](../src/nano.cpp) runs each shared expert's down projection alongside the routed down projection. Attention also runs its query projection alongside keys and values. An experiment rotated eight schedules across neighboring chunks of the same prompt. Overlapping the down projections saved about 1.1 ms per chunk. Overlapping the up projections cost about 0.4 ms per chunk. Staging four or eight panels in the routed kernel also slowed the two most expensive projections in isolation.
+
+The table uses the same 36 sampled chunks of the 44,450-token prompt. The expert row combines router, latent, shared and routed projections because the two down projections now share a timed encoder. All 322,560 sampled expert choices matched.
+
+| Average GPU time per 32-token chunk | Before | After |
+| --- | ---: | ---: |
+| Recurrent projections | 8.70 ms | 7.65 ms |
+| Attention and indexer projections | 2.54 ms | 1.88 ms |
+| Dense feed-forward layers | 1.67 ms | 1.39 ms |
+| Mixture-of-experts projections | 31.32 ms | 29.40 ms |
+| **All projections** | **44.24 ms** | **40.32 ms** |
+
+Combined projection time fell by 8.9%. GPU time across all 1,389 full chunks fell from 80.68 to 75.86 seconds. Separate runs of `make bench BENCH_ARGS="--repeat 3"` measured the following medians without profiling. Both builds used the same M5 Max, IQ3_S weights, three slots and 32-token chunks with MTP disabled.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Cold turn prefill | 82.04 s | 76.76 s |
+| Cold turn prefill tokens/s | 541.8 | 579.1 |
+| Cold turn decode tokens/s | 53.5 | 53.7 |
+| Cold turn wall time | 82.55 s | 77.27 s |
+| Whole long session | 98.04 s | 91.87 s |
+| Conversation | 7.54 s | 7.43 s |
+| Coding | 22.87 s | 21.78 s |
+| Subagents | 6.32 s | 5.96 s |
+| Background | 17.49 s | 17.15 s |
+| Weighted session score | 158.04 | 165.06 |
+
+The three cold turns took 77.35, 77.27 and 77.16 seconds. Prefill accounted for nearly the entire 5.28-second median saving. All 51 requests matched the original reference outputs, tool arguments and token counts. Each trial reused 51,424 tokens on the final long-session turn and reached three simultaneous decodes in the subagent scenario.
+
 ## Reading results
 
 Each invocation saves a timestamped directory under `build/bench/`. It contains a summary, per-trial JSON and the server logs. Save runs you want to keep before `make clean`.
