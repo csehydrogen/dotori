@@ -46,14 +46,16 @@ If you see `Expected model 'dotori'.` after switching providers, Codex may still
 
 ### Context and compaction
 
-Dotori advertises `context_window = 262144` and `max_context_window = 786432` at `/v1/codex/models`. Leave the client setting unset for the default. To use the maximum, set `model_context_window = 786432` at the top level of the Dotori profile's `config.toml`.
+Dotori advertises `context_window = 262144` and `max_context_window = 1048576` at `/v1/codex/models`. Leave `model_context_window` unset for the default. To use the maximum, set `model_context_window = 1048576` at the top level of the Dotori profile's `config.toml`.
 
-The [engine window](../README.md#token-limits) holds 1,048,576 tokens. Even at the largest advertised input, 262,144 tokens remain for output. A smaller server `--ctx` caps both advertised values and can reduce available output.
+The maximum covers both input and output in the [engine window](../README.md#token-limits). Generation can use up to 262,144 tokens or the remaining space, whichever is smaller. A smaller server `--ctx` caps both advertised values.
+
+Dotori omits `effective_context_window_percent`. Codex 0.180.0 applies its own 95% default.
 
 | Codex window | Normal compaction threshold (90%) | Usable window (95%) |
 | --- | ---: | ---: |
 | 262,144 (default) | 235,929 | 249,036 |
-| 786,432 (maximum) | 707,788 | 747,110 |
+| 1,048,576 (maximum) | 943,718 | 996,147 |
 
 [Codex 0.180.0 computes both percentages](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630) from its selected window. By default, both checks count the entire active context, so the 90% threshold wins. The [95% check](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/context_window.rs#L93-L146) still includes the initial prefix when the compaction scope excludes it. Neither check interrupts a running generation.
 

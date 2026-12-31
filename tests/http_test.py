@@ -124,6 +124,7 @@ class HttpTest(Fixture):
         self.assertEqual(model["slug"], models["data"][0]["id"])
         self.assertEqual(model["context_window"], 8192)
         self.assertEqual(model["max_context_window"], 8192)
+        self.assertNotIn("effective_context_window_percent", model)
         self.assertEqual(model["input_modalities"], ["text"])
         self.assertIs(model["supports_search_tool"], True)
         self.assertTrue(model["base_instructions"])
@@ -466,7 +467,8 @@ class ConcurrentQueueTest(QueueTest):
     def test_catalog_context(self):
         model, = self.call(path="/v1/codex/models")["models"]
         self.assertEqual(model["context_window"], 262144)
-        self.assertEqual(model["max_context_window"], 786432)
+        self.assertEqual(model["max_context_window"], 1048576)
+        self.assertNotIn("effective_context_window_percent", model)
 
 
 if __name__ == "__main__":

@@ -289,7 +289,7 @@ void serve(int port, Generate generate, unsigned slots, unsigned context) {
     auto catalog = Json::parse(codex_models);
     auto& info = catalog.at("models").at(0);
     info.at("context_window") = std::min(context, default_input_tokens);
-    info.at("max_context_window") = std::min(context, max_context_tokens - max_output_tokens);
+    info.at("max_context_window") = std::min(context, max_context_tokens);
     server.Get("/v1/codex/models", [body = encode(catalog)](const HttpRequest&, Response& res) {
         res.set_content(body, "application/json");
     });
