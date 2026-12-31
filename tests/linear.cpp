@@ -111,12 +111,12 @@ static void check(GPU& gpu, Format f) {
     auto* b = static_cast<float*>(gpu.host(y));
     for (U i = 0; i < cap * width; i++)
         a[i] = (int(randbyte(i + 50000)) - 128) / 128.f;
-    // Exactly 17 rows force a one-row tail after a full tile. A different
-    // expert receives just one assignment, so both singleton paths run.
+    // Expert 0 has a one-row tail after a full tile. Expert 5 has just
+    // three assignments, and expert 6 is a true singleton.
     for (U i = 0; i < count; i++) {
         index[i * routes + 0] = i < 17 ? 0 : 1 + (i + 1) % 3;
         index[i * routes + 1] = 1 + i % 3;
-        index[i * routes + 2] = i == 31 ? 6 : 4 + i % 2;
+        index[i * routes + 2] = i == 31 ? 6 : (i < 3 ? 5 : 4);
     }
     double peak = 0;
     auto project = [&](U n, U channels, U mode) {
@@ -176,30 +176,52 @@ static void check(GPU& gpu, Format f) {
         project(count, rows, mode);
     }
     if (dotori::decode_format(f.type)) {
-        // Reinterpret a prefix as seven 32-row experts to get a whole number
-        // of SIMD tiles. The general path above has already checked GEMV.
-        constexpr U d = 32;
+        // Reinterpret the fixture as smaller experts. The 24-row case
+        // leaves one SIMD group inactive in the eight-row kernel.
         for (U mode = 0; mode <= 2; ++mode) {
             const U nr = mode ? routes : 1;
-            for (U n : {2u, 3u}) {
+            for (U n : {1u, 2u, 3u, 4u, 31u}) {
+                if (!mode && (n == 1 || n > 3)) continue;
+                const U d = n == 4 ? 24 : 32;
                 const Arg p(width, d, n, f.type), e(mode ? routes : 0, mode == 2);
                 gpu.launch("dotori_gemv", {d / 4, nr, n}, 128, {w, x, y, p, ids, e});
                 gpu.finish();
                 const std::vector<float> expected(b, b + n * d * nr);
-                for (U r : {2u, 4u}) {
-                    // Exercise both dispatch widths with the same small weight fixture.
-                    auto op = vector_projection(width, r == 2 ? d : 4096u, n, f.type, mode ? routes : 0);
+                for (U r : {2u, 4u, 8u}) {
+                    if ((r == 8) != (n >= 4)) continue;
+                    // Only the four-row kernel requires a larger nominal shape.
+                    auto op = vector_projection(width, r == 4 ? 4096u : d, n, f.type, mode ? routes : 0);
                     const auto name = "dotori_decode" + std::to_string(r) + std::to_string(mode ? 1 : n);
                     if (op.kernel != name) throw std::runtime_error("expected " + name);
-                    op.groups.x = d / (4 * r);
-                    std::fill_n(b, expected.size(), std::numeric_limits<float>::quiet_NaN());
+                    if (r == 4) op.groups.x = d / (4 * r);
+                    std::fill_n(b, expected.size() + 1, std::numeric_limits<float>::quiet_NaN());
                     gpu.launch(op.kernel, op.groups, 128, {w, x, y, p, ids, e});
                     gpu.finish();
                     if (!std::equal(expected.begin(), expected.end(), b))
                         throw std::runtime_error(name + " differs from GEMV");
+                    if (!std::isnan(b[expected.size()])) throw std::runtime_error(name + " exceeded output");
                 }
             }
         }
+    }
+    if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
+        // The input rounds to 1 in half precision. The true singleton keeps
+        // the extra bit, while the 17th row of expert 0 must still use half.
+        constexpr U n = 32, d = 32;
+        constexpr float value = 1.f + 1.f / 4096;
+        std::fill_n(a, n * width, 0.f);
+        for (U i = 0; i < n; ++i)
+            a[i * width] = value;
+        const Arg p(width, d, n, f.type), e(routes, 0);
+        gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+        gpu.launch("dotori_gemm_routed", {1, cap}, 128, {w, x, y, p, ids, e, map});
+        gpu.finish();
+        for (U i = 0; i < n * routes; ++i)
+            for (U r = 0; r < d; ++r) {
+                const float weight = weights[(index[i] * d + r) * width];
+                if (b[i * d + r] != weight * (index[i] == 6 ? value : 1.f))
+                    throw std::runtime_error("wrong precision for routed expert");
+            }
     }
     std::cout << "GGUF type " << f.type << " OK, max normalized absolute error " << peak << "\n";
 }
