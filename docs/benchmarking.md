@@ -1,0 +1,76 @@
+# Measuring Dotori
+
+Run these targets from the checkout on an otherwise idle GPU. They use Python's standard library and a temporary loopback server. An existing Dotori server remains untouched.
+
+```sh
+make bench-quick
+make bench
+make bench BENCH_ARGS="--repeat 3"
+```
+
+Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Adding `MTP=/path/to/draft.gguf` runs the same suite a second time with speculative decoding.
+
+The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
+
+## Quick measurements
+
+`make bench-quick` runs [four fixed workloads](../tests/bench_quick.py) with the prompt cache disabled. The 512/256 case retains the original benchmark prompt. The 2,048-token case crosses into sparse attention during decoding. The 4,096-token case also uses it during prefill. The last case submits three requests together.
+
+These prompts deliberately reach their token limit. Hidden reasoning counts toward the limit and can consume the entire response. Use this grid to investigate changes to kernels, prefill, decoding and batching.
+
+| Concurrent requests | Input per request | Output per request | Wall time | Prefill tokens/s per request | Decode tokens/s per request |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 512 | 256 | 4.80 s | 456.1 | 69.3 |
+| 1 | 2,048 | 128 | 7.36 s | 442.3 | 46.6 |
+| 1 | 4,096 | 128 | 12.28 s | 428.8 | 46.6 |
+| 3 | 512 | 128 | 5.93 s | 160.6 | 46.4 |
+
+The earlier 512/256 benchmark used an 8,192-token context on the same hardware. It measured 457 prefill and 69.6 decode tokens/s without MTP. With the MXFP4 draft it measured 454 prefill and 82.8 decode tokens/s.
+
+## Session score
+
+`make bench` uses [five synthetic sessions](../tests/bench_sessions.py) and the native streaming Responses API. These fixtures contain no private session data. Python provides deterministic tool results. The two worker prompts and the parent are real model requests.
+
+| Workload | Weight | Median wall time | Cache reuse | What happens |
+| --- | ---: | ---: | ---: | --- |
+| Conversation | 20% | 9.97 s | 63.6% | Update a trip itinerary, write a checklist, then recall the new meeting time. |
+| Coding | 35% | 36.56 s | 69.6% | Request two source files sequentially, diagnose a bug, then write a regression test. |
+| Long session | 20% | 187.50 s | 60.3% | Read two CI log excerpts, then recall both failures after crossing the cache budget. |
+| Subagents | 15% | 10.42 s | 49.7% | Launch two workers, generate a parent wait call concurrently, then combine both answers. |
+| Background | 10% | 24.26 s | 0% | Start a short interactive request as the first text of a background review becomes visible. |
+
+Each trial issued 17 requests with 191,400 cumulative input tokens and 1,737 generated tokens. The median foreground request during the background review took 0.69 seconds. All three trials reached three-way decoding during the subagent scenario.
+
+The longest prompt is 51,468 tokens. The final turn added only 18 tokens, but the previous prompt exceeded the 1 GiB checkpoint budget. Dotori reused 44,448 tokens and processed 7,020 input tokens, taking 23.98 seconds for that turn. This case exercises the cache boundary and leaves full-window stress testing for a separate run.
+
+The weights are initial priorities for a personal assistant. Each trial keeps the cache enabled throughout the five scenarios. The first request in each starts with a distinct prompt. Follow-up turns replay the entire history. Each response must finish naturally within a 2,048-token ceiling. The benchmark checks expected results and tool arguments.
+
+A recording stores token lengths and a fingerprint for each group. The fingerprint covers the requests, normalized output items, launch pattern and reasoning token counts. Subsequent trials regenerate answers greedily and must match these records. Only volatile response item and call IDs are normalized. The cache hit count can change with engine improvements. Early stops, changed replies, missing tool calls and missing decode overlap invalidate the comparison.
+
+A group takes the time from the first request starting to the last response finishing. Sequential groups add together. This measures elapsed time on the critical path and excludes user delays, external tool time and Python fixture construction. For background work, also check the foreground request latency separately.
+
+For each scenario, divide its reference median wall time by its candidate median. The score is 100 times the weighted geometric mean of these ratios. A score of 110 represents a 1.10× weighted speedup. Check individual times and answer correctness alongside the score. A small difference from 100 can reflect thermal or scheduling variation.
+
+## Reading results
+
+Each invocation saves a timestamped directory under `build/bench/`. It contains a summary, per-trial JSON and the server logs. Save runs you want to keep before `make clean`.
+
+- The wall time column is the median trial duration for that scenario. Cache reuse is the fraction of all input tokens restored from checkpoints.
+- Prefill and decode rates are medians of per-request server rates in tokens per second. They include time waiting for peers. The first generated token belongs to prefill.
+- The first visible text and first executable tool timings use the first nonempty text delta and completed function item respectively. Stream progress events count toward neither.
+- Request p50 and p95 pool all timed HTTP calls. The p95 uses the nearest rank. With few samples it can equal the maximum.
+- Client requests appear in submission order and engine records in completion order. The benchmark reconciles token counts for the group without assuming matching order.
+- Peak child RSS is the operating system's process memory metric. Metal allocations and memory-mapped weights can make device memory usage differ substantially.
+
+## Comparing a change
+
+The default references are [quick.json](../benchmarks/quick.json) and [sessions.json](../benchmarks/sessions.json). The benchmark writes new results under `build/` and leaves the references intact.
+
+```sh
+# Measure a fresh reference, for example before changing a kernel.
+make bench BENCH_ARGS="--record --repeat 3"
+# On the candidate build, supply the path printed by the previous command.
+make bench BENCH_ARGS="--baseline build/bench/sessions-TIMESTAMP/summary.json --repeat 3"
+```
+
+For small differences, alternate builds on the same machine and compare several runs. Match the model, hardware and power settings. The harness checks the model filename and size. Use the verified weights from the [download script](../tools/download.sh). Check the model tests and live [Codex probe](sessions.md#repeat-with-the-cli) separately before accepting a change.

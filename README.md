@@ -123,22 +123,17 @@ Server logs show `batched_steps` for the number of shared decode steps and `peak
 - `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
 - Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Once a sequence shares a decode step, it uses the target alone for the rest of that request. Nonzero temperature uses target-only categorical sampling.
 
-## Single-request measurements
+## Benchmarks
 
-Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark disables the prompt cache for a full prefill on each trial. It launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
+Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both use a temporary server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
 
-On a 64 GB M5 Max with a 40-core GPU, an 8,192-token context and a 32-token prompt chunk, the median warm rates were
+The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the reference machine. Higher scores mean faster sessions with matching outputs.
 
-| Mode | Prefill tokens/s | Decode tokens/s |
-| --- | ---: | ---: |
-| IQ3_S | 457 | 69.6 |
-| IQ3_S with MXFP4 MTP | 454 | 82.8 |
-
-Prefill includes tokenization through first-token selection. Decode measures the remaining tokens. The first request after starting a process can take several extra seconds to load weights and compile pipelines. Prompt content, length and draft acceptance affect throughput. A separate 2,176-token retrieval test exercised sparse attention and produced the correct code word in both modes.
+See [benchmarking](docs/benchmarking.md) for the measurements, score calculation, workload checks and instructions for comparing builds.
 
 ## Tests and provenance
 
-`make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
+`make test` runs synthetic GGUF, GPU numerical, local HTTP and benchmark tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
 `make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. It also checks shared prefix reuse, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 
