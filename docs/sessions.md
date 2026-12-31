@@ -51,18 +51,18 @@ Keep the provider on loopback and omit credentials. Restart the desktop app and 
 
 > Please launch two subagents in parallel. Ask one to calculate 17 times 5 and the other to calculate 23 times 5. Each should reply with digits only. Use wait_agent to collect both answers, then report them together.
 
-These checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1 and a separate test profile. Both subagents can be active at once. Dotori processes one generation at a time and queues up to two more. Its [prompt cache](../README.md#prompt-cache) can restore a parent's state after a child runs, or share an identical prefix between siblings.
+These checks passed in ChatGPT for macOS 26.1218.102019 with bundled Codex 0.180.0-alpha.5.1 and a separate test profile. With [continuous batching](../README.md#continuous-batching), a parent and two subagents can now decode together. The [prompt cache](../README.md#prompt-cache) can restore the parent's state after a child runs and share an identical prefix between siblings.
 
 ### Desktop timing
 
-We timed one fresh chat per configuration from Send until the Stop button disappeared. Each used a separate server process warmed with the same unrelated prompt. Both ran IQ3_S on an M5 Max with a 32,768-token context, batch size 32 and MTP disabled.
+These desktop timings predate continuous batching. We timed one fresh chat per configuration from Send until the Stop button disappeared. Each used a separate server process warmed with the same unrelated prompt. Both ran IQ3_S on an M5 Max with a 32,768-token context, batch size 32 and MTP disabled.
 
 | Cache | Elapsed | Requests | Input tokens | Reused tokens | Prefill time |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Off | 98.1 s | 6 | 28,745 | 0 | 88.2 s |
 | On | 42.0 s | 7 | 34,594 | 25,312 | 27.7 s |
 
-Both runs returned 85 and 115. The cached run also closed the agents, adding one request. Tool choices and generated lengths can vary. Use `--no-cache` on the server to repeat the baseline.
+Both runs returned 85 and 115. The cached run also closed the agents, adding one request. Tool choices and generated lengths can vary. Use `--slots 1 --no-cache` on the server to repeat the baseline.
 
 ### Repeat with the CLI
 
@@ -72,6 +72,8 @@ For quick tests, keep the server running and use the [Codex test](../tests/codex
 python3 tests/codex_probe.py --port 8080 --subagents-only --repeat 3
 ```
 
+For a serial comparison, restart Dotori with `--slots 1` and rerun the same command. Keep the prompt cache enabled for both runs. Check the server log for `peak_batch=3` to confirm both children shared a decode step with the parent.
+
 The CLI uses a different set of tools and typically sends smaller prompts. Use its timings for CLI comparisons. To also check file access and session resume, omit `--subagents-only`. To launch a temporary server, supply the binary and model paths instead of `--port`. This example uses the CLI bundled in ChatGPT for macOS. Omit `--codex` for the executable on `PATH`.
 
 ```sh
@@ -80,3 +82,16 @@ python3 tests/codex_probe.py build/dotori "$MODEL" \
 ```
 
 This test depends on Codex's available tools and the model's choices. The [HTTP tests](../tests/http_test.py) use a deterministic engine for streaming, invalid requests, malformed tool calls, cancellation and queue saturation.
+
+### Continuous batching measurements
+
+We ran the prompt above five times with the bundled CLI in each configuration. We kept the workspace path fixed between CLI runs and used the desktop test's model settings. Each server received the same unrelated warm-up before the first chat. Both children returned the expected numbers in every trial. The batched server reached three simultaneous sequences in all five trials.
+
+| CLI wall time | Serial | Three slots |
+| --- | ---: | ---: |
+| First chat with no matching prefix | 31.31 s | 34.47 s |
+| Median of four warm repeats | 14.66 s | 11.42 s |
+
+The parent varied its wait calls and generation length. The slower first batched run generated 730 tokens across all requests, compared with 577 for the serial run.
+
+To isolate batching, we replayed the same native requests from a separate CLI run with warm prefixes. We alternated serial and concurrent submissions over five pairs and checked identical outputs and token counts. The two child requests alone took a median 1.25 s serially and 0.78 s together. Including the parent's first wait request took 2.92 s serially and 2.04 s together. These replay timings exclude the initial launch and final answer.

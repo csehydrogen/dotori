@@ -173,18 +173,23 @@ static void check(GPU& gpu, Format f) {
         constexpr U d = 32;
         for (U mode = 0; mode <= 2; ++mode) {
             const U nr = mode ? routes : 1;
-            const Arg p(width, d, 2, f.type), e(mode ? routes : 0, mode == 2);
-            gpu.launch("dotori_gemv", {d / 4, nr, 2}, 128, {w, x, y, p, ids, e});
-            gpu.finish();
-            const std::vector<float> expected(b, b + 2 * d * nr);
-            for (U r : {2u, 4u}) {
-                const char* op = r == 2 ? (mode ? "dotori_decode21" : "dotori_decode22")
-                                        : (mode ? "dotori_decode41" : "dotori_decode42");
-                std::fill_n(b, expected.size(), std::numeric_limits<float>::quiet_NaN());
-                gpu.launch(op, {d / (4 * r), nr, mode ? 2u : 1u}, 128, {w, x, y, p, ids, e});
+            for (U n : {2u, 3u}) {
+                const Arg p(width, d, n, f.type), e(mode ? routes : 0, mode == 2);
+                gpu.launch("dotori_gemv", {d / 4, nr, n}, 128, {w, x, y, p, ids, e});
                 gpu.finish();
-                if (!std::equal(expected.begin(), expected.end(), b))
-                    throw std::runtime_error(std::string(op) + " differs from GEMV");
+                const std::vector<float> expected(b, b + n * d * nr);
+                for (U r : {2u, 4u}) {
+                    // Exercise both dispatch widths with the same small weight fixture.
+                    auto op = vector_projection(width, r == 2 ? d : 4096u, n, f.type, mode ? routes : 0);
+                    const auto name = "dotori_decode" + std::to_string(r) + std::to_string(mode ? 1 : n);
+                    if (op.kernel != name) throw std::runtime_error("expected " + name);
+                    op.groups.x = d / (4 * r);
+                    std::fill_n(b, expected.size(), std::numeric_limits<float>::quiet_NaN());
+                    gpu.launch(op.kernel, op.groups, 128, {w, x, y, p, ids, e});
+                    gpu.finish();
+                    if (!std::equal(expected.begin(), expected.end(), b))
+                        throw std::runtime_error(name + " differs from GEMV");
+                }
             }
         }
     }

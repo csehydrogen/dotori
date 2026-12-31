@@ -258,14 +258,11 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
 }
 
 // Multi-query attention: 16 query heads share one K/V head. No rotary encoding.
-kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
-                       device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
-                       device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
-                       uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
-    uint t = tile.y, pos = offset + t, n = min(pos + 1, 2048u);
+inline void mqa_head(device const float* queries, device const float* keys,
+                     device const float* values, device const uint* chosen, device float* result,
+                     uint pos, uint2 tile, uint i, threadgroup float* logits, threadgroup float* tmp) {
+    uint t = tile.y, n = min(pos + 1, 2048u);
     uint qidx = (16 * t + tile.x) * 256;
-    threadgroup float logits[2048];
-    threadgroup float tmp[8];
     uint l = i % 32;
     for (uint a = i / 32; a < n; a += 8) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
@@ -292,6 +289,28 @@ kernel void causal_mqa(device const float* queries [[buffer(0)]], device const f
         acc += logits[a] * values[j * 256 + i];
     }
     result[qidx + i] = acc / sum;
+}
+
+kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
+                       device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
+                       device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
+                       uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float logits[2048], tmp[8];
+    mqa_head(queries, keys, values, chosen, result, offset + tile.y, tile, i, logits, tmp);
+}
+
+// Independent decode rows can attend in parallel without copying their KV histories.
+kernel void batched_mqa(device const float* queries [[buffer(0)]], device const uint* chosen [[buffer(1)]],
+                        device float* result [[buffer(2)]], constant uint4& positions [[buffer(3)]],
+                        device const float* k0 [[buffer(4)]], device const float* v0 [[buffer(5)]],
+                        device const float* k1 [[buffer(6)]], device const float* v1 [[buffer(7)]],
+                        device const float* k2 [[buffer(8)]], device const float* v2 [[buffer(9)]],
+                        uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float logits[2048], tmp[8];
+    uint t = tile.y;
+    device const float* keys = t == 0 ? k0 : (t == 1 ? k1 : k2);
+    device const float* values = t == 0 ? v0 : (t == 1 ? v1 : v2);
+    mqa_head(queries, keys, values, chosen, result, positions[t], tile, i, logits, tmp);
 }
 
 // argmax in two passes. The FP32 logits stay on device in greedy mode.

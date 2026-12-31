@@ -88,18 +88,24 @@ The in-memory cache shares a 1 GiB budget across local clients and evicts the le
 
 Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
 
-### Server limits
+### Continuous batching
 
-The unauthenticated API binds to 127.0.0.1. Both routes share one generation slot. Two more requests can wait in FIFO order. Further requests get HTTP 429. The server checks for client disconnects between prompt batches and during decoding. Tool execution, image input and continuous batching are unsupported.
+Both API routes share three active slots by default. Use `--slots 1` for serial execution or `--slots 2` for a smaller memory footprint. Two more requests can wait in FIFO order. Further requests get HTTP 429. The unauthenticated API binds to 127.0.0.1. Tool execution and image input are unsupported.
+
+Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. When two prompts share an upcoming cache checkpoint, the later request waits for it. HTTP threads handle streaming and disconnects independently of the Metal worker.
+
+Each slot has separate attention, convolution and recurrent state. Model weights, projection scratch space and the 1 GiB prompt cache are shared. Without MTP, each extra slot reserves about 190 MiB at the default context or 670 MiB at 32,768 tokens.
+
+Server logs show `batched_steps` for the number of shared decode steps and `peak_batch` for the largest group that included the request. Per-request times overlap and include time spent waiting for peers. Use wall time for the entire workload.
 
 ## Execution
 
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers and dispatches operations on an ordered compute encoder.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
-- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. For one or two tokens, specialized kernels reuse inputs across two or four output rows. During verification the two dense inputs share each weight unpack, while routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products. These cutoffs are initial heuristics.
+- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. Specialized kernels share one weight unpack across up to three dense inputs. Routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products.
 - [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
 - Context supports up to 32,768 tokens including generation. `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
-- Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Nonzero temperature uses target-only categorical sampling.
+- Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Once a sequence shares a decode step, it uses the target alone for the rest of that request. Nonzero temperature uses target-only categorical sampling.
 
 ## Single-request measurements
 
@@ -118,6 +124,6 @@ Prefill includes tokenization through first-token selection. Decode measures the
 
 `make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
-`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It checks prefix reuse across interleaved prompts, sparse attention and a Responses tool round trip. It also disconnects a client during prefill and verifies that a queued request completes. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
+`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. It also checks shared prefix reuse, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

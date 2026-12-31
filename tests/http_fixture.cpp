@@ -1,6 +1,7 @@
 // Test-only engine. Exercise the production HTTP routes without weights or Metal.
 #include "dotori/http.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <mutex>
@@ -9,11 +10,7 @@
 
 namespace {
 dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink) {
-    static std::mutex active;
-    std::unique_lock lock(active, std::try_to_lock);
-    if (!lock) throw std::logic_error("Concurrent inference");
-
-    static int cancelled = 0;
+    static std::atomic<int> cancelled{0};
     const auto& prompt = request.messages.back().content;
     if (prompt == "too-long") throw std::invalid_argument("Prompt exceeds the context.");
     if (prompt == "fail") throw std::runtime_error("Private engine details");
@@ -31,7 +28,7 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         throw std::runtime_error("Missing cancellation");
     }
     if (prompt == "cancelled") {
-        sink(std::to_string(cancelled));
+        sink(std::to_string(cancelled.load()));
         return {3, 1, true};
     }
     if (prompt == "reasoning") return {3, 5, false, 4, 2};
@@ -85,6 +82,16 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
 } // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 2) return 2;
-    dotori::serve(std::stoi(argv[1]), generate);
+    if (argc == 3) {
+        dotori::serve(std::stoi(argv[1]), generate, std::stoul(argv[2]));
+    } else if (argc == 2) {
+        std::mutex active;
+        dotori::serve(std::stoi(argv[1]), [&](const auto& request, const auto& sink) {
+            std::unique_lock lock(active, std::try_to_lock);
+            if (!lock) throw std::logic_error("Concurrent inference");
+            return generate(request, sink);
+        });
+    } else {
+        return 2;
+    }
 }

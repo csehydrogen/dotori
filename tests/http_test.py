@@ -39,13 +39,16 @@ def request(port, path, body=None, content_type="application/json", timeout=4):
         conn.close()
 
 
-class HttpTest(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    slots = 1
+
     @classmethod
     def setUpClass(cls):
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             cls.port = sock.getsockname()[1]
-        cls.process = subprocess.Popen([fixture, str(cls.port)], stdout=subprocess.PIPE)
+        args = [] if cls.slots == 1 else [str(cls.slots)]
+        cls.process = subprocess.Popen([fixture, str(cls.port), *args], stdout=subprocess.PIPE)
         cls.addClassCleanup(cls.stop)
         for _ in range(200):
             if cls.process.poll() is not None:
@@ -73,6 +76,8 @@ class HttpTest(unittest.TestCase):
             self.assertIn("message", result["error"])
         return result
 
+
+class HttpTest(Fixture):
     def stream(self, **options):
         status, mime, output = request(self.port, CHAT, chat(stream=True, **options))
         self.assertEqual(status, 200)
@@ -292,6 +297,8 @@ class HttpTest(unittest.TestCase):
         self.call(response("too-long"), 400, RESPONSES)
         self.assertNotIn("Private", str(self.events(response("fail"), "failed")))
 
+
+class QueueTest(Fixture):
     def test_queue_and_disconnect(self):
         def start(stream, path=CHAT):
             conn = HTTPConnection(HOST, self.port, timeout=4)
@@ -310,6 +317,11 @@ class HttpTest(unittest.TestCase):
         self.assertIn(b'"role":"assistant"', reply.readline())
         self.assertEqual(reply.readline(), b"\n")
         self.assertIn(b'"content":"ready"', reply.readline())
+        # Fill all other slots. Each call must reach the engine while the first
+        # stream is still live. Disconnecting that stream must unblock waiters
+        # without waiting for the other calls to finish.
+        for _ in range(self.slots - 1):
+            start(False, RESPONSES)
         # Both endpoints must share the same generation queue and cancellation logic.
         with ThreadPoolExecutor(max_workers=3) as pool:
             futures = [pool.submit(request, self.port, CHAT, chat()),
@@ -333,6 +345,10 @@ class HttpTest(unittest.TestCase):
                 self.fail("Expected an incremental Responses text delta")
         active.close()
         self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "3")
+
+
+class ConcurrentQueueTest(QueueTest):
+    slots = 3
 
 
 if __name__ == "__main__":

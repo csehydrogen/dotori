@@ -110,13 +110,16 @@ Chat parse_chat(const std::string& body) {
     return chat;
 }
 
-// The first ticket owns the model. A streaming response holds its ticket even
-// after the route handler returns, until the body finishes or the peer leaves.
+// Admit tickets in FIFO order up to the engine's slot count. A streaming response
+// holds its ticket until the body finishes or the peer leaves.
 struct Queue {
     struct Ticket;
+    const unsigned slots;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<Ticket*> tickets;
+
+    explicit Queue(unsigned slots) : slots(slots) {}
 
     struct Ticket {
         Queue& queue;
@@ -124,7 +127,7 @@ struct Queue {
 
         explicit Ticket(Queue& q) : queue(q) {
             std::lock_guard lock(q.mutex);
-            admitted = q.tickets.size() < 3; // one running, two waiting
+            admitted = q.tickets.size() < size_t(q.slots) + 2;
             if (admitted) q.tickets.push_back(this);
         }
         Ticket(const Ticket&) = delete;
@@ -133,7 +136,8 @@ struct Queue {
         bool wait(const HttpRequest& req) {
             std::unique_lock lock(queue.mutex);
             while (!req.is_connection_closed()) {
-                if (queue.tickets.front() == this) return true;
+                auto first = queue.tickets.begin();
+                if (std::find(first, queue.tickets.end(), this) - first < queue.slots) return true;
                 queue.changed.wait_for(lock, std::chrono::milliseconds(50));
             }
             return false;
@@ -248,12 +252,16 @@ bool stream(httplib::DataSink& out, const ResponseRequest& input, const Generate
 }
 } // namespace
 
-void serve(int port, Generate generate) {
+void serve(int port, Generate generate, unsigned slots) {
     require(port > 0 && port <= 65535, "Port must be between 1 and 65535.");
     require(static_cast<bool>(generate), "Missing generation engine.");
-    Queue queue;
+    require(slots > 0, "Expected at least one generation slot.");
+    Queue queue(slots);
     httplib::Server server;
-    server.new_task_queue = [] { return new httplib::ThreadPool(6, 6, 16); };
+    // Keep workers available for health checks and 429s even with two waiters.
+    server.new_task_queue = [workers = size_t(slots) + 5] {
+        return new httplib::ThreadPool(workers, workers, 16);
+    };
     server.set_payload_max_length(1 << 20);
     server.set_read_timeout(10);
     server.set_write_timeout(10);

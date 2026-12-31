@@ -354,6 +354,31 @@ void attention(GPU& g, U offset) {
         }
 }
 
+void batched_attention(GPU& g) {
+    constexpr U context = 3072, dim = 16 * 256;
+    constexpr U pos[rows] = {37, 2179, context - 1};
+    Array q(g, rows * dim), single(g, q.size), batch(g, q.size);
+    Array keys(g, rows * context * 256), values(g, keys.size);
+    Array<U> chosen(g, rows * 2048);
+    // A short dense sequence and two sparse sequences with distinct KV and selected keys.
+    for (U t = 0; t < rows; ++t) {
+        for (U i = 0; i < 2048; ++i)
+            chosen[t * 2048 + i] = (pos[t] + context - i) % context;
+        g.launch("causal_mqa", {16}, 256,
+                 {q.row(t), keys.row(t), values.row(t), chosen.row(t), single.row(t), pos[t]});
+    }
+    g.finish();
+    for (U n : {2u, 3u}) {
+        std::fill_n(batch.data, batch.size, -5.f);
+        g.launch("batched_mqa", {16, n}, 256,
+                 {q, chosen, batch, Arg(pos[0], pos[1], pos[2], 0), keys.row(0), values.row(0), keys.row(1),
+                  values.row(1), keys.row(2), values.row(2)});
+        g.finish();
+        for (U i = 0; i < batch.size; ++i)
+            check("batched_mqa", i, batch[i], i < n * dim ? single[i] : -5.f, 0);
+    }
+}
+
 void head_norm(GPU& g) {
     Array x(g, rows * 1536), w(g, 1536);
     for (U i = 0; i < x.size; i++)
@@ -457,6 +482,7 @@ int main(int argc, char** argv) try {
     greedy(gpu);
     sampling(gpu);
     failed_batch(gpu);
+    batched_attention(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;
 } catch (const std::exception& e) {

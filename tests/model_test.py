@@ -1,18 +1,21 @@
 """Exercise the real GGUF and Metal graph via Chat Completions and Responses."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 import json
+import os
 import re
 import socket
 import subprocess
 import sys
-import tempfile
+from threading import Event
 import time
 
 from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
 DEFAULT_BATCH = 32
+LONG_LIMIT = 160
 
 
 @contextmanager
@@ -115,6 +118,27 @@ def tool_roundtrip(port):
     return call["arguments"], text, first_usage, second_usage
 
 
+@contextmanager
+def long_response(port):
+    # Compare an isolated greedy generation with the same turn while other
+    # sequences join and leave its decode batch.
+    body = response("Count from 1 to 300. One integer per line.", temperature=0, max_output_tokens=LONG_LIMIT)
+    status, _, data = request(port, RESPONSES, body, timeout=300)
+    assert status == 200, data[:512]
+    reference = json.loads(data)
+    assert reference["usage"]["output_tokens"] == LONG_LIMIT, reference
+    with closing(HTTPConnection(HOST, port, timeout=300)) as conn:
+        conn.request("POST", RESPONSES, json.dumps({**body, "stream": True}), {"Content-Type": "application/json"})
+        with conn.getresponse() as stream:
+            assert stream.status == 200 and stream.readline() == b"event: response.created\n"
+            yield
+            events = sse_packets(stream.read())
+    assert events[-1]["type"] == "response.incomplete", events[-1]
+    result = events[-1]["response"]
+    assert result["usage"] == reference["usage"], result["usage"]
+    assert [i["content"] for i in result["output"]] == [i["content"] for i in reference["output"]]
+
+
 def prefix_cache(port, draft):
     # The distinguishing word is before the first checkpoint. A wrong hit would
     # carry the other request's recurrent state through the identical padding.
@@ -137,9 +161,28 @@ def prefix_cache(port, draft):
     warm = turn(original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
     assert warm == cold, (warm, cold)
     assert turn(other, "BIRCH", 160, stream=True) == short
+    # Mix sparse and dense attention, JSON and SSE, and both API routes.
+    with long_response(port), ThreadPoolExecutor(max_workers=1) as pool:
+        sparse = pool.submit(turn, original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
+        assert turn(other, "BIRCH", 160) == short
+        assert sparse.result() == cold
+        # A new request must join the existing stream after both peers finish.
+        assert turn(other, "BIRCH", 160, stream=True) == short
     # Extending the message replaces [/INST] at token 160, already read by the draft.
     extended = turn(other + " Use uppercase letters.", "BIRCH", 0 if draft else 160)
     return cold, short, extended
+
+
+def cold_siblings(port):
+    # Both requests arrive before a checkpoint exists. Only one computes the shared prefix.
+    def sibling(number):
+        prompt = " pad" * 256 + f"\nWhat is {number} times 5? Reply with the number only."
+        answer, usage = ask(port, prompt, False)
+        assert answer.strip() == str(number * 5), answer
+        return usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(sibling, [17, 23])) == [0, 256]
 
 
 def exercise(port, draft):
@@ -161,7 +204,7 @@ def cancel_prefill(port):
             body = chat(" red" * 2048, stream=True)
             active.request("POST", CHAT, json.dumps(body), headers)
             with active.getresponse() as stream:
-                # The role event confirms that the long request owns the generation slot.
+                # The role event confirms admission of the long request.
                 assert stream.status == 200 and b'"role":"assistant"' in stream.readline()
                 queued.request("POST", CHAT, json.dumps(chat(max_tokens=1)), headers)
         with queued.getresponse() as response:
@@ -169,12 +212,21 @@ def cancel_prefill(port):
             assert json.load(response)["usage"]["completion_tokens"] == 1
 
 
+def check_batching(output):
+    # Completion order and shared decode steps verify overlap without wall-clock thresholds.
+    rows = [dict(re.findall(r"\b(\w+)=(\d+)\b", line)) for line in output.splitlines()]
+    shared = [row for row in rows if int(row.get("batched_steps", 0))]
+    assert len(shared) == 6 and int(shared[3]["generated"]) == LONG_LIMIT, shared
+    assert max(int(row["peak_batch"]) for row in shared) == 3, shared
+    assert all(int(row["peak_batch"]) == 2 for row in shared[4:]), shared
+
+
 def check_mtp(output):
     counts = []
     for line in output.splitlines():
         generated = re.search(r"\bgenerated=(\d+)\b", line)
-        # Ignore startup, cancelled prefill and the one-token queue check.
-        if not generated or int(generated[1]) < 3:
+        # Shared steps switch to target-only decoding.
+        if not generated or int(generated[1]) < 3 or "batched_steps=0 " not in line:
             continue
         counters = re.search(r"\baccepted=(\d+)/(\d+)\b", line)
         assert counters, f"missing MTP counters for {line}"
@@ -186,18 +238,32 @@ def check_mtp(output):
 
 
 def run_model(args, draft):
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
-        try:
-            with server(args, draft, stderr=log) as port:
-                answers = exercise(port, draft)
-                cancel_prefill(port)
-        finally:
-            log.seek(0)
-            output = log.read()
-            sys.stderr.write(output)
+    lines = []
+    disconnected = Event()
+
+    def capture(fd):
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as log:
+            for line in log:
+                sys.stderr.write(line)
+                lines.append(line)
+                if line.startswith("cancelled prefill="):
+                    disconnected.set()
+
+    reader, writer = os.pipe()
+    with ThreadPoolExecutor(max_workers=1) as pool, os.fdopen(writer, "w") as log:
+        capture_task = pool.submit(capture, reader)
+        with server(args, draft, stderr=log) as port:
+            answers = exercise(port, draft)
+            cold_siblings(port)
+            cancel_prefill(port)
+            # The short peer may finish before the disconnected sequence leaves its slot.
+            assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
+    capture_task.result()
+    output = "".join(lines)
     # Count processed tokens so this check is independent of GPU speed.
     cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)
     assert cancelled and 0 < int(cancelled[1]) < int(cancelled[2]), "prefill ran to completion"
+    check_batching(output)
     if draft:
         check_mtp(output)
     return answers
