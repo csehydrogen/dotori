@@ -16,6 +16,7 @@
 #include <iostream>
 #include <list>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <span>
 #include <sstream>
@@ -27,7 +28,6 @@ namespace {
 using U = uint32_t;
 using Clock = std::chrono::steady_clock;
 constexpr U max_slots = 3;
-constexpr size_t prefix_budget = 1ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
@@ -85,6 +85,18 @@ struct Weights {
         return {view(x), cols, rows, x.type, n_experts};
     }
 };
+struct Prefix {
+    U pos;
+    bool speculate;
+    std::vector<int> key;
+    std::unique_ptr<std::byte[]> state;
+    size_t bytes;
+
+    bool matches(std::span<const int> prompt, bool draft) const {
+        return speculate == draft && pos < prompt.size() &&
+               std::equal(key.begin(), key.end(), prompt.begin());
+    }
+};
 struct LayerState {
     Buffer k, v, index_k;
     Buffer memory, history, saved_memory, saved_history;
@@ -93,6 +105,8 @@ struct State {
     LayerState cache[layers + 1];
     Buffer hidden;
     U capacity = 0;
+    // For an oversized prefix, KV stays in this slot. Only recurrent state is copied.
+    std::optional<Prefix> resident;
 };
 
 // The Metal worker owns the live state. Queue usage with each token or prefill
@@ -132,13 +146,6 @@ struct Sequence {
     }
 };
 using Batch = std::span<Sequence* const>;
-struct Prefix {
-    U pos;
-    bool speculate;
-    std::vector<int> key;
-    std::unique_ptr<std::byte[]> state;
-    size_t bytes;
-};
 void check_metadata(const GGUF& file, bool draft, U context) {
     if (file.string("general.architecture") != "nemochonk" ||
         file.integer("nemochonk.block_count") != (draft ? 41 : 40) ||
@@ -265,21 +272,23 @@ struct Nano::Impl {
     // replace one buffer at a time, so growth never duplicates the whole slot.
     void reserve_kv(Sequence& seq, U needed) {
         auto& state = *seq.state;
-        if (needed <= state.capacity) return;
-        if (needed > opt.context) throw std::logic_error("invalid KV position");
-        const U growth = std::clamp(state.capacity / 2, 256u, 65536u);
-        const U target = std::max(needed, state.capacity + growth);
-        const U capacity = std::min(opt.context, div_up(target, 256) * 256);
-        kv_buffers(state, seq.speculate,
-                   [&](Buffer& b, size_t width) { gpu.resize(b, capacity * width, seq.pos * width); });
-        // Indexing runs one sequence at a time, even during batched decode.
-        if (capacity > 2048 && capacity > index_stride) {
-            gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, 2u));
-            index_stride = capacity;
+        if (needed > state.capacity) {
+            if (needed > opt.context) throw std::logic_error("invalid KV position");
+            const U growth = std::clamp(state.capacity / 2, 256u, 65536u);
+            const U target = std::max(needed, state.capacity + growth);
+            const U capacity = std::min(opt.context, div_up(target, 256) * 256);
+            kv_buffers(state, seq.speculate,
+                       [&](Buffer& b, size_t width) { gpu.resize(b, capacity * width, seq.pos * width); });
+            state.capacity = capacity;
         }
-        state.capacity = capacity;
+        // Shared scratch is released at idle, even if a slot keeps its KV.
+        if (state.capacity > 2048 && state.capacity > index_stride) {
+            gpu.resize(index_scores, sizeof(float) * state.capacity * std::max(opt.batch, 2u));
+            index_stride = state.capacity;
+        }
     }
     void release_kv(State& state) {
+        state.resident.reset();
         // Include any partially grown buffers after an allocation failure.
         kv_buffers(state, bool(draft), [&](Buffer& b, size_t) { gpu.resize(b, 0); });
         state.capacity = 0;
@@ -522,8 +531,8 @@ struct Nano::Impl {
 
     // Only visit live state at a completed batch boundary, after gpu.finish().
     // The recurrent layers cannot rewind by merely shortening the attention KV.
-    void prefix_buffers(State& state, U pos, bool speculate, auto visit) const {
-        kv_buffers(state, speculate, [&](Buffer b, size_t width) { visit(b, pos * width); });
+    void prefix_buffers(State& state, U kv_rows, bool speculate, auto visit) const {
+        if (kv_rows) kv_buffers(state, speculate, [&](Buffer b, size_t width) { visit(b, kv_rows * width); });
         for (U i = 0; i < layers; ++i) {
             if (mqa(i)) continue;
             auto& s = state.cache[i];
@@ -532,48 +541,67 @@ struct Nano::Impl {
         }
     }
 
-    size_t prefix_size(State& state, U pos, bool speculate) const {
-        size_t bytes = (pos + unsigned(speculate)) * sizeof(int);
-        prefix_buffers(state, pos, speculate, [&](Buffer, size_t size) { bytes += size; });
+    size_t state_bytes(State& state, U kv_rows, bool speculate) const {
+        size_t bytes = 0;
+        prefix_buffers(state, kv_rows, speculate, [&](Buffer, size_t size) { bytes += size; });
         return bytes;
     }
 
+    U load_prefix(State& slot, const Prefix& prefix, U kv_rows) {
+        auto* src = prefix.state.get();
+        prefix_buffers(slot, kv_rows, prefix.speculate, [&](Buffer b, size_t bytes) {
+            std::memcpy(gpu.host(b.slice(0, bytes)), src, bytes);
+            src += bytes;
+        });
+        return prefix.pos;
+    }
+
     U restore_prefix(Sequence& seq) {
+        auto& slot = *seq.state;
+        if (slot.resident) {
+            // For the same draft mode a resident prefix is longer than any shared one.
+            if (slot.resident->matches(seq.prompt, seq.speculate))
+                return load_prefix(slot, *slot.resident, 0);
+            release_kv(slot);
+        }
         auto best = prefixes.end();
         for (auto it = prefixes.begin(); it != prefixes.end(); ++it) {
-            if (it->speculate != seq.speculate || it->pos >= seq.prompt.size()) continue;
             if (best != prefixes.end() && it->pos <= best->pos) continue;
-            if (std::equal(it->key.begin(), it->key.end(), seq.prompt.begin())) best = it;
+            if (it->matches(seq.prompt, seq.speculate)) best = it;
         }
         if (best == prefixes.end()) return 0;
         // Leave room for the first uncached chunk before copying the checkpoint.
         reserve_kv(seq, std::min(U(seq.prompt.size()), best->pos + opt.batch));
         prefixes.splice(prefixes.begin(), prefixes, best);
-        auto* src = best->state.get();
-        prefix_buffers(*seq.state, best->pos, seq.speculate, [&](Buffer b, size_t bytes) {
-            std::memcpy(gpu.host(b.slice(0, bytes)), src, bytes);
-            src += bytes;
-        });
-        return best->pos;
+        return load_prefix(slot, *best, best->pos);
     }
 
     void save_prefix(State& slot, std::span<const int> prompt, U pos, bool speculate) {
         // Draft row pos-1 already consumed token pos. Include it in the exact match.
         auto key = prompt.first(pos + unsigned(speculate));
-        const size_t total = prefix_size(slot, pos, speculate);
-        if (total > prefix_budget) return;
-        while (prefix_bytes + total > prefix_budget) {
+        // Later prefill and decode only append KV rows. Leave large KV in place
+        // and checkpoint the recurrent layers, which are overwritten every step.
+        const size_t total = key.size_bytes() + state_bytes(slot, pos, speculate);
+        const bool resident = total > opt.prefix_budget;
+        const U kv_rows = resident ? 0 : pos;
+        const size_t bytes = resident ? state_bytes(slot, 0, speculate) : total - key.size_bytes();
+        while (!resident && prefix_bytes + total > opt.prefix_budget) {
             prefix_bytes -= prefixes.back().bytes;
             prefixes.pop_back();
         }
-        auto state = std::make_unique_for_overwrite<std::byte[]>(total - key.size_bytes());
+        auto state = std::make_unique_for_overwrite<std::byte[]>(bytes);
         auto* dst = state.get();
-        prefix_buffers(slot, pos, speculate, [&](Buffer b, size_t bytes) {
+        prefix_buffers(slot, kv_rows, speculate, [&](Buffer b, size_t bytes) {
             std::memcpy(dst, gpu.host(b.slice(0, bytes)), bytes);
             dst += bytes;
         });
-        prefixes.push_front({pos, speculate, {key.begin(), key.end()}, std::move(state), total});
-        prefix_bytes += total;
+        Prefix prefix{pos, speculate, {key.begin(), key.end()}, std::move(state), bytes + key.size_bytes()};
+        if (resident) {
+            slot.resident = std::move(prefix);
+        } else {
+            prefixes.push_front(std::move(prefix));
+            prefix_bytes += total;
+        }
     }
 
     void emit(Sequence& s, int token) {
@@ -594,9 +622,10 @@ struct Nano::Impl {
         if (!opt.cache || older.speculate != next.speculate) return false;
         const auto pos = (older.prompt.size() - 1) / opt.batch * opt.batch;
         if (!pos || older.pos >= pos || next.prompt.size() <= pos) return false;
-        if (prefix_size(*older.state, U(pos), older.speculate) > prefix_budget) return false;
-        return std::equal(older.prompt.begin(), older.prompt.begin() + pos + unsigned(older.speculate),
-                          next.prompt.begin());
+        auto key = std::span(older.prompt).first(pos + unsigned(older.speculate));
+        if (key.size_bytes() + state_bytes(*older.state, U(pos), older.speculate) > opt.prefix_budget)
+            return false;
+        return std::equal(key.begin(), key.end(), next.prompt.begin());
     }
 
     void prefill(Sequence& s) {
@@ -662,8 +691,12 @@ struct Nano::Impl {
         advance(batch, {ids, n}, n);
         for (U i = 0; i < n; ++i) {
             auto& s = *batch[i];
-            // A shared step advances only the target. Never resume a stale draft.
-            if (s.speculate) kv_layer(s.state->cache[layers], [&](Buffer& b, size_t) { gpu.resize(b, 0); });
+            // A shared step advances only the target. Discard the draft before
+            // any target-only growth. A final single step leaves its prefix valid.
+            if (s.speculate && s.remaining > 1) {
+                s.state->resident.reset();
+                kv_layer(s.state->cache[layers], [&](Buffer& b, size_t) { gpu.resize(b, 0); });
+            }
             s.speculate = false;
             s.batched_steps += n > 1;
             s.peak_batch = std::max(s.peak_batch, n);
@@ -760,7 +793,10 @@ struct Nano::Impl {
                     report(*job);
                     job->finish();
                 }
-                release_kv(*job->state);
+                // Only the last slot returned to an idle worker can stay warm.
+                // It is also the first slot assigned to the next request.
+                if (!job->state->resident || free.size() != opt.slots || job->error || job->cancelled)
+                    release_kv(*job->state);
                 return true;
             });
             if (active.empty() && index_stride) {

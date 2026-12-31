@@ -98,7 +98,9 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 
 Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
 
-The in-memory cache shares a 1 GiB budget across local clients and evicts the least recently used checkpoints first. It holds token IDs, attention keys and values, index keys, recurrent state and convolution history. Dotori skips checkpoints larger than the budget, roughly 50,000 tokens without MTP. Long prompts can still restore a matching shorter checkpoint. Restarting the server clears the cache.
+Shared checkpoints have a 1 GiB budget across local clients. Dotori evicts the least recently used checkpoints first. Each holds token IDs, attention keys and values, index keys, recurrent state and convolution history.
+
+Beyond roughly 50,000 tokens without MTP, a checkpoint exceeds that budget. Dotori can keep one such checkpoint in the last slot to finish when the worker becomes idle. It leaves attention buffers in place and copies only token IDs and about 30 MiB of recurrent state and convolution history. The next request can reuse that slot if its prefix and draft mode match. On a miss, Dotori frees the slot's buffers and checks for a shorter shared checkpoint. Restarting the server clears both caches.
 
 Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
 
@@ -106,9 +108,9 @@ Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. C
 
 Both API routes share three active slots by default. Use `--slots 1` for serial execution or `--slots 2` for a smaller memory footprint. Two more requests can wait in FIFO order. Further requests get HTTP 429. The unauthenticated API binds to 127.0.0.1. Tool execution and image input are unsupported.
 
-Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. When two prompts share an upcoming cache checkpoint, the later request waits for it. HTTP threads handle streaming and disconnects independently of the Metal worker.
+Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. A later request can wait for an upcoming shared checkpoint. Oversized checkpoints are private to their slot. HTTP threads handle streaming and disconnects independently of the Metal worker.
 
-Each slot has separate attention, convolution and recurrent state. Model weights, projection scratch space and the 1 GiB prompt cache are shared. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. Dotori releases it when a request ends or is cancelled. The log field `kv_capacity` reports allocated positions for that request.
+Each slot has separate attention, convolution and recurrent state. Slots share model weights and projection scratch space. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. The log field `kv_capacity` reports allocated positions for that request. An idle slot holding an oversized checkpoint retains this allocation in addition to the shared cache. Use `--no-cache` to release all KV buffers after each request.
 
 FP32 attention keys, values and index keys cost 20 KiB per allocated position, or 20 GiB for one full window. Active MTP adds 2.5 GiB at full length. Several long requests can exceed available memory alongside model weights. Use fewer slots or a smaller `--ctx` to bound peak memory.
 

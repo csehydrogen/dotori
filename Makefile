@@ -65,7 +65,7 @@ test: build/dotori $(TESTS)
 test-model: build/tokenizer_test build/engine_test build/dotori
 	test -n "$(MODEL)"
 	build/tokenizer_test "$(MODEL)"
-	build/engine_test "$(MODEL)"
+	build/engine_test "$(MODEL)" $(if $(MTP),"$(MTP)")
 	python3 tests/model_test.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
 
 # Avoid overlapping GPU runs even with "make -j bench-quick bench".
