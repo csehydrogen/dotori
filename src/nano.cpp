@@ -321,7 +321,7 @@ struct Nano::Impl {
             gpu.launch("dotori_gemm_routed", {div_up(w.rows, 32), tile_cap(n)}, 128,
                        {w.data, x, y, p, id, e, grouped});
         } else {
-            gpu.launch("dotori_gemm", {div_up(w.rows, 32), div_up(n, 16)}, 128, {w.data, x, y, p, id, e});
+            gpu.launch("dotori_gemm", {div_up(w.rows, 32), div_up(n, 32)}, 128, {w.data, x, y, p, id, e});
         }
     }
     void norm(Buffer x, Buffer scale, Buffer dest, U n, U dim = D, Buffer bias = {}) {
@@ -349,12 +349,14 @@ struct Nano::Impl {
         }
     }
     void gdp(const Weights& w, Batch batch, U layer, U n, bool checkpoint) {
-        linear(w.matrix("attn_q", D, 3072), normed, q, n);
-        linear(w.matrix("attn_k", D, 9216), normed, k, n);
-        linear(w.matrix("attn_v", D, 4608), normed, v, n);
-        linear(w.matrix("attn_gate", D, 1536), normed, gate, n);
-        linear(w.matrix("ssm_alpha", D, 24), normed, alpha, n);
-        linear(w.matrix("ssm_beta", D, 72), normed, beta, n);
+        gpu.parallel(n >= 8, [&] {
+            linear(w.matrix("attn_q", D, 3072), normed, q, n);
+            linear(w.matrix("attn_k", D, 9216), normed, k, n);
+            linear(w.matrix("attn_v", D, 4608), normed, v, n);
+            linear(w.matrix("attn_gate", D, 1536), normed, gate, n);
+            linear(w.matrix("ssm_alpha", D, 24), normed, alpha, n);
+            linear(w.matrix("ssm_beta", D, 72), normed, beta, n);
+        });
         auto filter = w.floats("ssm_conv1d.weight", 4, 16896);
         segments(batch, layer, n, [&](LayerState& s, U pos, U row, U count) {
             map("causal_conv", 16896,
@@ -374,10 +376,12 @@ struct Nano::Impl {
     }
 
     void fill_kv(const Weights& w, LayerState& s, U n, U pos, Buffer input) {
-        linear(w.matrix("attn_k", D, 256), input, rows(s.k, pos, n, 256), n);
-        linear(w.matrix("attn_v", D, 256), input, rows(s.v, pos, n, 256), n);
+        gpu.parallel(n >= 8, [&] {
+            linear(w.matrix("attn_k", D, 256), input, rows(s.k, pos, n, 256), n);
+            linear(w.matrix("attn_v", D, 256), input, rows(s.v, pos, n, 256), n);
+            if (opt.context > 2048) linear(w.matrix("indexer.attn_k", D, 128), input, k, n);
+        });
         if (opt.context > 2048) {
-            linear(w.matrix("indexer.attn_k", D, 128), input, k, n);
             norm(k, w.floats("indexer.k_norm.weight", 128), rows(s.index_k, pos, n, 128), n, 128,
                  w.floats("indexer.k_norm.bias", 128));
         }
@@ -389,8 +393,10 @@ struct Nano::Impl {
         if (pos + n > 2048) {
             norm(input, w.floats("indexer.q_norm.weight", D), index_norm, n, D,
                  w.floats("indexer.q_norm.bias", D));
-            linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
-            linear(w.matrix("indexer.proj", D, 4), input, index_gate, n);
+            gpu.parallel(n >= 8, [&] {
+                linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
+                linear(w.matrix("indexer.proj", D, 4), input, index_gate, n);
+            });
             Arg shape(pos, index_stride);
             gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
                        {index_q, s.index_k, index_gate, index_scores, shape});
@@ -404,7 +410,9 @@ struct Nano::Impl {
             // Draft prediction uses hidden rows immediately preceding the target position.
             const U pos = batch.front()->pos - (layer == layers ? n : 0);
             prepare_attention(w, first, pos, 0, n);
-            gpu.launch("causal_mqa", {16, n}, 256, {q, first.k, first.v, selected, attn, pos});
+            const bool paired = n >= 8;
+            gpu.launch(paired ? "prefill_mqa" : "causal_mqa", {paired ? 8u : 16u, n}, 256,
+                       {q, first.k, first.v, selected, attn, pos});
         } else {
             for (U i = 0; i < n; ++i)
                 prepare_attention(w, batch[i]->state->cache[layer], batch[i]->pos, i, 1);
@@ -419,18 +427,22 @@ struct Nano::Impl {
     }
 
     void moe(const Weights& w, U n) {
-        linear(w.matrix("ffn_gate_inp", D, 512), shortcut, router, n);
+        gpu.parallel(n >= 8, [&] {
+            linear(w.matrix("ffn_gate_inp", D, 512), shortcut, router, n);
+            linear(w.matrix("ffn_latent_down", D, 768), shortcut, latent, n);
+            linear(w.matrix("ffn_up_shexp", D, 4096), normed, wide, n);
+        });
         gpu.launch("route10", {n}, 256, {router, w.floats("exp_probs_b.bias", 512), id, probs});
-        linear(w.matrix("ffn_latent_down", D, 768), shortcut, latent, n);
         linear(w.matrix("ffn_up_exps", 768, 4096, banks), latent, up, n);
         map("sqrelu", n * routes * 4096, {up});
         linear(w.matrix("ffn_down_exps", 4096, 768, banks), up, down, n, true);
         map("merge10", n * 768, {down, probs, merged});
         norm(merged, w.floats("ffn_routed_norm.weight", 768), merged, n, 768);
-        linear(w.matrix("ffn_latent_up", 768, D), merged, update, n);
-        linear(w.matrix("ffn_up_shexp", D, 4096), normed, wide, n);
         map("sqrelu", n * 4096, {wide});
-        linear(w.matrix("ffn_down_shexp", 4096, D), wide, shared, n);
+        gpu.parallel(n >= 8, [&] {
+            linear(w.matrix("ffn_latent_up", 768, D), merged, update, n);
+            linear(w.matrix("ffn_down_shexp", 4096, D), wide, shared, n);
+        });
         map("sum_rows2", n * D, {shared, update, update});
     }
     void project(const Weights& w, Buffer h, U n, Batch batch) {

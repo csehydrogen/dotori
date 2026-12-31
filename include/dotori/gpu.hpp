@@ -30,6 +30,8 @@ struct Arg {
 class GPU {
     struct Impl;
     std::unique_ptr<Impl> impl;
+    void begin_encoder(bool concurrent);
+    void end_encoder() noexcept;
 
   public:
     explicit GPU(const std::string& source);
@@ -42,6 +44,20 @@ class GPU {
     void* host(Buffer);
     // A failed launch discards all pending dispatches. Call discard() on failures between launches.
     void launch(const char* op, Grid groups, uint32_t width, std::initializer_list<Arg> args);
+    // Only group independent launches. They may read common inputs, but no
+    // launch may access another's output until this encoder ends.
+    void parallel(bool enabled, auto encode) {
+        if (!enabled) return encode();
+        end_encoder();
+        try {
+            begin_encoder(true);
+            encode();
+            end_encoder();
+        } catch (...) {
+            discard();
+            throw;
+        }
+    }
     void discard() noexcept;
     void finish();
     std::string name() const;

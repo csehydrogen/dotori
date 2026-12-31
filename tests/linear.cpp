@@ -17,7 +17,7 @@
 
 using namespace dotori;
 using U = uint32_t;
-constexpr U width = 512, rows = 35, experts = 7, count = 21, routes = 3;
+constexpr U width = 512, rows = 35, experts = 7, count = 37, routes = 3;
 struct Format {
     U type, span, bytes, checksum;
 };
@@ -81,8 +81,9 @@ static void make_fixture(unsigned char* data, Format f) {
 
 static void check(GPU& gpu, Format f) {
     const U samples = experts * rows * width;
+    const U cap = routes * count;
     Buffer w = gpu.allocate(samples / f.span * f.bytes);
-    Buffer ids = gpu.allocate(rows * experts * sizeof(U));
+    Buffer ids = gpu.allocate(std::max(rows * experts, cap) * sizeof(U));
     Buffer decoded = gpu.allocate(samples * sizeof(float));
     auto* raw = static_cast<unsigned char*>(gpu.host(w));
     auto* index = static_cast<U*>(gpu.host(ids));
@@ -103,7 +104,6 @@ static void check(GPU& gpu, Format f) {
         throw std::runtime_error("embedding disagrees with dequantization reference");
     }
 
-    const U cap = routes * count;
     Buffer x = gpu.allocate(cap * width * sizeof(float));
     Buffer y = gpu.allocate(cap * rows * sizeof(float));
     Buffer map = gpu.allocate((1 + 18 * cap) * sizeof(U));
@@ -116,46 +116,48 @@ static void check(GPU& gpu, Format f) {
     for (U i = 0; i < count; i++) {
         index[i * routes + 0] = i < 17 ? 0 : 1 + (i + 1) % 3;
         index[i * routes + 1] = 1 + i % 3;
-        index[i * routes + 2] = i + 1 == count ? 6 : 4 + i % 2;
+        index[i * routes + 2] = i == 31 ? 6 : 4 + i % 2;
     }
     double peak = 0;
-    for (U mode = 0; mode <= 2; mode++) {
+    auto project = [&](U n, U channels, U mode) {
         const U nr = mode ? routes : 1;
-        const Arg p(width, rows, count, f.type), e(mode ? routes : 0, mode == 2);
+        const U tiles = (channels + 31) / 32;
+        const Arg p(width, channels, n, f.type), e(mode ? routes : 0, mode == 2);
         for (U path = 0; path < (mode ? 3u : 2u); path++) {
             std::fill(b, b + cap * rows, std::numeric_limits<float>::quiet_NaN());
             if (!path) {
-                gpu.launch("dotori_gemv", {(rows + 3) / 4, nr, count}, 128, {w, x, y, p, ids, e});
+                gpu.launch("dotori_gemv", {(channels + 3) / 4, nr, n}, 128, {w, x, y, p, ids, e});
             } else if (path == 1) {
-                gpu.launch("dotori_gemm", {(rows + 31) / 32, (count + 15) / 16, nr}, 128,
-                           {w, x, y, p, ids, e});
+                gpu.launch("dotori_gemm", {tiles, (n + 31) / 32, nr}, 128, {w, x, y, p, ids, e});
             } else {
                 gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
-                gpu.launch("dotori_gemm_routed", {(rows + 31) / 32, cap}, 128, {w, x, y, p, ids, e, map});
+                gpu.launch("dotori_gemm_routed", {tiles, cap}, 128, {w, x, y, p, ids, e, map});
             }
             gpu.finish();
             if (path == 2) {
-                const std::vector<float> first(b, b + count * nr * rows);
+                const std::vector<float> first(b, b + n * nr * channels);
                 for (int repeat = 0; repeat < 3; repeat++) {
                     gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
-                    gpu.launch("dotori_gemm_routed", {(rows + 31) / 32, cap}, 128, {w, x, y, p, ids, e, map});
+                    gpu.launch("dotori_gemm_routed", {tiles, cap}, 128, {w, x, y, p, ids, e, map});
                     gpu.finish();
                     if (!std::equal(first.begin(), first.end(), b))
                         throw std::runtime_error("routing changed precision across repeated runs");
                 }
             }
-            for (U i = 0; i < count * nr; i++) {
+            for (U i = n * nr * channels; i < cap * rows; ++i)
+                if (!std::isnan(b[i])) throw std::runtime_error("projection wrote past output");
+            for (U i = 0; i < n * nr; i++) {
                 U expert = mode ? index[i] : 0;
                 auto input = a + (mode == 2 ? i : i / nr) * width;
-                for (U r = 0; r < rows; r++) {
-                    auto ref = weights + (expert * rows + r) * width;
+                for (U r = 0; r < channels; r++) {
+                    auto ref = weights + (expert * channels + r) * width;
                     double sum = 0, norm = 0;
                     for (U k = 0; k < width; k++) {
                         double term = double(ref[k]) * input[k];
                         sum += term;
                         norm += std::abs(term);
                     }
-                    double actual = b[i * rows + r];
+                    double actual = b[i * channels + r];
                     double err = std::abs(actual - sum) / std::max(1., norm);
                     peak = std::max(peak, err);
                     if (!(err < 0.0001)) {
@@ -166,6 +168,12 @@ static void check(GPU& gpu, Format f) {
                 }
             }
         }
+    };
+    // An aligned tile exercises direct device loads and full singleton rows.
+    // The larger shape also covers partial tiles in both dimensions.
+    for (U mode = 0; mode <= 2; mode++) {
+        project(32, 32, mode);
+        project(count, rows, mode);
     }
     if (dotori::decode_format(f.type)) {
         // Reinterpret a prefix as seven 32-row experts to get a whole number

@@ -65,9 +65,21 @@ GPU::GPU(const std::string& source) : impl(std::make_unique<Impl>()) {
 GPU::~GPU() {
     discard();
 }
-void GPU::discard() noexcept {
+void GPU::begin_encoder(bool concurrent) {
+    @autoreleasepool {
+        auto& g = *impl;
+        if (!g.commands) g.commands = [g.queue commandBuffer];
+        auto type = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
+        g.encoder = [g.commands computeCommandEncoderWithDispatchType:type];
+        if (!g.encoder) throw failure("create compute encoder", nil);
+    }
+}
+void GPU::end_encoder() noexcept {
     if (impl->encoder) [impl->encoder endEncoding];
     impl->encoder = nil;
+}
+void GPU::discard() noexcept {
+    end_encoder();
     impl->commands = nil;
 }
 std::string GPU::name() const {
@@ -125,13 +137,7 @@ void* GPU::host(Buffer b) {
 }
 void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_list<Arg> args) try {
     auto& g = *impl;
-    if (!g.encoder) {
-        @autoreleasepool {
-            g.commands = [g.queue commandBuffer];
-            g.encoder = [g.commands computeCommandEncoder];
-            if (!g.encoder) throw failure("create compute encoder", nil);
-        }
-    }
+    if (!g.encoder) begin_encoder(false);
     auto p = g.pipeline(op);
     if (width > p.maxTotalThreadsPerThreadgroup || !width || !grid.x || !grid.y || !grid.z)
         throw std::invalid_argument(std::string("invalid Metal grid for ") + op);
@@ -157,12 +163,11 @@ void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_lis
 void GPU::finish() {
     @autoreleasepool {
         auto& g = *impl;
-        if (!g.encoder) return;
-        [g.encoder endEncoding];
+        if (!g.commands) return;
+        end_encoder();
         [g.commands commit];
         [g.commands waitUntilCompleted];
         NSError* error = g.commands.error;
-        g.encoder = nil;
         g.commands = nil;
         if (error) throw failure("Metal dispatch", error);
     }
