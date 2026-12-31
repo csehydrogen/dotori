@@ -10,7 +10,7 @@ HTTP_OBJS = build/http.o build/responses.o build/responses_request.o
 ENGINE_OBJS = build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
 OBJS = build/main.o $(HTTP_OBJS) $(ENGINE_OBJS)
 TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
-.PHONY: all serve serve-mtp test test-model bench clean
+.PHONY: all serve serve-mtp test test-model bench-quick bench clean
 all: build/dotori
 
 serve-mtp: MTP = models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
@@ -60,6 +60,7 @@ test: build/dotori $(TESTS)
 	build/core kernels/nano.metal
 	build/linear kernels
 	python3 tests/http_test.py build/http_fixture
+	python3 tests/benchmark_test.py
 
 test-model: build/tokenizer_test build/engine_test build/dotori
 	test -n "$(MODEL)"
@@ -67,8 +68,16 @@ test-model: build/tokenizer_test build/engine_test build/dotori
 	build/engine_test "$(MODEL)"
 	python3 tests/model_test.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
 
-bench: build/dotori
-	python3 tests/benchmark.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
+# Avoid overlapping GPU runs even with "make -j bench-quick bench".
+ifeq ($(words $(filter bench bench-quick,$(MAKECMDGOALS))),2)
+bench: bench-quick
+endif
+bench-quick: BENCH_MODE = --quick
+bench-quick bench: build/dotori
+	python3 tests/benchmark.py build/dotori "$(MODEL)" $(BENCH_MODE) $(BENCH_ARGS)
+ifneq ($(MTP),)
+	python3 tests/benchmark.py build/dotori "$(MODEL)" $(BENCH_MODE) --mtp "$(MTP)" $(BENCH_ARGS)
+endif
 
 clean:
 	rm -rf build
