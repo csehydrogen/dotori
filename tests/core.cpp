@@ -476,7 +476,7 @@ void failed_batch(GPU& g) {
     abandoned[0] = next[0] = 0;
     g.launch("sum_rows2", {1}, 1, {x, x, abandoned});
     try {
-        g.parallel(true, [&] { g.launch("sum_rows2", {0}, 1, {x, x, next}); });
+        g.launch("sum_rows2", {0}, 1, {x, x, next});
         throw std::runtime_error("invalid grid was accepted");
     } catch (const std::invalid_argument&) {
         // The earlier write must be discarded along with the invalid launch.
@@ -485,6 +485,28 @@ void failed_batch(GPU& g) {
     g.finish();
     check("abandoned write", 0, abandoned[0], 0, 0);
     check("next write", 0, next[0], 4, 0);
+}
+
+void failed_parallel_batch(GPU& g) {
+    struct CallbackFailure {};
+    Array x(g, 1), serial(g, 1), parallel(g, 1), next(g, 1);
+    x[0] = 2;
+    serial[0] = parallel[0] = next[0] = 0;
+    g.launch("sum_rows2", {1}, 1, {x, x, serial});
+    try {
+        g.parallel(true, [&] {
+            g.launch("sum_rows2", {1}, 1, {x, x, parallel});
+            // Fail outside launch() so only parallel() can discard this batch.
+            throw CallbackFailure{};
+        });
+        throw std::runtime_error("parallel callback failure was swallowed");
+    } catch (const CallbackFailure&) {
+    }
+    g.launch("sum_rows2", {1}, 1, {x, x, next});
+    g.finish();
+    check("abandoned serial write", 0, serial[0], 0, 0);
+    check("abandoned parallel write", 0, parallel[0], 0, 0);
+    check("write after failed callback", 0, next[0], 4, 0);
 }
 
 void resize_buffer(GPU& g) {
@@ -574,6 +596,7 @@ int main(int argc, char** argv) try {
     sampling(gpu);
     parallel_projections(gpu);
     failed_batch(gpu);
+    failed_parallel_batch(gpu);
     resize_buffer(gpu);
     batched_attention(gpu);
     long_selection(gpu);
