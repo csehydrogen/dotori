@@ -186,7 +186,7 @@ void complete(const HttpRequest& req, Response& res, const Chat& chat, const Gen
         text.append(piece);
         return true;
     };
-    auto stats = generate(chat.request, Sink{sink});
+    auto stats = generate(chat.request, sink);
     Json message = {{"role", "assistant"}, {"content", std::move(text)}};
     result["choices"] = Json::array({{{"index", 0},
                                       {"message", std::move(message)},
@@ -200,7 +200,7 @@ bool send(httplib::DataSink& out, const std::string& payload) {
     return out.write(frame.data(), frame.size());
 }
 
-bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate) {
+bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate, std::chrono::milliseconds) {
     auto packet = envelope(true);
     if (chat.include_usage) packet["usage"] = nullptr;
     auto chunk = [&](Json delta, Json finish = nullptr) {
@@ -221,7 +221,7 @@ bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate) 
             pending.erase(0, count);
             return ok;
         };
-        auto stats = generate(chat.request, Sink{sink});
+        auto stats = generate(chat.request, sink);
         if (!out.is_writable()) return false;
         if (!pending.empty() && !chunk({{"content", pending}})) return false;
         if (!chunk(Json::object(), stats.stopped ? "stop" : "length")) return false;
@@ -248,23 +248,27 @@ void complete(const HttpRequest& req, Response& res, const ResponseRequest& inpu
     if (!req.is_connection_closed()) reply(res, 200, body);
 }
 
-bool stream(httplib::DataSink& out, const ResponseRequest& input, const Generate& generate) {
+bool stream(httplib::DataSink& out, const ResponseRequest& input, const Generate& generate,
+            std::chrono::milliseconds progress_interval) {
     const auto send_event = [&](const Json& event) {
         const auto frame =
             "event: " + event.at("type").get<std::string>() + "\ndata: " + encode(event) + "\n\n";
         return out.write(frame.data(), frame.size());
     };
-    auto body = generate_response(input, generate, [&] { return out.is_writable(); }, send_event);
+    auto body = generate_response(input, generate, [&] { return out.is_writable(); }, send_event,
+                                  progress_interval);
     if (body.is_null()) return false;
     out.done();
     return true;
 }
 } // namespace
 
-void serve(int port, Generate generate, unsigned slots, unsigned context) {
+void serve(int port, Generate generate, unsigned slots, unsigned context,
+           std::chrono::milliseconds progress_interval) {
     require(port > 0 && port <= 65535, "Port must be between 1 and 65535.");
     require(static_cast<bool>(generate), "Missing generation engine.");
     require(slots > 0, "Expected at least one generation slot.");
+    require(progress_interval.count() > 0, "Expected a positive stream progress interval.");
     Queue queue(slots);
     httplib::Server server;
     // Keep workers available for health checks and 429s even with two waiters.
@@ -318,8 +322,9 @@ void serve(int port, Generate generate, unsigned slots, unsigned context) {
                 res.set_header("Cache-Control", "no-cache");
                 res.set_chunked_content_provider(
                     "text/event-stream",
-                    [ticket, input = std::move(input), &generate](size_t, httplib::DataSink& out) {
-                        return stream(out, input, generate);
+                    [ticket, input = std::move(input), &generate, progress_interval](
+                        size_t, httplib::DataSink& out) {
+                        return stream(out, input, generate, progress_interval);
                     });
             } catch (const ContextWindowExceeded& e) {
                 reply(res, 400, error(e));

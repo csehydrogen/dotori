@@ -14,6 +14,18 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
     const auto& prompt = request.messages.back().content;
     if (prompt == "too-long") throw dotori::ContextWindowExceeded("Prompt exceeds the context.");
     if (prompt == "fail") throw std::runtime_error("Private engine details");
+    if (prompt == "silent") {
+        // Model prefill polls the sink without emitting text.
+        for (int i = 0; i < 35; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            if (!sink("")) {
+                ++cancelled;
+                return {i, 0, false};
+            }
+        }
+        sink("ready");
+        return {35, 1, true};
+    }
     if (prompt == "hold") {
         std::cout << "generating" << std::endl;
         sink("ready");
@@ -68,6 +80,7 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
             if (prompt == "call:parallel") call("multi_agent_v1.spawn_agent", R"({"message":"hello"})");
             if (prompt == "call:undeclared") call("unknown", "{}");
             if (prompt == "call:broken") call("lookup", "{");
+            if (prompt == "call:extra-marker") return {3, 8, sink.marker(dotori::ToolMarker::arguments)};
         }
         return {3, 8, true};
     }
@@ -95,7 +108,7 @@ int main(int argc, char** argv) {
                 if (!lock) throw std::logic_error("Concurrent inference");
                 return generate(request, sink);
             },
-            1, 8192);
+            1, 8192, std::chrono::milliseconds(100));
     } else {
         return 2;
     }

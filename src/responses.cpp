@@ -31,15 +31,16 @@ struct Calls {
     std::vector<Call> list;
     bool arguments = false;
 
-    void start(ToolMarker marker) {
+    bool start(ToolMarker marker) {
         if (marker == ToolMarker::call) {
-            if (!list.empty() && !arguments) throw std::runtime_error("Missing tool arguments");
+            if (!list.empty() && !arguments) return false;
             list.emplace_back();
             arguments = false;
         } else {
-            if (list.empty() || arguments) throw std::runtime_error("Unexpected argument marker");
+            if (list.empty() || arguments) return false;
             arguments = true;
         }
+        return true;
     }
 
     void append(std::string_view piece) {
@@ -49,18 +50,20 @@ struct Calls {
 
     // A client can execute a call as soon as it receives output_item.done.
     // Validate the entire group before making any of it visible.
-    void validate(const ResponseRequest& input) const {
-        if (!input.required.empty() && list.empty()) throw std::runtime_error("Missing required call");
-        if (!input.parallel && list.size() > 1) throw std::runtime_error("Unexpected parallel calls");
+    bool valid(const ResponseRequest& input) const {
+        if (!input.required.empty() && list.empty()) return false;
+        if (!input.parallel && list.size() > 1) return false;
         for (const auto& call : list) {
-            if (!input.tools.contains(call.name) || !valid_arguments(call.args))
-                throw std::runtime_error("Invalid function call");
+            if (!input.tools.contains(call.name) || !valid_arguments(call.args)) return false;
         }
+        return true;
     }
 };
 
 struct Output {
+    using Clock = std::chrono::steady_clock;
     const EventSink& send;
+    Clock::time_point last_event;
     Json response;
     int sequence = 0;
     bool connected = true;
@@ -86,6 +89,7 @@ struct Output {
         event["type"] = type;
         event["sequence_number"] = sequence++;
         connected = send(event);
+        last_event = Clock::now();
     }
 
     void delta(std::string_view piece, bool flush = false) {
@@ -176,7 +180,8 @@ struct Output {
 } // namespace
 
 nlohmann::json generate_response(const ResponseRequest& input, const Generate& generate,
-                                 const std::function<bool()>& writable, const EventSink& send) {
+                                 const std::function<bool()>& writable, const EventSink& send,
+                                 std::chrono::milliseconds progress_interval) {
     Output out(input, send);
     auto& response = out.response;
     if (send) {
@@ -185,9 +190,18 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
         if (!out.connected) return nullptr;
     }
     try {
+        // Codex resets its idle timeout on SSE events, but ignores comments.
+        // Prefill, reasoning and buffered tool arguments can all be silent.
+        auto poll = [&] {
+            out.connected = out.connected && writable();
+            if (out.connected && send && progress_interval.count() > 0 &&
+                Output::Clock::now() - out.last_event >= progress_interval)
+                out.emit("response.in_progress", {{"response", response}});
+            return out.connected;
+        };
         Sink sink;
         sink.text = [&](std::string_view piece) {
-            if (!out.connected || !writable()) return false;
+            if (!poll()) return false;
             if (!piece.empty()) {
                 if (out.calls.list.empty())
                     out.delta(piece);
@@ -196,25 +210,29 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
             }
             return out.connected;
         };
+        bool malformed = false;
         sink.marker = [&](ToolMarker marker) {
-            out.calls.start(marker);
-            return out.connected && writable();
+            if (!out.calls.start(marker)) malformed = true;
+            return !malformed && poll();
         };
         auto stats = generate(input.request, sink);
         if (!out.connected || !writable()) return nullptr;
         response["usage"] = usage(stats);
-        if (stats.stopped) out.calls.validate(input);
-        out.finish_message(stats.stopped);
-        if (stats.stopped) {
+        const bool invalid_call = malformed || (stats.stopped && !out.calls.valid(input));
+        const bool complete = stats.stopped && !invalid_call;
+        out.finish_message(complete);
+        if (complete) {
             for (const auto& call : out.calls.list)
                 out.finish_call(call, input);
             response["status"] = "completed";
             response["completed_at"] = std::time(nullptr);
             if (send) out.emit("response.completed", {{"response", response}});
         } else {
+            // Retrying deterministic invalid output as a server error repeats the same calls.
             // A length cutoff can leave even syntactically valid arguments unfinished.
             response["status"] = "incomplete";
-            response["incomplete_details"] = {{"reason", "max_output_tokens"}};
+            const auto reason = invalid_call ? "invalid_tool_call" : "max_output_tokens";
+            response["incomplete_details"] = {{"reason", reason}};
             if (send) out.emit("response.incomplete", {{"response", response}});
         }
     } catch (const ContextWindowExceeded& e) {

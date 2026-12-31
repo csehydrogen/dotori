@@ -2,6 +2,7 @@
 #include "dotori/engine.hpp"
 #include <nlohmann/json.hpp>
 
+#include <chrono>
 #include <map>
 #include <utility>
 
@@ -27,7 +28,8 @@ using EventSink = std::function<bool(const nlohmann::json&)>;
 // The same output items drive the JSON result and the optional incremental event stream.
 // A disconnected caller receives a null result.
 nlohmann::json generate_response(const ResponseRequest&, const Generate&,
-                                 const std::function<bool()>& writable, const EventSink& send = {});
+                                 const std::function<bool()>& writable, const EventSink& send = {},
+                                 std::chrono::milliseconds progress_interval = {});
 
 // Keep a partial code point until the next token. Malformed sequences and
 // truncated output at end-of-stream are handled by encode().

@@ -108,8 +108,10 @@ class HttpTest(Fixture):
             self.assertEqual(label, "event: " + event["type"])
             self.assertEqual(event["sequence_number"], len(events))
             events.append(event)
-        self.assertEqual([e["type"] for e in events if "response" in e],
-                         ["response.created", "response.in_progress", "response." + terminal])
+        lifecycle = [e["type"] for e in events if "response" in e]
+        self.assertEqual(lifecycle[:2], ["response.created", "response.in_progress"])
+        self.assertTrue(all(kind == "response.in_progress" for kind in lifecycle[2:-1]))
+        self.assertEqual(lifecycle[-1], "response." + terminal)
         final = events[-1]["response"]
         self.assertEqual(final["status"], terminal)
         self.assertEqual(events[0]["response"]["id"], final["id"])
@@ -255,6 +257,35 @@ class HttpTest(Fixture):
         partial = self.events(response(max_output_tokens=4), "incomplete")
         self.assertEqual(partial[-1]["response"]["output"][0]["content"][0]["text"], "도\ufffd")
 
+    def test_responses_silent_prefill(self):
+        events = self.events(response("silent"))
+        start = next(i for i, e in enumerate(events) if e["type"] == "response.output_item.added")
+        # Repeated progress events before the first text, each with a fresh
+        # sequence number and the same response identity. No empty deltas.
+        self.assertGreaterEqual(start, 4)
+        self.assertLess(start, 35)
+        for event in events[1:start]:
+            self.assertEqual(event["type"], "response.in_progress")
+            self.assertEqual(event["response"], events[0]["response"])
+        self.assertEqual([e["delta"] for e in events if "delta" in e], ["ready"])
+        self.assertEqual(events[-1]["response"]["usage"]["total_tokens"], 36)
+
+    def test_disconnect_during_silent_prefill(self):
+        conn = HTTPConnection(HOST, self.port, timeout=4)
+        try:
+            conn.request("POST", RESPONSES, json.dumps(response("silent", stream=True)),
+                         {"Content-Type": "application/json"})
+            with conn.getresponse() as stream:
+                for line in stream:
+                    if line.startswith(b"data: ") and json.loads(line[6:])["sequence_number"] == 2:
+                        self.assertEqual(json.loads(line[6:])["type"], "response.in_progress")
+                        break
+                else:
+                    self.fail("Missing progress event")
+        finally:
+            conn.close()
+        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "1")
+
     def test_codex_optional_cached_search(self):
         cached = {"type": "web_search", "external_web_access": False}
         body = response("specs", tools=[LOOKUP, cached])
@@ -285,7 +316,9 @@ class HttpTest(Fixture):
 
         # Search results are the only source of the lookup definition on replay.
         followup = {"role": "user", "content": "call:one"}
-        self.call(response([followup], tools=[SEARCH]), 500, RESPONSES)
+        unavailable = self.call(response([followup], tools=[SEARCH]), path=RESPONSES)
+        self.assertEqual(unavailable["incomplete_details"]["reason"], "invalid_tool_call")
+        self.assertEqual(unavailable["output"], [])
         result = search_output(streamed, [LOOKUP])
         replay = response(history + [streamed, result, followup], tools=[SEARCH])
         lookup, = self.call(replay, path=RESPONSES)["output"]
@@ -386,16 +419,27 @@ class HttpTest(Fixture):
     def test_responses_invalid_output(self):
         tools = [LOOKUP, AGENTS]
         for body in (response("call:bad-args", tools=tools), response("call:broken", tools=tools),
-                     response("call:undeclared", tools=tools),
+                     response("call:undeclared", tools=tools), response("call:extra-marker", tools=tools),
+                     response("call:one"),
                      response("call:one", tools=tools, tool_choice="none"),
                      response("literal", tools=tools, tool_choice="required"),
                      response("call:parallel", tools=tools, parallel_tool_calls=False)):
-            with self.subTest(prompt=body["input"]):
-                self.call(body, 500, RESPONSES)
-                events = self.events(body, "failed")
-                self.assertTrue(events[-1]["response"]["error"]["message"])
-                self.assertFalse(any(e.get("item", {}).get("type") == "function_call" for e in events))
+            with self.subTest(prompt=body["input"], choice=body.get("tool_choice")):
+                events = self.events(body, "incomplete")
+                self.assertTrue(all(e["item"]["type"] == "message" for e in events if "item" in e))
+                self.assertFalse(any("function_call_arguments" in e["type"] for e in events))
+                for result in (self.call(body, path=RESPONSES), events[-1]["response"]):
+                    self.assertEqual(result["status"], "incomplete")
+                    self.assertEqual(result["incomplete_details"]["reason"], "invalid_tool_call")
+                    self.assertIsNone(result["error"])
+                    self.assertGreater(result["usage"]["output_tokens"], 0)
+                    if body["input"] == "literal":
+                        item, = result["output"]
+                        self.assertEqual((item["type"], item["status"]), ("message", "incomplete"))
+                    else:
+                        self.assertEqual(result["output"], [])
         partial = self.events(response("call:partial", tools=tools), "incomplete")
+        self.assertEqual(partial[-1]["response"]["incomplete_details"]["reason"], "max_output_tokens")
         self.assertFalse(any(e.get("item", {}).get("type") == "function_call" for e in partial))
 
     def test_responses_errors(self):
