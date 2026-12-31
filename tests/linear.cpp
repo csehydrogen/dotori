@@ -104,8 +104,10 @@ static void check(GPU& gpu, Format f) {
         throw std::runtime_error("embedding disagrees with dequantization reference");
     }
 
+    constexpr U dense_size = 65;
+    const U output_size = std::max(cap * rows, dense_size * dense_size) + 1;
     Buffer x = gpu.allocate(cap * width * sizeof(float));
-    Buffer y = gpu.allocate(cap * rows * sizeof(float));
+    Buffer y = gpu.allocate(output_size * sizeof(float));
     Buffer map = gpu.allocate((1 + 18 * cap) * sizeof(U));
     auto* a = static_cast<float*>(gpu.host(x));
     auto* b = static_cast<float*>(gpu.host(y));
@@ -119,12 +121,12 @@ static void check(GPU& gpu, Format f) {
         index[i * routes + 2] = i == 31 ? 6 : (i < 3 ? 5 : 4);
     }
     double peak = 0;
-    auto project = [&](U n, U channels, U mode) {
+    auto project = [&](U n, U channels, U mode, U cols = width) {
         const U nr = mode ? routes : 1;
         const U tiles = (channels + 31) / 32;
-        const Arg p(width, channels, n, f.type), e(mode ? routes : 0, mode == 2);
+        const Arg p(cols, channels, n, f.type), e(mode ? routes : 0, mode == 2);
         for (U path = 0; path < (mode ? 3u : 2u); path++) {
-            std::fill(b, b + cap * rows, std::numeric_limits<float>::quiet_NaN());
+            std::fill_n(b, output_size, std::numeric_limits<float>::quiet_NaN());
             if (!path) {
                 gpu.launch("dotori_gemv", {(channels + 3) / 4, nr, n}, 128, {w, x, y, p, ids, e});
             } else if (path == 1) {
@@ -144,15 +146,15 @@ static void check(GPU& gpu, Format f) {
                         throw std::runtime_error("routing changed precision across repeated runs");
                 }
             }
-            for (U i = n * nr * channels; i < cap * rows; ++i)
+            for (U i = n * nr * channels; i < output_size; ++i)
                 if (!std::isnan(b[i])) throw std::runtime_error("projection wrote past output");
             for (U i = 0; i < n * nr; i++) {
                 U expert = mode ? index[i] : 0;
-                auto input = a + (mode == 2 ? i : i / nr) * width;
+                auto input = a + (mode == 2 ? i : i / nr) * cols;
                 for (U r = 0; r < channels; r++) {
-                    auto ref = weights + (expert * channels + r) * width;
+                    auto ref = weights + (expert * channels + r) * cols;
                     double sum = 0, norm = 0;
-                    for (U k = 0; k < width; k++) {
+                    for (U k = 0; k < cols; k++) {
                         double term = double(ref[k]) * input[k];
                         sum += term;
                         norm += std::abs(term);
@@ -175,6 +177,10 @@ static void check(GPU& gpu, Format f) {
         project(32, 32, mode);
         project(count, rows, mode);
     }
+    // Exercise full tiles at nonzero offsets beside one-row and one-token tails.
+    project(dense_size, dense_size, 0);
+    // Three Q8_0 blocks leave an unpaired panel even with a full output tile.
+    if (f.type == 8) project(32, 32, 0, 96);
     if (dotori::decode_format(f.type)) {
         // Reinterpret the fixture as smaller experts. The 24-row case
         // leaves one SIMD group inactive in the eight-row kernel.
@@ -204,6 +210,15 @@ static void check(GPU& gpu, Format f) {
             }
         }
     }
+    // Compare the same input in a full dense tile and its one-token remainder.
+    // Multiples of 1/128 alone would conceal a change in activation precision.
+    for (U i = 0; i < width; ++i)
+        a[32 * width + i] = a[i] + 1.f / 4096;
+    std::copy_n(a + 32 * width, width, a);
+    gpu.launch("dotori_gemm", {1, 2}, 128, {w, x, y, Arg(width, 32u, 33u, f.type), ids, Arg(0u, 0u)});
+    gpu.finish();
+    if (!std::equal(b, b + 32, b + 32 * 32))
+        throw std::runtime_error("full dense tile and remainder differ in precision");
     if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
         // The input rounds to 1 in half precision. The true singleton keeps
         // the extra bit, while the 17th row of expert 0 must still use half.

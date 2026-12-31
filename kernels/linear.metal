@@ -342,6 +342,53 @@ kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
 
 namespace dotlinear {
 
+// Dense 32x32 tiles need no gather, padding or scatter. Two consecutive
+// half-precision panels fit in the same 8 KiB as one float panel.
+template <Format F, typename T>
+inline void full_tile(device const uchar *w, device const float *x, device float *y,
+                      uint4 p, uint row, uint first, uint tid, threadgroup float *arena) {
+    using namespace mpp::tensor_ops;
+    constexpr uint panels = sizeof(float) / sizeof(T);
+    constexpr uint tile = 32 * 32;
+    const uint step = stride(p.x, F);
+    auto scratch = reinterpret_cast<threadgroup T *>(arena);
+    auto out = tensor(y, dextents<int,2>(p.y,p.z)).slice(row,first);
+    using Input = decltype(tensor(scratch, dextents<int,2>(32,32)));
+    constexpr auto problem = matmul2d_descriptor(32,32,32,false,true,false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<problem, execution_simdgroups<4>> op;
+    auto partial = op.template get_destination_cooperative_tensor<Input,Input,float>();
+    w += ulong(row) * step;
+    x += ulong(first) * p.x;
+    for (uint k = 0; k < p.x; k += 32*panels) {
+        #pragma unroll
+        for (uint i = tid; i < 128*panels; i += 128) {
+            const uint r = i / (4*panels);
+            const uint part = (i % 4) * 8;
+            const uint panel = (i / 4) % panels;
+            const uint col = k + 32*panel + part;
+            auto dst = scratch + 2*tile*panel + 32*r + part;
+            auto weights = reinterpret_cast<threadgroup vec<T,4> *>(dst);
+            auto inputs = reinterpret_cast<threadgroup vec<T,4> *>(dst + tile);
+            auto in = reinterpret_cast<device const float4 *>(x + r*p.x + col);
+            Octet v = unpack(w + r*step, col, p.x, F);
+            weights[0] = vec<T,4>(v.lo);
+            weights[1] = vec<T,4>(v.hi);
+            inputs[0] = vec<T,4>(in[0]);
+            inputs[1] = vec<T,4>(in[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < panels; i++) {
+            auto b = tensor(scratch + 2*tile*i, dextents<int,2>(32,32));
+            auto a = tensor(scratch + 2*tile*i + tile, dextents<int,2>(32,32));
+            op.run(a, b, partial);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    partial.store(out);
+}
+
 // Decode each 32x32 weight tile once for a full dense batch (M=32).
 // Routed tiles retain the 16 assignment layout of the grouping pass.
 template <uint M, Format F, typename T>
@@ -349,6 +396,10 @@ inline void matmul(device const uchar *w, device const float *x, device float *y
                    uint expert, uint row, uint first, uint n, device const uint *scatter, uint tid,
                    threadgroup float *arena) {
     using namespace mpp::tensor_ops;
+    if constexpr (M == 32) {
+        if (n == M && row + 32 <= p.y && p.x % 64 == 0)
+            return full_tile<F,T>(w, x, y, p, row, first, tid, arena);
+    }
     threadgroup T *weights = reinterpret_cast<threadgroup T *>(arena);
     threadgroup T *inputs = weights + 1024;
     // The barrier after the last K step frees the input tile for the result.
@@ -507,7 +558,7 @@ kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float 
                         device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
                         device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
                         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float arena[2048];
+    alignas(16) threadgroup float arena[2048];
     const uint row = g.x * 32;
     const uint first = g.y * 32;
     if (row >= p.y || first >= p.z) return;
