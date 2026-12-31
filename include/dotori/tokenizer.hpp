@@ -3,9 +3,10 @@
 #include "dotori/gguf.hpp"
 
 #include <memory>
+#include <optional>
 
 namespace dotori {
-// NemoChonk text chat using the Tekken v15 vocabulary embedded in the GGUF.
+// NemoChonk chat using the Tekken v15 vocabulary embedded in the GGUF.
 class Tokenizer {
   public:
     explicit Tokenizer(const GGUF& model);
@@ -14,6 +15,7 @@ class Tokenizer {
     // Returns raw bytes. A single UTF-8 character can span multiple pieces.
     std::string piece(int token) const;
     bool is_stop(int token) const;
+    std::optional<ToolMarker> tool_marker(int token) const;
 
   private:
     struct Impl;

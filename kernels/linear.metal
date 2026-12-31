@@ -241,7 +241,7 @@ kernel void dotori_gemv(device const uchar *w [[buffer(0)]], device const float 
 
 // Specialized GEMV for quantized rows with K divisible by 256 and rows divisible by R.
 // Dispatch ceil(rows/(4*R)) x max(routes,1) x tokens/T, 128 threads.
-// R consecutive rows share each activation load. For T=2, the two dense
+// R consecutive rows share each activation load. For T>1, dense
 // input vectors also share the same decoded coefficients. Routed calls
 // always use T=1 so independent token-specific expert IDs are preserved.
 namespace dotlinear {
@@ -293,8 +293,10 @@ kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4
 }
 template [[host_name("dotori_decode21")]] kernel decltype(proj_decode<2,1>) proj_decode<2,1>;
 template [[host_name("dotori_decode22")]] kernel decltype(proj_decode<2,2>) proj_decode<2,2>;
+template [[host_name("dotori_decode23")]] kernel decltype(proj_decode<2,3>) proj_decode<2,3>;
 template [[host_name("dotori_decode41")]] kernel decltype(proj_decode<4,1>) proj_decode<4,1>;
 template [[host_name("dotori_decode42")]] kernel decltype(proj_decode<4,2>) proj_decode<4,2>;
+template [[host_name("dotori_decode43")]] kernel decltype(proj_decode<4,3>) proj_decode<4,3>;
 
 // Each record in the transient routing map holds the expert number, the
 // number of rows, and up to 16 original token-route indices. Assignment

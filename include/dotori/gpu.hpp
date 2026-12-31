@@ -25,7 +25,7 @@ struct Arg {
     Arg(uint32_t x, uint32_t y, uint32_t z, uint32_t w) : data{x, y, z, w}, n(16) {}
 };
 
-// One ordered Metal command stream. Buffer views are valid until GPU destruction.
+// One ordered Metal command stream. Views last until resize() or GPU destruction.
 // bind() borrows a mapped file, whose owner must outlive the GPU.
 class GPU {
     struct Impl;
@@ -35,6 +35,9 @@ class GPU {
     explicit GPU(const std::string& source);
     ~GPU();
     Buffer allocate(size_t bytes);
+    // Between command buffers only. Pass a default or whole allocated buffer.
+    // Copy the specified prefix into the replacement. Zero bytes frees storage.
+    void resize(Buffer& buffer, size_t bytes, size_t preserve = 0);
     Buffer bind(const void* page_aligned_base, size_t size);
     void* host(Buffer);
     // A failed launch discards all pending dispatches. Call discard() on failures between launches.
@@ -42,5 +45,6 @@ class GPU {
     void discard() noexcept;
     void finish();
     std::string name() const;
+    size_t allocated_bytes() const;
 };
 } // namespace dotori

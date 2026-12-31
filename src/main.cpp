@@ -14,9 +14,9 @@ unsigned number(std::string_view text) {
     return n;
 }
 void usage() {
-    std::cout << "dotori serve --model FILE [--port 8080]\n"
-                 "dotori run --model FILE --prompt TEXT [--max-tokens 2048] [--effort low|high|max]\n"
-                 "Options: --mtp FILE --ctx 8192 --batch 32 --kernels kernels\n";
+    std::cout << "dotori serve --model FILE [--port 8080] [--slots 3] [--no-cache]\n"
+                 "dotori run --model FILE --prompt TEXT [--max-tokens 262144] [--effort low|high|max]\n"
+                 "Options: --mtp FILE --ctx 1048576 --batch 32 --kernels kernels\n";
 }
 } // namespace
 int main(int argc, char** argv) try {
@@ -27,12 +27,18 @@ int main(int argc, char** argv) try {
     std::string_view cmd = argv[1];
     if (cmd != "serve" && cmd != "run") throw std::invalid_argument("use serve or run");
     dotori::Options opt;
+    opt.cache = cmd == "serve";
+    if (cmd == "serve") opt.slots = 3;
     dotori::Request req;
     unsigned port = 8080;
-    for (int i = 2; i < argc; i += 2) {
-        std::string_view key = argv[i];
-        if (i + 1 >= argc) throw std::invalid_argument("missing option value");
-        const char* v = argv[i + 1];
+    for (int i = 2; i < argc;) {
+        std::string_view key = argv[i++];
+        if (key == "--no-cache" && cmd == "serve") {
+            opt.cache = false;
+            continue;
+        }
+        if (i >= argc) throw std::invalid_argument("missing option value");
+        const char* v = argv[i++];
         if (key == "--model")
             opt.model = v;
         else if (key == "--mtp")
@@ -45,11 +51,16 @@ int main(int argc, char** argv) try {
             opt.batch = number(v);
         else if (key == "--port" && cmd == "serve")
             port = number(v);
+        else if (key == "--slots" && cmd == "serve")
+            opt.slots = number(v);
         else if (key == "--prompt" && cmd == "run")
             req.messages.push_back({"user", v});
-        else if (key == "--max-tokens" && cmd == "run")
-            req.max_tokens = int(number(v));
-        else if (key == "--effort" && cmd == "run")
+        else if (key == "--max-tokens" && cmd == "run") {
+            unsigned limit = number(v);
+            if (limit > dotori::max_output_tokens)
+                throw std::invalid_argument("--max-tokens must be 1..262144");
+            req.max_tokens = int(limit);
+        } else if (key == "--effort" && cmd == "run")
             req.reasoning_effort = v;
         else
             throw std::invalid_argument("unknown option " + std::string(key));
@@ -61,12 +72,15 @@ int main(int argc, char** argv) try {
     dotori::Nano model(opt);
     if (cmd == "serve") {
         std::cerr << "Starting dotori on http://127.0.0.1:" << port << "\n";
-        dotori::serve(int(port), [&](const auto& r, const auto& sink) { return model.generate(r, sink); });
+        dotori::serve(
+            int(port), [&](const auto& r, const auto& sink) { return model.generate(r, sink); }, opt.slots,
+            opt.context);
     } else {
-        model.generate(req, [](auto part) {
+        dotori::Sink sink{[](auto part) {
             std::cout << part << std::flush;
             return true;
-        });
+        }};
+        model.generate(req, sink);
         std::cout << '\n';
     }
 } catch (const std::exception& e) {

@@ -10,12 +10,29 @@ import time
 import unittest
 
 CHAT = "/v1/chat/completions"
+RESPONSES = "/v1/responses"
 TEXT = '도토리🌰\n"'
 HOST = "127.0.0.1"
+LOOKUP = {"type": "function", "name": "lookup", "description": "Look up a term.", "strict": False,
+          "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}
+SEARCH = {"type": "tool_search", "execution": "client", "description": "Find a tool.",
+          "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}
+AGENTS = {"type": "namespace", "name": "multi_agent_v1", "description": "Agent tools",
+          "tools": [{"type": "function", "name": "spawn_agent", "description": "Launch an agent.",
+                     "parameters": {"type": "object", "properties": {"message": {"type": "string"}}}}]}
 
 
 def chat(prompt="hello", **options):
     return {"model": "dotori", "messages": [{"role": "user", "content": prompt}], **options}
+
+
+def response(prompt="hello", **options):
+    return {"model": "dotori", "input": prompt, **options}
+
+
+def search_output(call, tools):
+    return {"type": "tool_search_output", "execution": "client", "status": "completed",
+            "call_id": call["call_id"], "tools": tools}
 
 
 def request(port, path, body=None, content_type="application/json", timeout=4):
@@ -29,13 +46,16 @@ def request(port, path, body=None, content_type="application/json", timeout=4):
         conn.close()
 
 
-class HttpTest(unittest.TestCase):
+class Fixture(unittest.TestCase):
+    slots = 1
+
     @classmethod
     def setUpClass(cls):
         with socket.socket() as sock:
             sock.bind((HOST, 0))
             cls.port = sock.getsockname()[1]
-        cls.process = subprocess.Popen([fixture, str(cls.port)], stdout=subprocess.PIPE)
+        args = [] if cls.slots == 1 else [str(cls.slots)]
+        cls.process = subprocess.Popen([fixture, str(cls.port), *args], stdout=subprocess.PIPE)
         cls.addClassCleanup(cls.stop)
         for _ in range(200):
             if cls.process.poll() is not None:
@@ -63,6 +83,8 @@ class HttpTest(unittest.TestCase):
             self.assertIn("message", result["error"])
         return result
 
+
+class HttpTest(Fixture):
     def stream(self, **options):
         status, mime, output = request(self.port, CHAT, chat(stream=True, **options))
         self.assertEqual(status, 200)
@@ -72,11 +94,45 @@ class HttpTest(unittest.TestCase):
         self.assertTrue(all(frame.startswith("data: ") for frame in frames[:-2]))
         return [json.loads(frame[6:]) for frame in frames[:-2]]
 
+    def events(self, body, terminal="completed"):
+        status, mime, data = request(self.port, RESPONSES, {**body, "stream": True})
+        self.assertEqual(status, 200, data[:250])
+        self.assertEqual(mime, "text/event-stream")
+        frames = data.decode().split("\n\n")
+        self.assertEqual(frames.pop(), "")
+        events = []
+        for frame in frames:
+            label, payload = frame.splitlines()
+            self.assertTrue(payload.startswith("data: "))
+            event = json.loads(payload[6:])
+            self.assertEqual(label, "event: " + event["type"])
+            self.assertEqual(event["sequence_number"], len(events))
+            events.append(event)
+        lifecycle = [e["type"] for e in events if "response" in e]
+        self.assertEqual(lifecycle[:2], ["response.created", "response.in_progress"])
+        self.assertTrue(all(kind == "response.in_progress" for kind in lifecycle[2:-1]))
+        self.assertEqual(lifecycle[-1], "response." + terminal)
+        final = events[-1]["response"]
+        self.assertEqual(final["status"], terminal)
+        self.assertEqual(events[0]["response"]["id"], final["id"])
+        return events
+
     def test_discovery(self):
         self.assertEqual(self.call(path="/health")["status"], "ok")
         models = self.call(path="/v1/models")
         self.assertEqual(models["object"], "list")
         self.assertEqual([m["id"] for m in models["data"]], ["dotori"])
+        model, = self.call(path="/v1/codex/models?client_version=0.180.0")["models"]
+        self.assertEqual(model["slug"], models["data"][0]["id"])
+        self.assertEqual(model["context_window"], 8192)
+        self.assertEqual(model["max_context_window"], 8192)
+        self.assertNotIn("effective_context_window_percent", model)
+        self.assertEqual(model["input_modalities"], ["text"])
+        self.assertIs(model["supports_search_tool"], True)
+        self.assertNotIn("base_instructions", model)
+        template = model["model_messages"]["instructions_template"]
+        self.assertIsInstance(template, str)
+        self.assertTrue(template.strip())
         self.call(status=404, path="/missing")
 
     def test_chat(self):
@@ -89,8 +145,9 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(result["usage"], {"prompt_tokens": 3, "completion_tokens": n,
                                             "total_tokens": 3 + n})
         self.assertEqual(self.call(chat("options"))["choices"][0]["message"]["content"],
-                         "user:options low 0.000000 2048")
+                         "user:options low 0.000000 262144")
         reasoning = self.call(chat("reasoning"))["usage"]
+        self.assertEqual(reasoning["prompt_tokens_details"]["cached_tokens"], 2)
         self.assertEqual(reasoning["completion_tokens_details"]["reasoning_tokens"], 4)
         self.assertEqual(reasoning["total_tokens"], 8)
         body = chat("options", max_completion_tokens=10, reasoning_effort="max", temperature=0.5)
@@ -116,6 +173,29 @@ class HttpTest(unittest.TestCase):
         self.assertNotIn("usage", limited[-1])
         self.assertEqual(limited[-2]["choices"][0]["delta"]["content"], "\ufffd")
 
+    def test_output_limits(self):
+        for key in ("max_tokens", "max_completion_tokens"):
+            with self.subTest(key=key):
+                result = self.call(chat("options", **{key: 262144}))
+                self.assertEqual(result["choices"][0]["message"]["content"], "user:options low 0.000000 262144")
+                self.call(chat(**{key: 262145}), 400)
+        result = self.call(response("options", max_output_tokens=262144), path=RESPONSES)
+        self.assertEqual(result["output"][0]["content"][0]["text"], "user:options low 0.000000 262144")
+        over_limit = self.call(response(max_output_tokens=262145), 400, path=RESPONSES)
+        self.assertIsNone(over_limit["error"]["code"])
+
+    def test_payload_size(self):
+        self.call(response("a" * (1 << 20)), path=RESPONSES)
+        self.call(b"a" * ((16 << 20) + 1), 413)
+
+    def test_context_overflow(self):
+        for result in (self.call(chat("too-long"), 400), self.call(response("too-long"), 400, RESPONSES),
+                       self.stream(prompt="too-long")[-1]):
+            self.assertEqual(result["error"]["type"], "invalid_request_error")
+            self.assertEqual(result["error"]["code"], "context_length_exceeded")
+        failed = self.events(response("too-long"), "failed")[-1]["response"]
+        self.assertEqual(failed["error"]["code"], "context_length_exceeded")
+
     def test_errors(self):
         for invalid in (b"{", b"{}", b"null", b"[" * 2000 + b"]" * 2000, b"\xff",
                         chat(model="wrong"), chat(messages=[]), chat(messages=[{"role": "user"}]),
@@ -125,43 +205,317 @@ class HttpTest(unittest.TestCase):
                         chat(max_tokens=1, max_completion_tokens=1), chat(max_tokens=0),
                         chat(max_tokens=True), chat(max_tokens=1.5), chat(max_tokens=2**64 - 1),
                         chat(temperature=-1), chat(temperature=True), chat(temperature=2.1),
-                        chat(tools=[]), chat("too-long"), json.dumps(chat()).encode() + b"\0junk"):
+                        chat(tools=[]), json.dumps(chat()).encode() + b"\0junk"):
             with self.subTest(invalid=repr(invalid)[:100]):
                 self.call(invalid, 400)
         self.call(chat(), 415, content_type="text/plain")
-        self.call(b"a" * (1024 * 1024 + 1), 413)
         self.assertNotIn("Private", str(self.call(chat("fail"), 500)))
         self.assertEqual(self.stream(prompt="fail")[-1]["error"]["type"], "server_error")
-        self.assertEqual(self.stream(prompt="too-long")[-1]["error"]["type"], "invalid_request_error")
 
+    def test_responses(self):
+        result = self.call(response(), path=RESPONSES)
+        self.assertEqual((result["object"], result["model"], result["status"]),
+                         ("response", "dotori", "completed"))
+        item, = result["output"]
+        self.assertEqual((item["type"], item["role"], item["status"]), ("message", "assistant", "completed"))
+        self.assertEqual(item["content"][0]["text"], TEXT)
+        n = len(TEXT.encode())
+        self.assertEqual(result["usage"]["input_tokens"], 3)
+        self.assertEqual(result["usage"]["output_tokens"], n)
+        self.assertEqual(result["usage"]["total_tokens"], n + 3)
+        body = response("options", instructions="A", max_output_tokens=10,
+                        reasoning={"effort": "high"}, temperature=0.5)
+        output = self.call(body, path=RESPONSES)["output"][0]
+        self.assertEqual(output["content"][0]["text"], "system:A high 0.500000 10")
+        # The desktop client sends a summary preference even with the local model catalog.
+        for level, expected in (("none", "low"), ("medium", "low"), ("xhigh", "max")):
+            body = response("options", reasoning={"effort": level, "summary": "detailed"})
+            result = self.events(body)[-1]["response"]
+            self.assertEqual(result["output"][0]["content"][0]["text"], f"user:options {expected} 0.000000 262144")
+        limited = self.call(response("reasoning"), path=RESPONSES)
+        self.assertEqual(limited["status"], "incomplete")
+        self.assertEqual(limited["incomplete_details"]["reason"], "max_output_tokens")
+        self.assertEqual(limited["usage"]["input_tokens_details"]["cached_tokens"], 2)
+        self.assertEqual(limited["usage"]["total_tokens"], 8)
+        self.assertEqual(limited["usage"]["output_tokens_details"]["reasoning_tokens"], 4)
+
+    def test_responses_stream(self):
+        events = self.events(response())
+        self.assertEqual([e["type"] for e in events if e["type"] != "response.output_text.delta"], [
+            "response.created", "response.in_progress", "response.output_item.added",
+            "response.content_part.added", "response.output_text.done", "response.content_part.done",
+            "response.output_item.done", "response.completed"])
+        item, = events[-1]["response"]["output"]
+        self.assertEqual(events[2]["item"]["id"], item["id"])
+        self.assertEqual(events[-2]["item"], item)
+        deltas = [e for e in events if e["type"] == "response.output_text.delta"]
+        self.assertTrue(all(e["item_id"] == item["id"] and e["output_index"] == e["content_index"] == 0
+                            for e in deltas))
+        self.assertEqual("".join(e["delta"] for e in deltas), TEXT)
+        self.assertEqual(events[-4]["text"], TEXT)
+        self.assertEqual(events[-3]["part"], item["content"][0])
+        partial = self.events(response(max_output_tokens=4), "incomplete")
+        self.assertEqual(partial[-1]["response"]["output"][0]["content"][0]["text"], "도\ufffd")
+
+    def test_responses_silent_prefill(self):
+        events = self.events(response("silent"))
+        start = next(i for i, e in enumerate(events) if e["type"] == "response.output_item.added")
+        # Repeated progress events before the first text, each with a fresh
+        # sequence number and the same response identity. No empty deltas.
+        self.assertGreaterEqual(start, 4)
+        self.assertLess(start, 35)
+        for event in events[1:start]:
+            self.assertEqual(event["type"], "response.in_progress")
+            self.assertEqual(event["response"], events[0]["response"])
+        self.assertEqual([e["delta"] for e in events if "delta" in e], ["ready"])
+        self.assertEqual(events[-1]["response"]["usage"]["total_tokens"], 36)
+
+    def test_disconnect_during_silent_prefill(self):
+        conn = HTTPConnection(HOST, self.port, timeout=4)
+        try:
+            conn.request("POST", RESPONSES, json.dumps(response("silent", stream=True)),
+                         {"Content-Type": "application/json"})
+            with conn.getresponse() as stream:
+                for line in stream:
+                    if line.startswith(b"data: ") and json.loads(line[6:])["sequence_number"] == 2:
+                        self.assertEqual(json.loads(line[6:])["type"], "response.in_progress")
+                        break
+                else:
+                    self.fail("Missing progress event")
+        finally:
+            conn.close()
+        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "1")
+
+    def test_codex_optional_cached_search(self):
+        cached = {"type": "web_search", "external_web_access": False}
+        body = response("specs", tools=[LOOKUP, cached])
+        result = self.events(body)[-1]["response"]
+        specs = json.loads(result["output"][0]["content"][0]["text"])
+        self.assertEqual([s["function"]["name"] for s in specs], ["lookup"])
+        for invalid in (response(tools=[cached], tool_choice="required"),
+                        response(tools=[{**cached, "external_web_access": True}]),
+                        response(tools=[{**cached, "external_web_access": 0}]),
+                        response(tools=[{**cached, "filters": {}}])):
+            self.call(invalid, 400, RESPONSES)
+
+    def test_client_tool_search(self):
+        history = [{"role": "user", "content": "call:search"}]
+        body = response(history, tools=[SEARCH])
+        item, = self.call(body, path=RESPONSES)["output"]
+        events = self.events(body)
+        streamed, = events[-1]["response"]["output"]
+        for call in (item, streamed):
+            self.assertEqual((call["type"], call["execution"], call["status"]),
+                             ("tool_search_call", "client", "completed"))
+            self.assertTrue(call["call_id"].startswith("call_"))
+            self.assertEqual(call["arguments"], {"query": "lookup"})
+        self.assertEqual([e["type"] for e in events[2:-1]],
+                         ["response.output_item.added", "response.output_item.done"])
+        self.assertEqual(events[2]["item"], {**streamed, "status": "in_progress"})
+        self.assertEqual(events[3]["item"], streamed)
+
+        # Search results are the only source of the lookup definition on replay.
+        followup = {"role": "user", "content": "call:one"}
+        unavailable = self.call(response([followup], tools=[SEARCH]), path=RESPONSES)
+        self.assertEqual(unavailable["incomplete_details"]["reason"], "invalid_tool_call")
+        self.assertEqual(unavailable["output"], [])
+        result = search_output(streamed, [LOOKUP])
+        replay = response(history + [streamed, result, followup], tools=[SEARCH])
+        lookup, = self.call(replay, path=RESPONSES)["output"]
+        self.assertEqual((lookup["type"], lookup["name"]), ("function_call", "lookup"))
+        self.assertEqual(json.loads(lookup["arguments"]), {"q": "도토리"})
+
+    def test_repeated_tool_search(self):
+        # Codex can return the same deferred functions across multiple searches.
+        agents = {**AGENTS, "tools": [{**AGENTS["tools"][0], "defer_loading": True}]}
+        history = []
+        for _ in range(2):
+            history.append({"role": "user", "content": "call:search"})
+            search, = self.call(response(history, tools=[SEARCH]), path=RESPONSES)["output"]
+            history.extend([search, search_output(search, [LOOKUP, agents])])
+        specs = response(history + [{"role": "user", "content": "specs"}], tools=[SEARCH])
+        message, = self.call(specs, path=RESPONSES)["output"]
+        tools = json.loads(message["content"][0]["text"])
+        self.assertCountEqual([t["function"]["name"] for t in tools],
+                              ["tool_search", "lookup", "multi_agent_v1.spawn_agent"])
+        replay = response(history + [{"role": "user", "content": "call:parallel"}], tools=[SEARCH])
+        lookup, spawn = self.events(replay)[-1]["response"]["output"]
+        self.assertEqual(lookup["name"], "lookup")
+        self.assertEqual((spawn["namespace"], spawn["name"]), ("multi_agent_v1", "spawn_agent"))
+        replacement = {**LOOKUP, "parameters": {"type": "object"}}
+        conflict = history[:-1] + [search_output(search, [replacement])]
+        self.call(response(conflict, tools=[SEARCH]), 400, RESPONSES)
+
+    def test_tool_search_validation(self):
+        history = [{"role": "user", "content": "call:search"}]
+        search, = self.call(response(history, tools=[SEARCH]), path=RESPONSES)["output"]
+        output = search_output(search, [LOOKUP])
+        function = {"type": "function", "name": "tool_search", "parameters": SEARCH["parameters"]}
+        ordinary, = self.call(response(history, tools=[function]), path=RESPONSES)["output"]
+        self.assertEqual((ordinary["type"], ordinary["name"]), ("function_call", "tool_search"))
+        self.assertEqual(json.loads(ordinary["arguments"]), {"query": "lookup"})
+        wrong_kind = {"type": "function_call_output", "call_id": search["call_id"], "output": "lookup"}
+        for invalid in ([output], [search], [search, wrong_kind], [search, output, output],
+                        [ordinary, search_output(ordinary, [LOOKUP])],
+                        [search, {**output, "call_id": "unknown"}],
+                        [{**search, "execution": "server"}, output],
+                        [search, {**output, "execution": "server"}]):
+            with self.subTest(invalid=invalid):
+                replay = history + invalid + [{"role": "user", "content": "call:one"}]
+                self.call(response(replay, tools=[SEARCH]), 400, RESPONSES)
+        self.call(response(history, tools=[{**SEARCH, "execution": "server"}]), 400, RESPONSES)
+        self.call(response(history + [search, output], tools=[]), 400, RESPONSES)
+        self.call(response(history, tools=[SEARCH, function]), 400, RESPONSES)
+
+    def test_responses_tools(self):
+        tools = [LOOKUP, AGENTS]
+        specs = self.call(response("specs", tools=tools), path=RESPONSES)
+        definitions = json.loads(specs["output"][0]["content"][0]["text"])
+        self.assertEqual([d["function"]["name"] for d in definitions],
+                         ["lookup", "multi_agent_v1.spawn_agent"])
+        self.assertEqual(definitions[0]["function"]["parameters"], LOOKUP["parameters"])
+        literal = self.call(response("literal", tools=tools), path=RESPONSES)
+        self.assertEqual(literal["output"][0]["content"][0]["text"], "[TOOL_CALLS]lookup[ARGS]{}")
+        body = response("call:one", tools=tools, tool_choice={"type": "function", "name": "lookup"})
+        first, = self.call(body, path=RESPONSES)["output"]
+        self.assertEqual(first["name"], "lookup")
+        self.assertEqual(json.loads(first["arguments"]), {"q": "도토리"})
+
+        def message(role, text):
+            return {"type": "message", "role": role, "content": [{"type": "input_text", "text": text}]}
+
+        history = [message("developer", "Use the tools."), message("user", "call:parallel")]
+        body = response(history, tools=tools, tool_choice="auto", parallel_tool_calls=True, store=False,
+                        reasoning={"summary": "auto"}, include=["reasoning.encrypted_content"],
+                        prompt_cache_key="test", client_metadata={})
+        events = self.events(body)
+        calls = events[-1]["response"]["output"]
+        self.assertEqual([c["name"] for c in calls], ["lookup", "spawn_agent"])
+        self.assertEqual(calls[1]["namespace"], "multi_agent_v1")
+        self.assertEqual(len({c["call_id"] for c in calls}), 2)
+        self.assertEqual(len({c["id"] for c in calls}), 2)
+        for index, call in enumerate(calls):
+            self.assertEqual((call["type"], call["status"]), ("function_call", "completed"))
+            parts = [e for e in events if e.get("output_index") == index]
+            self.assertEqual(parts[0]["type"], "response.output_item.added")
+            self.assertEqual(parts[0]["item"]["id"], call["id"])
+            self.assertEqual(parts[-1]["type"], "response.output_item.done")
+            self.assertEqual(parts[-1]["item"], call)
+            self.assertEqual(parts[-2]["type"], "response.function_call_arguments.done")
+            self.assertEqual(parts[-2]["arguments"], call["arguments"])
+            fragments = [p["delta"] for p in parts if p["type"] == "response.function_call_arguments.delta"]
+            self.assertEqual("".join(fragments), call["arguments"])
+        # Replay the exact output items. Parallel results may arrive in either order.
+        results = [{"type": "function_call_output", "call_id": c["call_id"], "output": c["name"]}
+                   for c in reversed(calls)]
+        replay = self.call(response(history + calls + results, tools=tools), path=RESPONSES)
+        echo = replay["output"][0]["content"][0]["text"].splitlines()
+        for call, name in zip(calls, ("lookup", "multi_agent_v1.spawn_agent")):
+            self.assertIn(f'{call["call_id"]}:{name}:{call["arguments"]}', echo)
+            self.assertIn(f'{call["call_id"]}:{call["name"]}', echo)
+        for invalid in (results[:1], results * 2, [{**results[0], "call_id": "unknown"}, results[1]]):
+            self.call(response(history + calls + invalid, tools=tools), 400, RESPONSES)
+
+    def test_responses_invalid_output(self):
+        tools = [LOOKUP, AGENTS]
+        for body in (response("call:bad-args", tools=tools), response("call:broken", tools=tools),
+                     response("call:undeclared", tools=tools), response("call:extra-marker", tools=tools),
+                     response("call:one"),
+                     response("call:one", tools=tools, tool_choice="none"),
+                     response("literal", tools=tools, tool_choice="required"),
+                     response("call:parallel", tools=tools, parallel_tool_calls=False)):
+            with self.subTest(prompt=body["input"], choice=body.get("tool_choice")):
+                events = self.events(body, "incomplete")
+                self.assertTrue(all(e["item"]["type"] == "message" for e in events if "item" in e))
+                self.assertFalse(any("function_call_arguments" in e["type"] for e in events))
+                for result in (self.call(body, path=RESPONSES), events[-1]["response"]):
+                    self.assertEqual(result["status"], "incomplete")
+                    self.assertEqual(result["incomplete_details"]["reason"], "invalid_tool_call")
+                    self.assertIsNone(result["error"])
+                    self.assertGreater(result["usage"]["output_tokens"], 0)
+                    if body["input"] == "literal":
+                        item, = result["output"]
+                        self.assertEqual((item["type"], item["status"]), ("message", "incomplete"))
+                    else:
+                        self.assertEqual(result["output"], [])
+        partial = self.events(response("call:partial", tools=tools), "incomplete")
+        self.assertEqual(partial[-1]["response"]["incomplete_details"]["reason"], "max_output_tokens")
+        self.assertFalse(any(e.get("item", {}).get("type") == "function_call" for e in partial))
+
+    def test_responses_errors(self):
+        for body in (b"{", response(model="other"), response([]), response(42),
+                     response([{"role": "user", "content": [{"type": "input_image"}]}]),
+                     response(stream="true"), response(temperature=True), response(max_output_tokens=0),
+                     response(store=True), response(previous_response_id="missing"),
+                     response(reasoning={"summary": "invalid"}), response(reasoning={"effort": "invalid"}),
+                     response(tools=[{**LOOKUP, "strict": True}]),
+                     response([{"role": "developer", "content": "Only instructions"}], tools=[LOOKUP]),
+                     response(tools=[LOOKUP, LOOKUP]), response(tools=[{"type": "web_search"}]),
+                     response(tool_choice={"type": "function", "name": "undeclared"}, tools=[LOOKUP]),
+                     response([{"type": "function_call_output", "call_id": "orphan", "output": "x"}])):
+            with self.subTest(body=repr(body)[:100]):
+                self.call(body, 400, RESPONSES)
+        self.call(response(), 415, RESPONSES, content_type="text/plain")
+        self.assertNotIn("Private", str(self.events(response("fail"), "failed")))
+
+
+class QueueTest(Fixture):
     def test_queue_and_disconnect(self):
-        def start(stream):
+        def start(stream, path=CHAT):
             conn = HTTPConnection(HOST, self.port, timeout=4)
             self.addCleanup(conn.close)
-            conn.request("POST", CHAT, json.dumps(chat("hold", stream=stream)),
+            body = chat if path == CHAT else response
+            conn.request("POST", path, json.dumps(body("hold", stream=stream)),
                          {"Content-Type": "application/json"})
             self.assertTrue(select.select([self.process.stdout], [], [], 3)[0])
             self.assertEqual(self.process.stdout.readline(), b"generating\n")
             return conn
 
         active = start(True)
-        response = active.getresponse()
-        self.addCleanup(response.close)
+        reply = active.getresponse()
+        self.addCleanup(reply.close)
         # Read a real partial event while inference is still blocked.
-        self.assertIn(b'"role":"assistant"', response.readline())
-        self.assertEqual(response.readline(), b"\n")
-        self.assertIn(b'"content":"ready"', response.readline())
+        self.assertIn(b'"role":"assistant"', reply.readline())
+        self.assertEqual(reply.readline(), b"\n")
+        self.assertIn(b'"content":"ready"', reply.readline())
+        # Fill all other slots. Each call must reach the engine while the first
+        # stream is still live. Disconnecting that stream must unblock waiters
+        # without waiting for the other calls to finish.
+        for _ in range(self.slots - 1):
+            start(False, RESPONSES)
+        # Both endpoints must share the same generation queue and cancellation logic.
         with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = [pool.submit(request, self.port, CHAT, chat()) for _ in range(3)]
+            futures = [pool.submit(request, self.port, CHAT, chat()),
+                       pool.submit(request, self.port, RESPONSES, response()),
+                       pool.submit(request, self.port, RESPONSES, response())]
             done, pending = wait(futures, timeout=3, return_when=FIRST_COMPLETED)
             self.assertEqual(len(done), 1)
             self.assertEqual(done.pop().result()[0], 429)
             self.assertEqual(self.call(path="/health")["status"], "ok")
-            response.close()
+            reply.close()
             active.close()
             self.assertEqual([f.result()[0] for f in pending], [200, 200])
         start(False).close()
         self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "2")
+        active = start(True, RESPONSES)
+        with active.getresponse() as reply:
+            for line in reply:
+                if line.startswith(b"data: ") and json.loads(line[6:]).get("delta") == "ready":
+                    break
+            else:
+                self.fail("Expected an incremental Responses text delta")
+        active.close()
+        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "3")
+
+
+class ConcurrentQueueTest(QueueTest):
+    slots = 3
+
+    def test_catalog_context(self):
+        model, = self.call(path="/v1/codex/models")["models"]
+        self.assertEqual(model["context_window"], 262144)
+        self.assertEqual(model["max_context_window"], 1048576)
+        self.assertNotIn("effective_context_window_percent", model)
 
 
 if __name__ == "__main__":

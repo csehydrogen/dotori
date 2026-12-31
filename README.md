@@ -1,8 +1,10 @@
 # dotori · 도토리
 
-Dotori is a local, text-only inference server for Mistral 5 Nano Preview (NemoChonk 95B-A7B) on Apple Silicon. It reads the packed GGUF tensors directly, runs the model on Metal, and exposes an OpenAI-compatible subset of Chat Completions on the loopback interface.
+Dotori is a local, text-only inference server for Mistral 5 Nano Preview (NemoChonk 95B-A7B) on Apple Silicon. It reads packed GGUF tensors directly and runs the model on Metal. It serves OpenAI-compatible subsets of Chat Completions and Responses on loopback.
 
 **Experimental.** The supported checkpoint is ISTA-DASLab GSQ-RCO IQ3_S. The main model and optional prediction head are separate downloads. The engine has its own inference graph, scheduler, tokenizer and GPU kernels. It has no llama.cpp, MLX, PyTorch or Python runtime dependency.
+
+See [Clients and sessions](docs/sessions.md) for the phone and laptop design, desktop provider setup and direct Codex tests.
 
 ## Build
 
@@ -35,7 +37,7 @@ With the files under `models/`, use `make serve` for the main model or `make ser
 
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
-build/dotori serve --model "$MODEL" --ctx 8192 --batch 32 --port 8080
+build/dotori serve --model "$MODEL" --ctx 1048576 --batch 32 --port 8080
 ```
 
 In another terminal
@@ -43,27 +45,87 @@ In another terminal
 ```sh
 curl -sS http://127.0.0.1:8080/health
 curl -sS http://127.0.0.1:8080/v1/models
+curl -sS http://127.0.0.1:8080/v1/codex/models
 curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
   -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"stream":true}'
 ```
 
-Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields are `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), one of `max_tokens` or `max_completion_tokens` (default 2,048), and `stream_options.include_usage`. Reasoning consumes part of the token limit. The API reports the count of tokens between reasoning markers in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text. Increase the limit if a response finishes with `length` before emitting visible text.
+Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields include `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), and `stream_options.include_usage`. Set either `max_tokens` or `max_completion_tokens` to limit output. The API reports the hidden token count in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text.
 
-The unauthenticated API binds to 127.0.0.1. One generation runs at a time. Two more requests can wait in FIFO order. Further requests get HTTP 429. The server checks for client disconnects between prompt batches and during decoding. Requests start with fresh sequence state. There is no cross-request cache, tool execution, image input or continuous batching.
+### Token limits
+
+The default and maximum context is 1,048,576 tokens per request. Use `--ctx` to set a smaller combined limit. The prompt includes instructions, tools, messages and formatting. Both endpoints accept JSON bodies up to 16 MiB.
+
+The default and maximum output is 262,144 tokens, including hidden reasoning and tool calls. Dotori rejects larger output limits. Generation stops at the requested limit or the remaining context, whichever comes first. A prompt that leaves no output space fails with `context_length_exceeded`.
+
+At the generation limit, Chat Completions reports `length` and Responses reports `incomplete` with reason `max_output_tokens`. See [Codex context settings](docs/sessions.md#context-and-compaction) for the client-side limits.
+
+### Responses and tools
+
+Use `POST /v1/responses` for stateless text turns with optional function calls. Set `stream` to `true` for named server-sent events. The terminal event is `response.completed`, `response.incomplete` or `response.failed`. The existing Chat Completions route retains its text-only request format and stream framing.
+
+During prefill, hidden reasoning or tool buffering, Dotori repeats `response.in_progress` after 15 seconds without a stream event. These events share the response ID and advance the stream sequence number.
+
+```sh
+curl -sS http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "dotori",
+    "input": "Use get_temperature for Tokyo. Reply with the number only.",
+    "tools": [{
+      "type": "function", "name": "get_temperature",
+      "description": "Current temperature in Celsius.",
+      "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}
+    }]
+  }'
+```
+
+The client owns tool execution. When Dotori returns a `function_call`, check the function name, validate the JSON in `arguments` against your schema, and authorize the operation. For the next request, send the original user message, the returned output items, and a `function_call_output` for each call. Use the original `call_id` and put the result in `output`. See the [two-turn example](tests/model_test.py) for a synthetic tool result.
+
+- `input` accepts text or a list of messages, calls and matching results. Messages support system, developer, user and assistant roles, with strings or text parts. `instructions` supplies a system message.
+- `tools` accepts functions and namespaces of functions. `tool_choice` accepts `auto`, `none`, `required` or a named function. `parallel_tool_calls` defaults to true.
+- For [client-executed tool search](https://developers.openai.com/api/docs/guides/tools-tool-search/), declare `tool_search` with `execution: "client"`. When Dotori emits a `tool_search_call`, look up its argument object and return a matching `tool_search_output`. Include the call ID and the functions or namespaces that the client authorizes for this request.
+- Dotori validates declared names and JSON object syntax before emitting any calls from a group. It buffers arguments until generation stops. Truncated calls are discarded. Strict schema enforcement, hosted tools and image inputs are unsupported.
+- If the model emits an invalid or disallowed call, or omits a required call, Dotori discards the whole group. The response has status `incomplete` and the Dotori-specific reason `invalid_tool_call`. Retrying the same request at temperature zero can repeat the error.
+- Codex can include optional cached search by default. Dotori skips `{"type":"web_search","external_web_access":false}` for `auto` and `none`. Live or required search is rejected.
+- `max_output_tokens` and `temperature` follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and never returns hidden reasoning.
+- Replay history on every turn. Omit `store` or use `false`. Stored responses and `previous_response_id` are unsupported.
+
+### Prompt cache
+
+`serve` reuses exact token prefixes across both API routes. Keep sending the full history, including tool definitions and results. Each request still has to fit the context window. Use `--no-cache` to disable reuse.
+
+Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
+
+The in-memory cache shares a 1 GiB budget across local clients and evicts the least recently used checkpoints first. It holds token IDs, attention keys and values, index keys, recurrent state and convolution history. Dotori skips checkpoints larger than the budget, roughly 50,000 tokens without MTP. Long prompts can still restore a matching shorter checkpoint. Restarting the server clears the cache.
+
+Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
+
+### Continuous batching
+
+Both API routes share three active slots by default. Use `--slots 1` for serial execution or `--slots 2` for a smaller memory footprint. Two more requests can wait in FIFO order. Further requests get HTTP 429. The unauthenticated API binds to 127.0.0.1. Tool execution and image input are unsupported.
+
+Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. When two prompts share an upcoming cache checkpoint, the later request waits for it. HTTP threads handle streaming and disconnects independently of the Metal worker.
+
+Each slot has separate attention, convolution and recurrent state. Model weights, projection scratch space and the 1 GiB prompt cache are shared. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. Dotori releases it when a request ends or is cancelled. The log field `kv_capacity` reports allocated positions for that request.
+
+FP32 attention keys, values and index keys cost 20 KiB per allocated position, or 20 GiB for one full window. Active MTP adds 2.5 GiB at full length. Several long requests can exceed available memory alongside model weights. Use fewer slots or a smaller `--ctx` to bound peak memory.
+
+Server logs show `batched_steps` for the number of shared decode steps and `peak_batch` for the largest group that included the request. Per-request times overlap and include time spent waiting for peers. Use wall time for the entire workload.
 
 ## Execution
 
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers and dispatches operations on an ordered compute encoder.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
-- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. For one or two tokens, specialized kernels reuse inputs across two or four output rows. During verification the two dense inputs share each weight unpack, while routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products. These cutoffs are initial heuristics.
-- [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps cache state and intermediate activations. Only selected token IDs come back for detokenization.
-- Context supports up to 32,768 tokens including generation. `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
-- Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Nonzero temperature uses target-only categorical sampling.
+- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. Dense projections use tiled TensorOps at eight or more tokens and SIMD matrix-vector products below that. Specialized kernels share one weight unpack across up to three dense inputs. Routed tokens keep independent expert IDs. At 32 or more tokens, routed projections group token assignments by expert and reuse their route map for up and down projections. Experts with a single assignment use vector products.
+- [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
+- `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
+- Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Once a sequence shares a decode step, it uses the target alone for the rest of that request. Nonzero temperature uses target-only categorical sampling.
 
 ## Single-request measurements
 
-Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
+Run `make bench MTP="$MTP"` to test the main model alone and with the draft file. The benchmark disables the prompt cache for a full prefill on each trial. It launches a temporary server for each mode and does one warm-up followed by three identical greedy requests. The [synthetic workload](tests/benchmark.py) uses a padded 512-token prompt and caps generation at 256 tokens. That cap can be reached entirely during reasoning. The rates count all generated tokens, including hidden reasoning.
 
 On a 64 GB M5 Max with a 40-core GPU, an 8,192-token context and a 32-token prompt chunk, the median warm rates were
 
@@ -78,6 +140,6 @@ Prefill includes tokenization through first-token selection. Decode measures the
 
 `make test` runs synthetic GGUF, GPU numerical and local HTTP tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
-`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It also disconnects a client during prefill and verifies that a queued request completes. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
+`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. It also checks shared prefix reuse, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

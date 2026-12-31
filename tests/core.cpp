@@ -282,6 +282,50 @@ void delta(GPU& g) {
     g.finish();
     advance(0, out.data, state.data);
 }
+
+std::vector<std::vector<U>> select_keys(GPU& g, U offset, U stride, const Array<>& score, Array<U>& chosen) {
+    g.launch("select_keys", {rows}, 256, {score, chosen, Arg(offset, stride)});
+    g.finish();
+    std::vector<std::vector<U>> selected(rows);
+    for (U t = 0; t < rows; ++t) {
+        auto& keys = selected[t];
+        keys.resize(offset + t + 1);
+        std::iota(keys.begin(), keys.end(), 0u);
+        if (keys.size() <= 2048) continue;
+        auto p = score.data + t * stride;
+        std::partial_sort(keys.begin(), keys.begin() + 2048, keys.end(),
+                          [&](U a, U b) { return p[a] == p[b] ? a < b : p[a] > p[b]; });
+        keys.resize(2048);
+        // Attention is permutation invariant. Compare the exact set of key
+        // indices, including lowest-position wins on tied scores.
+        std::sort(keys.begin(), keys.end());
+        auto start = chosen.data + t * 2048;
+        std::vector<U> actual(start, start + 2048);
+        std::sort(actual.begin(), actual.end());
+        for (U i = 0; i < 2048; ++i)
+            check("select_keys", t * 2048 + i, actual[i], keys[i], 0);
+    }
+    return selected;
+}
+
+// Exercise the full score stride without allocating a full layer of K/V tensors.
+void long_selection(GPU& g) {
+    constexpr U stride = 1u << 20, offset = stride - rows;
+    Array score(g, rows * stride);
+    Array<U> chosen(g, rows * 2048);
+    // Random rows just past 32K, with spare capacity after each row.
+    select_keys(g, 32768, stride, score, chosen);
+    for (U k = 0; k < stride; ++k) {
+        score[k] = k % 2 ? 0.f : -0.f;                       // Equal scores must prefer earlier positions.
+        score[stride + k] = float((k * 11) % 1021) - 1021.f; // Negative cutoff with ties.
+        score[2 * stride + k] = float(k);                    // Winners include the very last position.
+    }
+    for (U t = 0; t < rows; ++t)
+        for (U k = offset + t + 1; k < stride; ++k)
+            score[t * stride + k] = std::numeric_limits<float>::infinity();
+    select_keys(g, offset, stride, score, chosen);
+}
+
 // Check the lightning indexer independently of top-k so floating-point
 // differences near the cutoff cannot conceal a tie-breaking error.
 void attention(GPU& g, U offset) {
@@ -309,27 +353,7 @@ void attention(GPU& g, U offset) {
         }
     }
     Array<U> chosen(g, rows * 2048);
-    g.launch("select_keys", {rows}, 256, {score, chosen, Arg(offset, stride)});
-    g.finish();
-    std::vector<std::vector<U>> selected(rows);
-    for (U t = 0; t < rows; ++t) {
-        auto& keys = selected[t];
-        keys.resize(offset + t + 1);
-        std::iota(keys.begin(), keys.end(), 0u);
-        if (keys.size() <= 2048) continue;
-        auto p = score.data + t * stride;
-        std::stable_sort(keys.begin(), keys.end(), [&](U a, U b) { return p[a] > p[b]; });
-        keys.resize(2048);
-        // Attention is permutation invariant. Compare the exact set of key
-        // indices, including lowest-position wins on tied scores.
-        std::sort(keys.begin(), keys.end());
-        auto start = chosen.data + t * 2048;
-        std::vector<U> actual(start, start + 2048);
-        std::sort(actual.begin(), actual.end());
-        for (U i = 0; i < 2048; ++i)
-            check("select_keys", t * 2048 + i, actual[i], keys[i], 0);
-    }
-
+    auto selected = select_keys(g, offset, stride, score, chosen);
     Array q(g, rows * 16 * 256), keys(g, stride * 256), values(g, stride * 256), out(g, q.size);
     g.launch("causal_mqa", {16, rows}, 256, {q, keys, values, chosen, out, offset});
     g.finish();
@@ -352,6 +376,31 @@ void attention(GPU& g, U offset) {
             for (U j = 0; j < 256; ++j)
                 check("causal_mqa", base + j, out[base + j], accum[j] / denom);
         }
+}
+
+void batched_attention(GPU& g) {
+    constexpr U context = 3072, dim = 16 * 256;
+    constexpr U pos[rows] = {37, 2179, context - 1};
+    Array q(g, rows * dim), single(g, q.size), batch(g, q.size);
+    Array keys(g, rows * context * 256), values(g, keys.size);
+    Array<U> chosen(g, rows * 2048);
+    // A short dense sequence and two sparse sequences with distinct KV and selected keys.
+    for (U t = 0; t < rows; ++t) {
+        for (U i = 0; i < 2048; ++i)
+            chosen[t * 2048 + i] = (pos[t] + context - i) % context;
+        g.launch("causal_mqa", {16}, 256,
+                 {q.row(t), keys.row(t), values.row(t), chosen.row(t), single.row(t), pos[t]});
+    }
+    g.finish();
+    for (U n : {2u, 3u}) {
+        std::fill_n(batch.data, batch.size, -5.f);
+        g.launch("batched_mqa", {16, n}, 256,
+                 {q, chosen, batch, Arg(pos[0], pos[1], pos[2], 0), keys.row(0), values.row(0), keys.row(1),
+                  values.row(1), keys.row(2), values.row(2)});
+        g.finish();
+        for (U i = 0; i < batch.size; ++i)
+            check("batched_mqa", i, batch[i], i < n * dim ? single[i] : -5.f, 0);
+    }
 }
 
 void head_norm(GPU& g) {
@@ -413,6 +462,48 @@ void failed_batch(GPU& g) {
     check("next write", 0, next[0], 4, 0);
 }
 
+void resize_buffer(GPU& g) {
+    Buffer cache;
+    g.resize(cache, 256 * sizeof(float));
+    const auto slot = cache.index;
+    auto data = static_cast<float*>(g.host(cache));
+    std::iota(data, data + 256, 1.f);
+    g.launch("sum_rows2", {1}, 256, {cache, cache, cache});
+    try {
+        g.resize(cache, 0);
+        throw std::runtime_error("released a buffer during encoding");
+    } catch (const std::logic_error&) {
+    }
+    g.finish();
+    g.resize(cache, 4096 * sizeof(float), cache.bytes);
+    data = static_cast<float*>(g.host(cache));
+    for (U i = 0; i < 256; ++i)
+        check("retained KV", i, data[i], 2 * (i + 1), 0);
+    try {
+        g.resize(cache, 1, 2);
+        throw std::runtime_error("accepted a copy beyond the new buffer");
+    } catch (const std::invalid_argument&) {
+    }
+    g.resize(cache, 0);
+    check("released buffer", 0, cache.bytes, 0, 0);
+    g.resize(cache, sizeof(float));
+    check("reused buffer slot", 0, cache.index, slot, 0);
+
+    // A cleared handle can still leave every growth allocation retained by
+    // Metal until thread exit. Check device usage while this thread is alive.
+    const size_t baseline = g.allocated_bytes();
+    constexpr size_t mib = 1u << 20;
+    for (size_t step = 1; step <= 6; ++step) {
+        g.resize(cache, step * mib, cache.bytes);
+        static_cast<float*>(g.host(cache))[0] = float(step);
+        if (g.allocated_bytes() > baseline + cache.bytes + mib)
+            throw std::runtime_error("Metal retained old buffers during growth");
+    }
+    g.resize(cache, 0);
+    if (g.allocated_bytes() > baseline + mib)
+        throw std::runtime_error("Metal retained the released slot");
+}
+
 void sampling(GPU& g) {
     constexpr U vocab = 262144, seed = 1205;
     Array logits(g, vocab);
@@ -457,6 +548,9 @@ int main(int argc, char** argv) try {
     greedy(gpu);
     sampling(gpu);
     failed_batch(gpu);
+    resize_buffer(gpu);
+    batched_attention(gpu);
+    long_selection(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;
 } catch (const std::exception& e) {

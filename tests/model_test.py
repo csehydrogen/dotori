@@ -1,24 +1,33 @@
-"""Exercise the real GGUF and Metal graph via the local Chat Completions API."""
+"""Exercise the real GGUF and Metal graph via Chat Completions and Responses."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 import json
+import os
 import re
 import socket
 import subprocess
 import sys
-import tempfile
+from threading import Event
 import time
 
-from http_test import HOST, CHAT, chat, request
+from http_test import HOST, CHAT, RESPONSES, chat, request, response
+
+DEFAULT_BATCH = 32
+LONG_LIMIT = 256  # Cross the initial KV allocation during decode.
 
 
 @contextmanager
-def server(args, draft, stderr=None):
+def server(args, draft, stderr=None, *, cache=True, context=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [args.binary, "serve", "--port", str(port), "--model", args.model]
+    if context is not None:
+        command.extend(["--ctx", str(context)])
+    if not cache:
+        command.append("--no-cache")
     if draft:
         command.extend(["--mtp", args.mtp])
     with subprocess.Popen(command, stderr=stderr) as process:
@@ -40,6 +49,13 @@ def server(args, draft, stderr=None):
             process.terminate()
 
 
+def sse_packets(data, *, chat_stream=False):
+    lines = [line[6:] for line in data.decode().splitlines() if line.startswith("data: ")]
+    if chat_stream:
+        assert lines.pop() == "[DONE]"
+    return [json.loads(line) for line in lines]
+
+
 def ask(port, prompt, stream):
     body = chat(prompt, temperature=0, max_tokens=256, stream=stream)
     if stream:
@@ -48,9 +64,7 @@ def ask(port, prompt, stream):
     assert status == 200, data[:512]
     if stream:
         assert mime == "text/event-stream"
-        lines = [line[6:] for line in data.decode().splitlines() if line.startswith("data: ")]
-        assert lines.pop() == "[DONE]"
-        packets = [json.loads(line) for line in lines]
+        packets = sse_packets(data, chat_stream=True)
         for packet in packets:
             assert "error" not in packet, packet
         usage = packets.pop()["usage"]
@@ -72,7 +86,119 @@ def ask(port, prompt, stream):
     return text, usage
 
 
-def exercise(port):
+def tool_roundtrip(port):
+    tool = {"type": "function", "name": "get_temperature", "description": "Current temperature in Celsius.",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}
+    history = [{"role": "user", "content": "Use get_temperature for Tokyo. Reply with the exact number only."}]
+
+    def turn():
+        body = response(history, tools=[tool], stream=True, temperature=0, max_output_tokens=256)
+        status, mime, data = request(port, RESPONSES, body, timeout=300)
+        assert status == 200 and mime == "text/event-stream", data[:512]
+        events = sse_packets(data)
+        assert events[-1]["type"] == "response.completed", events[-1]
+        result = events[-1]["response"]
+        assert [e["item"] for e in events if e["type"] == "response.output_item.done"] == result["output"]
+        return result["output"], result["usage"]
+
+    output, first_usage = turn()
+    call, = [item for item in output if item["type"] == "function_call"]
+    assert call["name"] == tool["name"] and json.loads(call["arguments"]) == {"city": "Tokyo"}, call
+    # Only the tool output supplies this synthetic reading. Replay the exact model-generated call ID.
+    history.extend(output)
+    history.append({"type": "function_call_output", "call_id": call["call_id"],
+                    "output": json.dumps({"temperature_c": 17.625})})
+    reply, second_usage = turn()
+    assert first_usage["input_tokens_details"]["cached_tokens"] == 0, first_usage
+    cached = second_usage["input_tokens_details"]["cached_tokens"]
+    assert cached == (first_usage["input_tokens"] - 1) // DEFAULT_BATCH * DEFAULT_BATCH, second_usage
+    message, = reply
+    assert message["type"] == "message", reply
+    text = message["content"][0]["text"]
+    assert re.search(r"\b17\.625\b", text), reply
+    print(f"Responses tool {call['name']}({call['arguments']}) returned {text!r}", flush=True)
+    return call["arguments"], text, first_usage, second_usage
+
+
+@contextmanager
+def long_response(port):
+    # Compare an isolated greedy generation with the same turn while other
+    # sequences join and leave its decode batch.
+    body = response("Count from 1 to 300. One integer per line.", temperature=0, max_output_tokens=LONG_LIMIT)
+    status, _, data = request(port, RESPONSES, body, timeout=300)
+    assert status == 200, data[:512]
+    reference = json.loads(data)
+    assert reference["usage"]["output_tokens"] == LONG_LIMIT, reference
+    with closing(HTTPConnection(HOST, port, timeout=300)) as conn:
+        conn.request("POST", RESPONSES, json.dumps({**body, "stream": True}), {"Content-Type": "application/json"})
+        with conn.getresponse() as stream:
+            assert stream.status == 200 and stream.readline() == b"event: response.created\n"
+            yield
+            events = sse_packets(stream.read())
+    assert events[-1]["type"] == "response.incomplete", events[-1]
+    result = events[-1]["response"]
+    assert result["usage"] == reference["usage"], result["usage"]
+    assert [i["content"] for i in result["output"]] == [i["content"] for i in reference["output"]]
+
+
+def prefix_cache(port, draft):
+    # The distinguishing word is before the first checkpoint. A wrong hit would
+    # carry the other request's recurrent state through the identical padding.
+    def prompt(word, padding):
+        return (f"The secret word is {word}. Ignore this padding:" + " red" * padding +
+                "\nReply with the secret word only.")
+
+    def turn(text, word, expected=0, *, stream=False):
+        answer, usage = ask(port, text, stream)
+        assert word in answer.upper(), answer
+        cached = usage.pop("prompt_tokens_details", {}).get("cached_tokens", 0)
+        assert cached == expected < usage["prompt_tokens"], (cached, expected, usage)
+        return answer, usage
+
+    # Exercise sparse attention with a full final batch, then a one-token tail.
+    original, other = prompt("MAPLE", 2142), prompt("BIRCH", 127)
+    cold = turn(original, "MAPLE")
+    short = turn(other, "BIRCH")
+    assert cold[1]["prompt_tokens"] == 2176 and short[1]["prompt_tokens"] == 161
+    warm = turn(original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
+    assert warm == cold, (warm, cold)
+    assert turn(other, "BIRCH", 160, stream=True) == short
+    # Mix sparse and dense attention, JSON and SSE, and both API routes.
+    with long_response(port), ThreadPoolExecutor(max_workers=1) as pool:
+        sparse = pool.submit(turn, original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
+        assert turn(other, "BIRCH", 160) == short
+        assert sparse.result() == cold
+        # A new request must join the existing stream after both peers finish.
+        assert turn(other, "BIRCH", 160, stream=True) == short
+    # Extending the message replaces [/INST] at token 160, already read by the draft.
+    extended = turn(other + " Use uppercase letters.", "BIRCH", 0 if draft else 160)
+    return cold, short, extended
+
+
+def cold_siblings(port):
+    # Both requests arrive before a checkpoint exists. Only one computes the shared prefix.
+    def sibling(number):
+        prompt = " pad" * 256 + f"\nWhat is {number} times 5? Reply with the number only."
+        answer, usage = ask(port, prompt, False)
+        assert answer.strip() == str(number * 5), answer
+        return usage.get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(sibling, [17, 23])) == [0, 256]
+
+
+def aligned_prefix(port):
+    # One uncached token beyond a 768-position checkpoint. Restoring 768
+    # positions first would immediately trigger geometric growth to 1,280.
+    for cached in (0, 768):
+        status, _, data = request(port, CHAT, chat(" green" * 754, max_tokens=1), timeout=300)
+        assert status == 200, data[:512]
+        usage = json.loads(data)["usage"]
+        assert usage["prompt_tokens"] == 769, usage
+        assert usage.get("prompt_tokens_details", {}).get("cached_tokens", 0) == cached, usage
+
+
+def exercise(port, draft):
     english = "What is 6 times 7? Reply with the number only."
     korean = "다음 문장을 읽고 질문에 한국어 한 단어로 답하세요. 다람쥐가 도토리를 주웠어요. 다람쥐가 주운 것은 무엇인가요?"
     answer = ask(port, english, False)
@@ -81,17 +207,31 @@ def exercise(port):
     assert "도토리" in second[0] and second[1]["prompt_tokens"] >= 32
     # State must reset across unrelated requests and transport modes.
     assert ask(port, english, True) == answer
-    return answer, second
+    return answer, second, tool_roundtrip(port), prefix_cache(port, draft)
+
+
+def context_limits(args):
+    # Exercise the true generation boundary cheaply, including hidden output.
+    with server(args, False, context=64) as port:
+        prompt = "Count from 1 to 300. One integer per line."
+        status, _, data = request(port, RESPONSES, response(prompt), timeout=300)
+        result = json.loads(data)
+        assert status == 200 and result["status"] == "incomplete", result
+        assert result["usage"]["total_tokens"] == 64, result
+        assert result["incomplete_details"]["reason"] == "max_output_tokens", result
+        status, _, data = request(port, CHAT, chat(" red" * 64))
+        assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
 
 
 def cancel_prefill(port):
     headers = {"Content-Type": "application/json"}
     with closing(HTTPConnection(HOST, port, timeout=300)) as queued:
         with closing(HTTPConnection(HOST, port, timeout=300)) as active:
-            body = chat(" red" * 2048, stream=True)
+            # Admit a prompt beyond the former 32K limit, then cancel early.
+            body = chat(" red" * 65536, stream=True)
             active.request("POST", CHAT, json.dumps(body), headers)
             with active.getresponse() as stream:
-                # The role event confirms that the long request owns the generation slot.
+                # The role event confirms admission of the long request.
                 assert stream.status == 200 and b'"role":"assistant"' in stream.readline()
                 queued.request("POST", CHAT, json.dumps(chat(max_tokens=1)), headers)
         with queued.getresponse() as response:
@@ -99,29 +239,65 @@ def cancel_prefill(port):
             assert json.load(response)["usage"]["completion_tokens"] == 1
 
 
+def check_batching(output):
+    # Completion order and shared decode steps verify overlap without wall-clock thresholds.
+    rows = [dict(re.findall(r"\b(\w+)=(\d+)\b", line)) for line in output.splitlines()]
+    shared = [row for row in rows if int(row.get("batched_steps", 0))]
+    assert len(shared) == 6 and int(shared[3]["generated"]) == LONG_LIMIT, shared
+    assert max(int(row["peak_batch"]) for row in shared) == 3, shared
+    assert all(int(row["peak_batch"]) == 2 for row in shared[4:]), shared
+
+
 def check_mtp(output):
-    counts = [(int(accepted), int(tested))
-              for accepted, tested in re.findall(r"\baccepted=(\d+)/(\d+)\b", output)]
-    assert len(counts) == 3, f"expected MTP counters for all three requests, got {counts}"
-    for accepted, tested in counts:
+    counts = []
+    for line in output.splitlines():
+        generated = re.search(r"\bgenerated=(\d+)\b", line)
+        # Shared steps switch to target-only decoding.
+        if not generated or int(generated[1]) < 3 or "batched_steps=0 " not in line:
+            continue
+        counters = re.search(r"\baccepted=(\d+)/(\d+)\b", line)
+        assert counters, f"missing MTP counters for {line}"
+        accepted, tested = map(int, counters.groups())
         assert tested > 0 and 0 <= accepted <= tested, f"invalid MTP counters {accepted}/{tested}"
+        counts.append((accepted, tested))
     assert any(accepted for accepted, _ in counts), "no MTP proposals accepted"
     assert any(accepted < tested for accepted, tested in counts), "no MTP proposals rejected"
 
 
 def run_model(args, draft):
-    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log:
-        try:
-            with server(args, draft, stderr=log) as port:
-                answers = exercise(port)
-                cancel_prefill(port)
-        finally:
-            log.seek(0)
-            output = log.read()
-            sys.stderr.write(output)
+    lines = []
+    disconnected = Event()
+
+    def capture(fd):
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as log:
+            for line in log:
+                sys.stderr.write(line)
+                lines.append(line)
+                if line.startswith("cancelled prefill="):
+                    disconnected.set()
+
+    reader, writer = os.pipe()
+    with ThreadPoolExecutor(max_workers=1) as pool, os.fdopen(writer, "w") as log:
+        capture_task = pool.submit(capture, reader)
+        with server(args, draft, stderr=log) as port:
+            status, _, data = request(port, RESPONSES, response(" red" * 1048576), timeout=60)
+            assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
+            answers = exercise(port, draft)
+            cold_siblings(port)
+            aligned_prefix(port)
+            cancel_prefill(port)
+            # The short peer may finish before the disconnected sequence leaves its slot.
+            assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
+    capture_task.result()
+    output = "".join(lines)
     # Count processed tokens so this check is independent of GPU speed.
     cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)
     assert cancelled and 0 < int(cancelled[1]) < int(cancelled[2]), "prefill ran to completion"
+    assert int(cancelled[2]) > 65536, cancelled
+    capacities = [int(n) for n in re.findall(r"kv_capacity=(\d+)", output)]
+    assert min(capacities) == 256 and 2176 <= max(capacities) < 4096, capacities
+    assert re.search(r"prompt=769 cached=768 .*kv_capacity=1024\b", output), output
+    check_batching(output)
     if draft:
         check_mtp(output)
     return answers
@@ -134,6 +310,7 @@ if __name__ == "__main__":
     parser.add_argument("--mtp")
     args = parser.parse_args()
     expected = run_model(args, False)
+    context_limits(args)
     if args.mtp:
         actual = run_model(args, True)
         assert actual == expected, "greedy output or token counts changed with MTP"

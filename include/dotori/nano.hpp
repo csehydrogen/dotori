@@ -6,11 +6,13 @@ namespace dotori {
 struct Options {
     std::string model, mtp;
     std::string kernels = "kernels";
-    unsigned context = 8192;
+    unsigned context = max_context_tokens;
     unsigned batch = 32;
+    bool cache = true;
+    unsigned slots = 1;
 };
 
-// One sequence at a time. The server serializes calls before entering generate.
+// Concurrent callers share one Metal worker. Each caller runs its own sink.
 class Nano {
     struct Impl;
     std::unique_ptr<Impl> impl;

@@ -212,10 +212,24 @@ kernel void index_scores(device const float4* q [[buffer(0)]], device const floa
 }
 inline uint float_rank(float a) {
     uint u = as_type<uint>(a);
+    if ((u << 1) == 0) return 0x80000000u; // Rank -0 and +0 equally.
     return u ^ ((u >> 31) ? 0xffffffffu : 0x80000000u);
 }
-// Find the kth score by radix selection. Compact the winners in position order,
-// breaking ties by the earlier key. No 32K-element threadgroup sort is required.
+// Exclusive prefix sum across eight SIMD groups, with the total in every lane.
+template <typename T>
+inline T prefix256(T x, uint i, threadgroup T* groups, thread T& total) {
+    T prefix = simd_prefix_exclusive_sum(x);
+    T sum = simd_sum(x);
+    if (i % 32 == 0) groups[i / 32] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    T part = (i % 32) < 8 ? groups[i % 32] : T(0);
+    T add = simd_prefix_exclusive_sum(part);
+    total = simd_sum(part);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return prefix + simd_shuffle(add, ushort(i / 32));
+}
+// Find the kth score one byte at a time. Each pass counts only ranks with
+// the chosen prefix, so even a million keys need just 256 histogram bins.
 kernel void select_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
                         constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
                         uint i [[thread_index_in_threadgroup]]) {
@@ -223,49 +237,55 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
     if (n <= 2048) return;
     scores += t * cfg.y;
     keys += t * 2048;
-    threadgroup float tmp[8];
-    uint start = 0, k = 2048;
-    for (uint b = 0x80000000u; b; b >>= 1) {
-        uint threshold = start | b;
-        uint local_count = 0;
-        for (uint j = i; j < n; j += 256)
-            local_count += uint(float_rank(scores[j]) >= threshold);
-        uint above = uint(total256(float(local_count), i, tmp));
-        if (above >= k) start = threshold;
-    }
-    // Compact two disjoint sets. Threadgroup-wide exclusive prefix sums
-    // assign each winner a unique output location.
-    uint base = 0;
     threadgroup uint counts[8];
-    for (uint pass = 0; pass < 2; pass++) {
-        for (uint block = 0; block < n; block += 256) {
-            uint j = i + block;
-            uint s = j < n ? float_rank(scores[j]) : 0u;
-            uint keep = uint(j < n && (pass == 0 ? s > start : s == start));
-            uint prefix = simd_prefix_exclusive_sum(keep);
-            uint sum = simd_sum(keep);
-            if (i % 32 == 0) counts[i / 32] = sum;
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            uint part = (i % 32) < 8 ? counts[i % 32] : 0u;
-            uint add = simd_prefix_exclusive_sum(part);
-            prefix += simd_shuffle(add, ushort(i / 32));
-            if (keep && prefix + base < 2048) keys[base + prefix] = j;
-            base += simd_sum(part);
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (base >= 2048) return;
+    threadgroup atomic_uint hist[256];
+    threadgroup uint2 cutoff;
+    uint rank = 0, mask = 0, k = 2048;
+    for (uint bits = 32; bits != 0; bits -= 8) {
+        uint shift = bits - 8;
+        atomic_store_explicit(hist + i, 0u, memory_order_relaxed);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = i; j < n; j += 256) {
+            uint s = float_rank(scores[j]);
+            if ((s & mask) == rank)
+                atomic_fetch_add_explicit(hist + ((s >> shift) & 255), 1u, memory_order_relaxed);
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // Scan bins in descending order. Exactly one contains the kth key.
+        uint digit = 255 - i;
+        uint count = atomic_load_explicit(hist + digit, memory_order_relaxed);
+        uint total;
+        uint above = prefix256(count, i, counts, total);
+        if (above < k && above + count >= k)
+            cutoff = uint2(rank | (digit << shift), k - above);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        rank = cutoff.x;
+        k = cutoff.y;
+        mask |= 255u << shift;
+    }
+    // k keys tied at the cutoff are needed. Fill both groups in position
+    // order in a single pass, with ties after the strictly higher scores.
+    threadgroup uint2 groups[8];
+    uint2 base = uint2(0, 2048 - k);
+    for (uint block = 0; block < n; block += 256) {
+        uint j = i + block;
+        uint s = j < n ? float_rank(scores[j]) : 0u;
+        uint2 keep = uint2(j < n && s > rank, j < n && s == rank);
+        uint2 sum;
+        uint2 dst = base + prefix256(keep, i, groups, sum);
+        if (keep.x) keys[dst.x] = j;
+        if (keep.y && dst.y < 2048) keys[dst.y] = j;
+        base += sum;
+        if (base.x == 2048 - k && base.y >= 2048) return;
     }
 }
 
 // Multi-query attention: 16 query heads share one K/V head. No rotary encoding.
-kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
-                       device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
-                       device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
-                       uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
-    uint t = tile.y, pos = offset + t, n = min(pos + 1, 2048u);
+inline void mqa_head(device const float* queries, device const float* keys,
+                     device const float* values, device const uint* chosen, device float* result,
+                     uint pos, uint2 tile, uint i, threadgroup float* logits, threadgroup float* tmp) {
+    uint t = tile.y, n = min(pos + 1, 2048u);
     uint qidx = (16 * t + tile.x) * 256;
-    threadgroup float logits[2048];
-    threadgroup float tmp[8];
     uint l = i % 32;
     for (uint a = i / 32; a < n; a += 8) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
@@ -292,6 +312,28 @@ kernel void causal_mqa(device const float* queries [[buffer(0)]], device const f
         acc += logits[a] * values[j * 256 + i];
     }
     result[qidx + i] = acc / sum;
+}
+
+kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
+                       device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
+                       device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
+                       uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float logits[2048], tmp[8];
+    mqa_head(queries, keys, values, chosen, result, offset + tile.y, tile, i, logits, tmp);
+}
+
+// Independent decode rows can attend in parallel without copying their KV histories.
+kernel void batched_mqa(device const float* queries [[buffer(0)]], device const uint* chosen [[buffer(1)]],
+                        device float* result [[buffer(2)]], constant uint4& positions [[buffer(3)]],
+                        device const float* k0 [[buffer(4)]], device const float* v0 [[buffer(5)]],
+                        device const float* k1 [[buffer(6)]], device const float* v1 [[buffer(7)]],
+                        device const float* k2 [[buffer(8)]], device const float* v2 [[buffer(9)]],
+                        uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float logits[2048], tmp[8];
+    uint t = tile.y;
+    device const float* keys = t == 0 ? k0 : (t == 1 ? k1 : k2);
+    device const float* values = t == 0 ? v0 : (t == 1 ? v1 : v2);
+    mqa_head(queries, keys, values, chosen, result, positions[t], tile, i, logits, tmp);
 }
 
 // argmax in two passes. The FP32 logits stay on device in greedy mode.
