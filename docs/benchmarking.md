@@ -41,7 +41,7 @@ The earlier 512/256 benchmark used an 8,192-token context on the same hardware. 
 
 Each trial issued 17 requests with 191,400 cumulative input tokens and 1,737 generated tokens. The median foreground request during the background review took 0.69 seconds. All three trials reached three-way decoding during the subagent scenario.
 
-The longest prompt is 51,468 tokens. The final turn added only 18 tokens, but the previous prompt exceeded the 1 GiB checkpoint budget. Dotori reused 44,448 tokens and processed 7,020 input tokens, taking 23.98 seconds for that turn. This case exercises the cache boundary and leaves full-window stress testing for a separate run.
+The longest prompt is 51,468 tokens. The final turn adds only 18 tokens, but the previous prompt exceeds the 1 GiB shared checkpoint budget. This case exercises the cache boundary and leaves full-window stress testing for a separate run.
 
 The weights are initial priorities for a personal assistant. Each trial keeps the cache enabled throughout the five scenarios. The first request in each starts with a distinct prompt. Follow-up turns replay the entire history. Each response must finish naturally within a 2,048-token ceiling. The benchmark checks expected results and tool arguments.
 
@@ -50,6 +50,21 @@ A recording stores token lengths and a fingerprint for each group. The fingerpri
 A group takes the time from the first request starting to the last response finishing. Sequential groups add together. This measures elapsed time on the critical path and excludes user delays, external tool time and Python fixture construction. For background work, also check the foreground request latency separately.
 
 For each scenario, divide its reference median wall time by its candidate median. The score is 100 times the weighted geometric mean of these ratios. A score of 110 represents a 1.10× weighted speedup. Check individual times and answer correctness alongside the score. A small difference from 100 can reflect thermal or scheduling variation.
+
+### Reusing oversized checkpoints
+
+Three more trials on the same M5 Max used [in-place KV reuse](../README.md#prompt-cache) with speculative decoding disabled. All 51 requests matched the reference outputs and token counts. The original reference remains the basis for scoring.
+
+| Metric | Reference | With reuse |
+| --- | ---: | ---: |
+| Final turn cached tokens | 44,448 | 51,424 |
+| Final turn tokens to prefill | 7,020 | 44 |
+| Final turn prefill | 23.04 s | 0.19 s |
+| Final turn wall time | 23.98 s | 1.13 s |
+| Long session wall time | 187.50 s | 164.59 s |
+| Weighted session score | 100.00 | 102.64 |
+
+The final turn was 21.2× faster. The initial 44,450-token read still took about 139 seconds, so the whole session took 12.2% less time. In this workload the idle slot kept 66,816 KV positions plus a recurrent snapshot and token IDs, about 1.30 GiB beyond the shared cache.
 
 ## Reading results
 
