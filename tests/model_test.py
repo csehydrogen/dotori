@@ -17,6 +17,7 @@ import time
 from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
 DEFAULT_BATCH = 32
+SAMPLED_LIMIT = 97
 LONG_LIMIT = 288  # Commit over a full page of decode state.
 COUNT_PROMPT = "Count from 1 to 300. One integer per line."
 DRAFT_NAME = "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
@@ -461,7 +462,7 @@ def check_batching(output):
 
 def check_mtp(output):
     counts = []
-    transitioned = False
+    transitioned = full_depth = False
     for line in output.splitlines():
         generated = re.search(r"\bgenerated=(\d+)\b", line)
         # Shared steps switch to target-only decoding.
@@ -474,8 +475,13 @@ def check_mtp(output):
             continue
         assert counters, f"missing MTP counters for {line}"
         accepted, tested, proposals, steps = map(int, counters.groups())
-        assert 0 < steps == tested == proposals and 0 <= accepted <= tested, line
+        # A mismatch skips comparisons. The final round can have fewer than three proposals.
+        assert 0 < steps <= tested <= proposals <= 3 * steps, line
+        assert 0 <= accepted <= tested and tested - accepted <= steps, line
+        if int(generated[1]) == SAMPLED_LIMIT:
+            full_depth = proposals > 2 * steps
         counts.append((accepted, tested))
+    assert full_depth, "default sampling never proposed three tokens"
     assert transitioned, "no transition from speculation to shared decoding"
     assert any(accepted for accepted, _ in counts), "no MTP proposals accepted"
     assert any(accepted < tested for accepted, tested in counts), "no MTP proposals rejected"
@@ -511,8 +517,9 @@ def run_model(args, draft):
             assert status == 400 and error["code"] == "context_length_exceeded" and "KV" in error["message"]
             answers = exercise(port, draft)
             # Omit both sampling controls so this exercises server defaults.
-            status, _, data = request(port, RESPONSES, response(COUNT_PROMPT, max_output_tokens=97), timeout=300)
-            assert status == 200 and json.loads(data)["usage"]["output_tokens"] == 97, data
+            sampled = response(COUNT_PROMPT, max_output_tokens=SAMPLED_LIMIT)
+            status, _, data = request(port, RESPONSES, sampled, timeout=300)
+            assert status == 200 and json.loads(data)["usage"]["output_tokens"] == SAMPLED_LIMIT, data
             cold_siblings(port)
             concurrent_compaction(port)
             aligned_prefix(port)
@@ -538,7 +545,7 @@ def run_model(args, draft):
     assert re.search(r"prompt=769 cached=768 .*kv_capacity=1024\b", output), output
     check_batching(output)
     if draft:
-        assert "MTP draft_tokens=1" in output
+        assert "MTP draft_tokens=3" in output
         check_mtp(output)
     else:
         assert "MTP off" in output and "accepted=" not in output

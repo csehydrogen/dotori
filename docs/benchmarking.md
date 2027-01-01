@@ -62,7 +62,7 @@ The target computes all rows, but a mismatch ends comparison before later propos
 | Arithmetic | 2 | 0.21 s | 162.0 | 45 / 51 | 54 | 2.56 |
 | Arithmetic | 3 | 0.21 s | 158.3 | 48 / 60 | 72 | 2.88 |
 
-One proposal led on greedy writing and narrowly beat two on sampled writing, so it remains the default. Three proposals were fastest on the Python function. Earlier three-trial medians for sampled writing were 93.0 tokens/s with one proposal and 77.0 with three. Greedy medians were 89.8 and 75.7 tokens/s respectively.
+The default of three proposals follows [Mistral's recommendation](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/main/README.md#serving-notes) and was fastest on the Python function. One proposal led on greedy writing and narrowly beat two on sampled writing. Earlier three-trial medians for sampled writing were 93.0 tokens/s with one proposal and 77.0 with three. Greedy medians were 89.8 and 75.7 tokens/s respectively.
 
 ### Why acceptance and speedup differ
 
@@ -97,27 +97,27 @@ These groups submit three writing requests together. Wall time covers the whole 
 | 2 | 6.24 s | 123.1 | 6.18 s | 124.3 |
 | 3 | 6.25 s | 122.8 | 6.15 s | 124.8 |
 
-The [engine budget](../README.md#memory-budget) counts mapped weights and Metal allocations. These prompts fit in a single KV segment, using 80 MiB without MTP and 90 MiB with MTP. At the default depth, fixed allocations rose from 37.41 to 40.74 GiB. Raw KV capacity fell from 910,592 to 657,152 tokens. Use `--no-mtp` when capacity matters more than single-request latency.
+The [engine budget](../README.md#memory-budget) counts mapped weights and Metal allocations. These prompts fit in a single KV segment, using 80 MiB without MTP and 90 MiB with MTP. At the default depth of three, fixed allocations rose from 37.41 to 40.80 GiB. Raw KV capacity fell from 910,592 to 654,080 tokens. Use `--no-mtp` when capacity matters more than single-request latency.
 
-### Session replay with the default draft
+### Session replay at one and three draft tokens
 
-We ran `make bench MTP="$MTP"` once with each configuration. All 34 requests matched the reference. Small differences can reflect run-to-run variation. Percentage changes use unrounded measurements.
+We ran the session suite once each with MTP off, one proposal and three proposals. The first two runs preceded the change to the three-token default. All 51 requests matched the reference. Small differences can reflect run-to-run variation. Percentage changes use unrounded measurements.
 
-Serial throughput covers 866 decode tokens across ten conversation, coding and long-session requests. The default draft produced 368 matches in 502 comparisons. Those passes committed 866 tokens, or 1.73 per verification. Both runs reused 51,424 tokens on the final long-session turn.
+Serial throughput covers 866 decode tokens across ten conversation, coding and long-session requests. One proposal committed those tokens in 502 verification rounds, averaging 1.73 per round. With three proposals, the target accepted 523 of 760 tested proposals and committed 866 tokens in 351 rounds, averaging 2.47 per round. All three runs reused 51,424 tokens on the final long-session turn.
 
-| Metric | Off | One proposal | Change |
-| --- | ---: | ---: | ---: |
-| Serial decode tokens/s | 97.51 | 127.53 | +30.8% |
-| Serial decode time | 8.88 s | 6.79 s | -23.5% |
-| Conversation | 5.66 s | 4.79 s | -15.5% |
-| Coding | 19.43 s | 18.77 s | -3.4% |
-| Long session | 92.94 s | 93.53 s | +0.6% |
-| Cold prefill of 44,450 tokens | 78.39 s | 79.13 s | +0.9% |
-| Final turn at 51,468 tokens | 0.59 s | 0.45 s | -23.6% |
-| Subagents | 5.72 s | 5.66 s | -1.0% |
-| Background | 12.37 s | 11.38 s | -7.9% |
-| Foreground request during review | 0.52 s | 0.52 s | +1.4% |
-| Weighted session score | 188.17 | 198.67 | +5.6% |
+| Metric | Off | One proposal | Three proposals | Three vs off |
+| --- | ---: | ---: | ---: | ---: |
+| Serial decode tokens/s | 97.51 | 127.53 | 127.30 | +30.6% |
+| Serial decode time | 8.88 s | 6.79 s | 6.80 s | -23.4% |
+| Conversation | 5.66 s | 4.79 s | 4.75 s | -16.1% |
+| Coding | 19.43 s | 18.77 s | 18.76 s | -3.4% |
+| Long session | 92.94 s | 93.53 s | 93.11 s | +0.2% |
+| Cold prefill of 44,450 tokens | 78.39 s | 79.13 s | 78.84 s | +0.6% |
+| Final turn at 51,468 tokens | 0.59 s | 0.45 s | 0.43 s | -27.3% |
+| Subagents | 5.72 s | 5.66 s | 5.52 s | -3.5% |
+| Background | 12.37 s | 11.38 s | 11.81 s | -4.5% |
+| Foreground request during review | 0.52 s | 0.52 s | 0.53 s | +2.0% |
+| Weighted session score | 188.17 | 198.67 | 199.17 | +5.8% |
 
 ## Session score
 

@@ -26,7 +26,7 @@ void usage() {
                  "           [--temperature 1] [--min-p 0.005]\n"
                  "Options: --ctx 1048576 --batch 32 --kernels kernels\n"
                  "         [--no-mtp | [--mtp FILE] [--mtp-tokens 1|2|3]]\n"
-                 "MTP uses the adjacent draft when available and proposes one token by default.\n";
+                 "MTP uses the adjacent draft when available and proposes up to three tokens by default.\n";
 }
 } // namespace
 int main(int argc, char** argv) try {
