@@ -172,6 +172,33 @@ Combined projection time fell by 8.9%. GPU time across all 1,389 full chunks fel
 
 The three cold turns took 77.35, 77.27 and 77.16 seconds. Prefill accounted for nearly the entire 5.28-second median saving. All 51 requests matched the original reference outputs, tool arguments and token counts. Each trial reused 51,424 tokens on the final long-session turn and reached three simultaneous decodes in the subagent scenario.
 
+### Specializing routed projections
+
+The [routed IQ kernel](../kernels/linear.metal) now specializes the 768×4096 up projection and the 4096×768 down projection for ten routes. This gives Metal constant strides and loop bounds. Unrolling two consecutive iterations keeps the same 6 KiB of scratch space and accumulation order. Separate dispatches for singletons and smaller matrix tiles were slower.
+
+We replayed all 56 routed matrices using expert assignments from three positions in the long prompt. We measured each sample four times, using the new kernel for the middle two measurements. Each measurement used the median of 12 repetitions after three warmups. Mean GPU time per 32-token chunk fell from 25.31 to 24.49 ms (3.3%). A separate replay with randomized inputs and one routing sample produced bit-identical results for all 56 matrices.
+
+We also alternated kernels in the same order across consecutive chunks of the 44,450-token prompt. After the first 64 chunks, 331 complete groups of four remained. The new kernel won 289 groups. Mean GPU time for a full chunk, including all other layers, fell by 0.72 ms (1.3%).
+
+For two or three tokens, [routed vector products](../include/dotori/linear.hpp) now reuse each input load across eight output rows when the row count permits. On the same 56 matrices, three-token GPU time fell from 4.89 to 4.66 ms. One-token dispatch is unchanged.
+
+These medians come from three uninstrumented trials per build with the same M5 Max, IQ3_S weights, 32-token chunks, three slots and MTP disabled. The command was `make bench BENCH_ARGS="--repeat 3"`.
+
+| Metric | Before | After |
+| --- | ---: | ---: |
+| Cold turn prefill | 76.76 s | 76.01 s |
+| Cold turn prefill tokens/s | 579.1 | 584.8 |
+| Cold turn decode tokens/s | 53.7 | 53.6 |
+| Cold turn wall time | 77.27 s | 76.51 s |
+| Whole long session | 91.87 s | 91.08 s |
+| Conversation | 7.43 s | 7.42 s |
+| Coding | 21.78 s | 21.64 s |
+| Subagents | 5.96 s | 5.91 s |
+| Background | 17.15 s | 17.10 s |
+| Weighted session score | 165.06 | 166.05 |
+
+The cold turns took 76.46, 76.51 and 76.53 seconds. The median fell by 1.0%, while the weighted score rose by 0.6%. Small differences in individual scenarios may reflect run-to-run variation. All 51 requests matched the reference outputs, tool arguments and token counts. All trials reached three simultaneous decodes and reused 51,424 tokens on the final long-session turn.
+
 ## Reading results
 
 Each invocation saves a timestamped directory under `build/bench/`. It contains a summary, per-trial JSON and the server logs. Save runs you want to keep before `make clean`.
