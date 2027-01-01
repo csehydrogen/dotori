@@ -296,12 +296,12 @@ std::vector<std::vector<U>> select_keys(GPU& g, U offset, U stride, const Array<
         std::partial_sort(keys.begin(), keys.begin() + 2048, keys.end(),
                           [&](U a, U b) { return p[a] == p[b] ? a < b : p[a] > p[b]; });
         keys.resize(2048);
-        // Attention is permutation invariant. Compare the exact set of key
-        // indices, including lowest-position wins on tied scores.
-        std::sort(keys.begin(), keys.end());
-        auto start = chosen.data + t * 2048;
-        std::vector<U> actual(start, start + 2048);
-        std::sort(actual.begin(), actual.end());
+        // The value sum depends on order. Higher scores come first in position
+        // order, followed by the earliest positions tied at the cutoff.
+        float cutoff = p[keys.back()];
+        auto tied = std::find_if(keys.begin(), keys.end(), [&](U j) { return p[j] == cutoff; });
+        std::sort(keys.begin(), tied);
+        const auto* actual = chosen.data + t * 2048;
         for (U i = 0; i < 2048; ++i)
             check("select_keys", t * 2048 + i, actual[i], keys[i], 0);
     }
@@ -355,12 +355,20 @@ void attention(GPU& g, U offset) {
     Array<U> chosen(g, rows * 2048);
     auto selected = select_keys(g, offset, stride, score, chosen);
     Array q(g, rows * 16 * 256), keys(g, stride * 256), values(g, stride * 256), out(g, q.size);
-    Array paired(g, q.size);
+    Array paired(g, q.size), decoded(g, q.size), scores(g, 16 * 2048);
     g.launch("causal_mqa", {16, rows}, 256, {q, keys, values, chosen, out, offset});
     g.launch("prefill_mqa", {8, rows}, 256, {q, keys, values, chosen, paired, offset});
+    for (U t = 0; t < rows; ++t) {
+        U pos = offset + t;
+        g.launch("decode_scores", {(std::min(pos + 1, 2048u) + 7) / 8}, 256,
+                 {q.row(t), keys, chosen.row(t), scores, pos});
+        g.launch("decode_values", {16}, 256, {scores, values, chosen.row(t), decoded.row(t), pos});
+    }
     g.finish();
-    for (U i = 0; i < q.size; ++i)
+    for (U i = 0; i < q.size; ++i) {
         check("prefill_mqa", i, paired[i], out[i], 0);
+        check("decode_mqa", i, decoded[i], out[i], 0);
+    }
     for (U t = 0; t < rows; ++t)
         for (U h = 0; h < 16; ++h) {
             const U base = (16 * t + h) * 256;
@@ -589,6 +597,7 @@ int main(int argc, char** argv) try {
     conv(gpu);
     delta(gpu);
     attention(gpu, 0);
+    attention(gpu, 510);
     attention(gpu, 2047);
     attention(gpu, 4097);
     head_norm(gpu);

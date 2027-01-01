@@ -241,7 +241,7 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
     keys += t * 2048;
     threadgroup uint counts[8];
     threadgroup atomic_uint hist[256];
-    threadgroup uint2 cutoff;
+    threadgroup uint3 cutoff;
     uint rank = 0, mask = 0, k = 2048;
     for (uint bits = 32; bits != 0; bits -= 8) {
         uint shift = bits - 8;
@@ -259,30 +259,101 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
         uint total;
         uint above = prefix256(count, i, counts, total);
         if (above < k && above + count >= k)
-            cutoff = uint2(rank | (digit << shift), k - above);
+            cutoff = uint3(rank | (digit << shift), k - above, count);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         rank = cutoff.x;
         k = cutoff.y;
         mask |= 255u << shift;
+        // A unique prefix already fixes the cutoff and both sides of it.
+        if (cutoff.z == 1) break;
     }
     // k keys tied at the cutoff are needed. Fill both groups in position
     // order in a single pass, with ties after the strictly higher scores.
     threadgroup uint2 groups[8];
     uint2 base = uint2(0, 2048 - k);
-    for (uint block = 0; block < n; block += 256) {
-        uint j = i + block;
-        uint s = j < n ? float_rank(scores[j]) : 0u;
-        uint2 keep = uint2(j < n && s > rank, j < n && s == rank);
+    // One prefix sum per 2,048 positions. Each lane owns eight consecutive
+    // positions and emits the low bits first to preserve the value-sum order.
+    for (uint block = 0; block < n; block += 2048) {
+        uint start = block + 8 * i;
+        uint2 keep = 0;
+        for (uint a = 0; a < 8; ++a) {
+            uint j = start + a;
+            uint s = j < n ? float_rank(scores[j]) & mask : 0u;
+            keep |= uint2(j < n && s > rank, j < n && s == rank) << a;
+        }
         uint2 sum;
-        uint2 dst = base + prefix256(keep, i, groups, sum);
-        if (keep.x) keys[dst.x] = j;
-        if (keep.y && dst.y < 2048) keys[dst.y] = j;
+        uint2 dst = base + prefix256(popcount(keep), i, groups, sum);
+        while (keep.x) {
+            keys[dst.x++] = start + ctz(keep.x);
+            keep.x &= keep.x - 1;
+        }
+        while (keep.y && dst.y < 2048) {
+            keys[dst.y++] = start + ctz(keep.y);
+            keep.y &= keep.y - 1;
+        }
         base += sum;
         if (base.x == 2048 - k && base.y >= 2048) return;
     }
 }
 
 // Multi-query attention: 16 query heads share one K/V head. No rotary encoding.
+// Preserve the reduction order across prefill, single-token and batched decode.
+template <typename T>
+inline T mqa_softmax(threadgroup T* logits, uint n, uint i, threadgroup T* tmp) {
+    T high = -INFINITY, sum = 0;
+    for (uint a = i; a < n; a += 256)
+        high = max(high, logits[a]);
+    high = max256(high, i, tmp);
+    for (uint a = i; a < n; a += 256) {
+        T u = exp(logits[a] - high);
+        logits[a] = u;
+        sum += u;
+    }
+    return total256(sum, i, tmp);
+}
+
+// A single query has only 16 heads. Spread its keys across the GPU instead:
+// one SIMD group scores one key against all heads, sharing each key load.
+kernel void decode_scores(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
+                          device const uint* chosen [[buffer(2)]], device float* scores [[buffer(3)]],
+                          constant uint& pos [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
+                          uint i [[thread_index_in_threadgroup]]) {
+    uint a = group * 8 + i / 32;
+    if (a >= min(pos + 1, 2048u)) return;
+    uint j = pos < 2048 ? a : chosen[a];
+    float accum[16] = {};
+    for (uint d = i % 32; d < 256; d += 32) {
+        float key = keys[j * 256 + d];
+        for (uint h = 0; h < 16; ++h)
+            accum[h] += queries[h * 256 + d] * key;
+    }
+    for (uint h = 0; h < 16; ++h) {
+        float score = simd_sum(accum[h]) * 0.0625f;
+        if (i % 32 == 0) scores[h * 2048 + a] = score;
+    }
+}
+
+// Stage the sparse offsets alongside the scores so the value loop can issue
+// independent loads without waiting for an index lookup in device memory.
+kernel void decode_values(device const float* scores [[buffer(0)]], device const float* values [[buffer(1)]],
+                          device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
+                          constant uint& pos [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
+                          uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float logits[2048], tmp[8];
+    threadgroup uint offsets[2048];
+    uint n = min(pos + 1, 2048u);
+    for (uint a = i; a < n; a += 256) {
+        logits[a] = scores[h * 2048 + a];
+        offsets[a] = (pos < 2048 ? a : chosen[a]) * 256;
+    }
+    float sum = mqa_softmax(logits, n, i, tmp);
+    float acc = 0;
+    #pragma clang loop unroll_count(32)
+    for (uint a = 0; a < n; ++a)
+        acc += logits[a] * values[offsets[a] + i];
+    result[h * 256 + i] = acc / sum;
+}
+
 // Prefill uses float2 to share each KV read across adjacent query heads.
 // Keep the scalar reduction order in each component, including the value sum.
 template <typename T>
@@ -305,16 +376,7 @@ inline void mqa_head(device const float* queries, device const float* keys,
         if (l == 0) logits[a] = score;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    T high = -INFINITY, sum = 0;
-    for (uint a = i; a < n; a += 256)
-        high = max(high, logits[a]);
-    high = max256(high, i, tmp);
-    for (uint a = i; a < n; a += 256) {
-        T u = exp(logits[a] - high);
-        logits[a] = u;
-        sum += u;
-    }
-    sum = total256(sum, i, tmp);
+    T sum = mqa_softmax(logits, n, i, tmp);
     T acc = 0;
     #pragma clang loop unroll_count(8)
     for (uint a = 0; a < n; a++) {

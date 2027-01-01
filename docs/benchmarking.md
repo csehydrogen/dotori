@@ -199,6 +199,102 @@ These medians come from three uninstrumented trials per build with the same M5 M
 
 The cold turns took 76.46, 76.51 and 76.53 seconds. The median fell by 1.0%, while the weighted score rose by 0.6%. Small differences in individual scenarios may reflect run-to-run variation. All 51 requests matched the reference outputs, tool arguments and token counts. All trials reached three simultaneous decodes and reused 51,424 tokens on the final long-session turn.
 
+### Single-request decode
+
+For a 4,096-token prompt, dense projections and multi-query attention accounted for 36.6% and 35.5% of sampled GPU time respectively. The previous attention kernel launched just 16 threadgroups per layer for one query. Each group scored up to 2,048 keys for one head.
+
+The new [attention kernels](../kernels/nano.metal) distribute keys across up to 256 threadgroups. Each SIMD group scores one key against all 16 heads. A second kernel stages sparse offsets, applies softmax and sums values in the original order. All layers reuse one 128 KiB score buffer. Sparse key selection now stops once the cutoff is unique and scans eight positions per thread. This preserves the order of selected keys, including ties.
+
+We collected Metal timestamps every eighth decode step, giving 16 samples over 127 steps at 4,096 input tokens. Each sample used separate encoders for serial operations and one encoder per concurrent group. These averages include profiling overhead. The attention row excludes the indexer and projections.
+
+| Mean GPU time per decoded token | Before | After |
+| --- | ---: | ---: |
+| Dense projections excluding vocabulary | 5.80 ms | 5.61 ms |
+| Multi-query attention | 5.63 ms | 0.40 ms |
+| Routed projections | 1.80 ms | 1.83 ms |
+| Vocabulary projection | 0.88 ms | 0.88 ms |
+| Sparse key selection | 0.14 ms | 0.13 ms |
+| **Total sampled time including gaps** | **15.86 ms** | **11.17 ms** |
+
+At 16,384 input tokens, sparse key selection fell from 0.45 to 0.35 ms per decoded token. Each of the four profiled workloads matched its original output trace.
+
+A separate experiment rotated 32 projection schedules across 13 blocks of 32 decode steps. Running the six DeltaProduct input projections concurrently saved a median 0.45 ms per step, including host overhead. Overlapping expert up or down projections cost 0.41 or 0.26 ms respectively. The [single-token path](../src/nano.cpp) only overlaps the DeltaProduct projections.
+
+Both suites report medians from three uninstrumented trials per build. We used the same M5 Max, IQ3_S weights, three slots and 32-token chunks with MTP disabled. `make bench-quick` reports decode rates per request and wall time for the entire workload, including prefill.
+
+| Requests × input → output | Before (tokens/s) | After (tokens/s) | Decode change | Wall time before | Wall time after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1 × 512 → 256 | 77.2 | 93.0 | +20.4% | 3.87 s | 3.31 s |
+| 1 × 2,048 → 128 | 57.9 | 89.4 | +54.3% | 4.56 s | 3.79 s |
+| 1 × 4,096 → 128 | 57.8 | 87.8 | +52.0% | 7.15 s | 6.39 s |
+| 3 × 512 → 128 | 51.9 | 51.7 | −0.4% | 4.12 s | 4.11 s |
+
+We also ran `make bench BENCH_ARGS="--repeat 3"`. The conversation, coding and long-session workloads contain ten serial requests. We divided their 866 decode tokens by their combined decode time in each trial. The first token of each request counts toward prefill. Scenario times include both phases. Percentage changes use unrounded measurements.
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Decode tokens/s across ten serial requests | 61.9 | 89.2 | +43.9% |
+| Decode time across ten serial requests | 13.98 s | 9.71 s | −30.5% |
+| Conversation | 7.42 s | 6.04 s | −18.5% |
+| Coding | 21.64 s | 19.36 s | −10.6% |
+| Long session | 91.08 s | 89.98 s | −1.2% |
+| Cold prefill (44,450 tokens) | 76.01 s | 75.65 s | −0.5% |
+| Last turn (51,468 tokens) | 0.88 s | 0.61 s | −29.9% |
+| Subagents | 5.91 s | 5.70 s | −3.7% |
+| Background | 17.10 s | 12.87 s | −24.7% |
+| **Weighted session score** | 166.05 | 186.57 | +12.4% |
+
+Decode throughput on the final long-session turn rose from 52.6 to 80.6 tokens/s. Its cached prefix covered 51,424 tokens in every trial. The initial prefill still took 75.65 seconds, limiting the reduction in total session time. With three concurrent requests, the quick benchmark changed by less than 1%. The subagent scenario finished 3.7% sooner, though its median per-request decode rate fell from 47.2 to 45.8 tokens/s.
+
+All 51 requests matched the reference outputs, tool arguments and token counts. Every trial reached three simultaneous decodes. Dense projections now account for about half the sampled GPU time at 4,096 input tokens.
+
+### Dense projections during decode
+
+A single target token at 4,096 input tokens uses 429 dense matrices, including the vocabulary projection. The original weights total 2.72 GB. We tested input widths, weight formats, row counts per SIMD group and loop unrolling against these matrices.
+
+The new [single-token kernels](../kernels/linear.metal) use fixed input widths. Each SIMD group computes two packed rows or one Q8, FP16, BF16 or FP32 row. The kernels issue independent loads across adjacent blocks while retaining the original accumulation order. The vocabulary projection keeps its four-row kernel.
+
+The [model graph](../src/nano.cpp) combines each layer's independent input projections into one dispatch. In routed layers, the router and latent projection already have their input before the mixer runs. Both join that dispatch. The shared expert waits for the updated residual stream. A separate experiment rotated schedules across 13 blocks of 32 decode steps. Grouping the recurrent inputs saved a median 0.21 ms per token, including host overhead.
+
+In this IQ3_S model the low 16 bits of every FP32 router weight were zero across all 28 routed layers. At startup Dotori checks each router matrix. It makes a BF16 copy only when the original FP32 values can be recovered exactly. This adds 84 MiB of storage and removes 84 MiB of weight reads per single-token step. It saved a median 0.16 ms per token in the scheduling experiment. Multi-token projections use the original weights.
+
+We replayed all 429 matrices with randomized inputs. All 1,403,936 outputs matched bit for bit. The isolated replay ran independent projections without the model's intervening operations. We repeated four runs 24 times, using the new path for the middle pair. Median GPU time rose from 5.61 to 5.66 ms. Median wall time fell from 6.03 to 5.98 ms.
+
+The full graph showed a larger improvement. With 4,096 input tokens, we profiled every eighth decode step as in the preceding section. The first row averages 16 sampled steps. The remaining rows use medians from steps without per-encoder timestamps.
+
+| Time per decode step | Before | After |
+| --- | ---: | ---: |
+| Dense projections excluding vocabulary | 5.61 ms | 5.06 ms |
+| All GPU work | 10.59 ms | 9.77 ms |
+| Host command encoding | 0.41 ms | 0.28 ms |
+| Whole forward pass | 11.14 ms | 10.25 ms |
+
+Both suites used three uninstrumented trials per build on the same M5 Max with IQ3_S weights, 32-token chunks, three slots and MTP disabled. The baseline includes the preceding single-request attention improvements.
+
+| Quick suite | Decode tokens/s before | Decode tokens/s after | Change | Wall time before | Wall time after |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 512 → 256 | 93.0 | 103.1 | +10.9% | 3.31 s | 3.04 s |
+| 2,048 → 128 | 89.4 | 97.9 | +9.5% | 3.79 s | 3.66 s |
+| 4,096 → 128 | 87.8 | 97.6 | +11.1% | 6.39 s | 6.24 s |
+| 3 × 512 → 128 | 51.7 | 51.9 | +0.4% | 4.11 s | 4.07 s |
+
+For `make bench BENCH_ARGS="--repeat 3"`, we used the same ten serial requests and 866 decode tokens as in the preceding section.
+
+| Metric | Before | After | Change |
+| --- | ---: | ---: | ---: |
+| Decode tokens/s across ten serial requests | 89.2 | 97.6 | +9.4% |
+| Decode time across ten serial requests | 9.71 s | 8.87 s | −8.6% |
+| Conversation | 6.04 s | 5.64 s | −6.6% |
+| Coding | 19.36 s | 19.03 s | −1.7% |
+| Long session | 89.98 s | 90.06 s | +0.1% |
+| Cold prefill (44,450 tokens) | 75.65 s | 75.77 s | +0.2% |
+| Last turn (51,468 tokens) | 0.61 s | 0.58 s | −5.8% |
+| Subagents | 5.70 s | 5.65 s | −0.8% |
+| Background | 12.87 s | 12.21 s | −5.2% |
+| **Weighted session score** | 186.57 | 191.49 | +2.6% |
+
+The last long-session turn reused 51,424 tokens in each trial. Decode throughput on that turn rose from 80.6 to 87.1 tokens/s. Prefill still dominated the long session, whose total time rose by 0.1%. All 51 requests matched the reference outputs, tool arguments and token counts. Every trial reached three simultaneous decodes.
+
 ## Reading results
 
 Each invocation saves a timestamped directory under `build/bench/`. It contains a summary, per-trial JSON and the server logs. Save runs you want to keep before `make clean`.
