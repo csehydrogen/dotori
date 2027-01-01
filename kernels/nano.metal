@@ -421,6 +421,12 @@ kernel void batched_mqa(device const float* queries [[buffer(0)]], device const 
     mqa_head(queries, keys, values, chosen, result, positions[t], tile, i, logits, tmp);
 }
 
+// Only native tool control tokens are forbidden. Literal marker text is ordinary BPE.
+kernel void mask_tool_tokens(device float* logits [[buffer(0)]], constant uint2& ids [[buffer(1)]]) {
+    logits[ids.x] = -INFINITY;
+    logits[ids.y] = -INFINITY;
+}
+
 // argmax in two passes. The FP32 logits stay on device in greedy mode.
 kernel void best_block(device const float* logits [[buffer(0)]], device uint* best [[buffer(1)]],
                        uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
@@ -457,10 +463,33 @@ kernel void best_token(device const float* logits [[buffer(0)]], device const ui
     if (!i) out[row] = winner == 0xffffffffu ? winner : winner % 262144;
 }
 
-// Gumbel-max samples the categorical distribution without copying the vocabulary
-// to the host. The RNG here is used for sampling only.
+// Reduce the 262144 unperturbed scores to 256 peaks before sampling in place.
+// Disabled tool tokens are already masked and must not influence the cutoff.
+kernel void sample_peaks(device const float* logits [[buffer(0)]], device float* peaks [[buffer(1)]],
+                         uint block [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float tmp[8];
+    float v = -INFINITY;
+    for (uint j = i; j < 1024; j += 256) {
+        float x = logits[block * 1024 + j];
+        if (isfinite(x)) v = max(v, x);
+    }
+    float peak = max256(v, i, tmp);
+    if (!i) peaks[block] = peak;
+}
+
+// Apply min-p to the temperature-scaled distribution before Gumbel-max.
+// The RNG here is used for sampling only.
 kernel void sample_logits(device float* logits [[buffer(0)]], constant uint2& cfg [[buffer(1)]],
-                          uint i [[thread_position_in_grid]]) {
+                          device const float* peaks [[buffer(2)]], constant float& offset [[buffer(3)]],
+                          uint i [[thread_position_in_grid]], uint lane [[thread_index_in_threadgroup]]) {
+    if (offset != -INFINITY) {
+        threadgroup float tmp[8];
+        float peak = max256(peaks[lane], lane, tmp);
+        if (logits[i] < peak + offset) {
+            logits[i] = -INFINITY;
+            return;
+        }
+    }
     uint x = cfg.x + i * 747796405u;
     x = ((x >> ((x >> 28u) + 4u)) ^ x) * 277803737u;
     x = (x >> 22u) ^ x;

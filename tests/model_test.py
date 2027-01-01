@@ -187,6 +187,85 @@ def cold_siblings(port):
         assert sorted(pool.map(sibling, [17, 23])) == [0, 256]
 
 
+def concurrent_compaction(port):
+    # Identical history, tool name and cache hint. Different catalog lengths
+    # identify which thread supplied the schemas without relying on generated text.
+    history = [{"role": "user", "content": "Check this value." + " pad" * 96},
+               {"type": "function_call", "name": "lookup", "arguments": "{}", "call_id": "c"},
+               {"type": "function_call_output", "call_id": "c", "output": "42"}]
+    summary = history + [{"role": "user", "content": "Summarize our progress."}]
+    # Neither a session ID nor a thread ID alone identifies the right checkpoint.
+    scopes = [dict(installation_id="local", session_id=s, thread_id=t, context_window_id="window")
+              for s, t in (("first", "a"), ("first", "b"), ("second", "a"))]
+    catalogs = [[dict(type="function", name="lookup", description=" description" * length)]
+                for length in (1, 65, 129)]
+
+    def run(messages, scope=None, kind="compaction", **options):
+        if scope:
+            metadata = json.dumps(dict(scope, request_kind=kind))
+            options["client_metadata"] = {"x-codex-turn-metadata": metadata}
+        # Exercise concurrent prefill without changing the decode batching checks.
+        body = response(messages, temperature=0, max_output_tokens=1, prompt_cache_key="shared", **options)
+        status, _, data = request(port, RESPONSES, body, timeout=300)
+        assert status == 200, data[:512]
+        result = json.loads(data)
+        assert result["tools"] == options.get("tools", []), result
+        usage = result["usage"]
+        return usage["input_tokens"], usage["input_tokens_details"]["cached_tokens"]
+
+    with ThreadPoolExecutor(max_workers=len(scopes)) as pool:
+        turns = [pool.submit(run, history, scope, "turn", tools=tools)
+                 for scope, tools in zip(scopes, catalogs)]
+        sizes = [future.result() for future in turns]
+        # Interleave compactions with omitted and explicitly empty catalogs.
+        summaries = [pool.submit(run, summary, scope, **options)
+                     for scope, options in zip(scopes, ({"tools": []}, {}, {"tools": []}))]
+        compacted = [future.result() for future in summaries]
+
+    assert all(b[0] - a[0] > DEFAULT_BATCH for a, b in zip(sizes, sizes[1:])), sizes
+    for (original, cold), (total, cached), tools in zip(sizes, compacted, catalogs):
+        assert cold == 0 and cached == (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (sizes, compacted)
+        # Explicitly disabling tools keeps the same prompt for other clients.
+        explicit, reused = run(summary, tools=tools, tool_choice="none")
+        assert explicit == total and reused >= cached, (total, cached, explicit, reused)
+
+    # A scope mismatch or a change before the checkpoint must never add a catalog.
+    bare, miss = run(summary, dict(scopes[0], context_window_id="other"))
+    assert miss == 0 and bare < compacted[0][0], (bare, miss, compacted)
+    assert run(summary)[0] == bare
+    for key in ("installation_id", "session_id", "thread_id"):
+        assert run(summary, {**scopes[0], key: "other"})[0] == bare, key
+    changed = [{"role": "user", "content": "Correction." + " pad" * 96}] + summary[1:]
+    total, cached = run(changed, scopes[0])
+    assert cached == 0 and total == run(changed)[0], (total, cached)
+
+    # A second thread can hit all saved KV while presenting its own catalog.
+    # An edit in the unsaved last batch must still prevent implicit replay.
+    other = dict(scopes[0], thread_id="duplicate")
+    assert run(history, other, "turn", tools=catalogs[0])[1] == compacted[0][1]
+    edited = [history[0], history[1], dict(history[2], output="43"), summary[-1]]
+    assert run(edited, other)[0] == run(edited)[0]
+    assert run(summary, other)[0] == compacted[0][0]
+    # Explicit replacement or removal supersedes any earlier definitions.
+    assert run(summary, other, tools=catalogs[1])[0] == compacted[1][0]
+    assert run(summary, other)[0] == compacted[1][0]
+    run(summary, other, "turn", tools=[])
+    assert run(summary, other)[0] == bare
+
+    # Single-call guidance precedes the catalog and must survive both forms of text-only replay.
+    original, cold = run(history, other, "turn", tools=catalogs[0], parallel_tool_calls=False)
+    total, cached = run(summary, other, parallel_tool_calls=False)
+    assert cold == 0 and cached == (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (original, cold, cached)
+    explicit, reused = run(summary, tools=catalogs[0], tool_choice="none", parallel_tool_calls=False)
+    assert explicit == total and reused >= cached, (total, cached, explicit, reused)
+    # A compaction may omit the flag too. Removing tools drops their guidance.
+    assert run(summary, other)[0] == total
+    original, _ = run(history, other, "turn", tools=[], parallel_tool_calls=False)
+    total, cached = run(summary, other, parallel_tool_calls=False)
+    assert total == bare and cached >= (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (total, cached)
+    print(f"Concurrent compaction (input, cached): {compacted}, no catalog: {bare}", flush=True)
+
+
 def aligned_prefix(port):
     # One uncached token beyond a 768-position checkpoint. Restoring 768
     # positions first would immediately trigger geometric growth to 1,280.
@@ -213,8 +292,21 @@ def exercise(port, draft):
 def context_limits(args):
     # Exercise the true generation boundary cheaply, including hidden output.
     with server(args, False, context=64) as port:
+        # A catalog would expand this 25-token summary to 45 tokens. Restore
+        # it only when the caller still has room for the requested output.
+        history = [dict(role="user", content="Hello.")]
+        summary = history + [dict(role="assistant", content="Hi."), dict(role="user", content="Summarize.")]
+        for kind, limit, expected in (("turn", 1, 37), ("compaction", 20, 25), ("compaction", 19, 45)):
+            scope = dict(installation_id="app", session_id="s", thread_id="t", context_window_id="w",
+                         request_kind=kind)
+            tools = [dict(type="function", name="lookup")] if kind == "turn" else []
+            body = response(history if tools else summary, tools=tools, max_output_tokens=limit, temperature=0,
+                            client_metadata={"x-codex-turn-metadata": json.dumps(scope)})
+            status, _, data = request(port, RESPONSES, body, timeout=300)
+            assert status == 200 and json.loads(data)["usage"]["input_tokens"] == expected, data[:512]
+
         prompt = "Count from 1 to 300. One integer per line."
-        status, _, data = request(port, RESPONSES, response(prompt), timeout=300)
+        status, _, data = request(port, RESPONSES, response(prompt, temperature=0), timeout=300)
         result = json.loads(data)
         assert status == 200 and result["status"] == "incomplete", result
         assert result["usage"]["total_tokens"] == 64, result
@@ -284,6 +376,7 @@ def run_model(args, draft):
             assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
             answers = exercise(port, draft)
             cold_siblings(port)
+            concurrent_compaction(port)
             aligned_prefix(port)
             cancel_prefill(port)
             # The short peer may finish before the disconnected sequence leaves its slot.

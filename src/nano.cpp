@@ -14,6 +14,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -98,10 +99,22 @@ struct Prefix {
     std::vector<int> key;
     std::unique_ptr<std::byte[]> state;
     size_t bytes;
+    std::optional<ToolScope> scope;
+    ToolSpan tools;
 
     bool matches(std::span<const int> prompt, bool draft) const {
+        // A scoped key also retains the final prompt batch for catalog validation.
         return speculate == draft && pos < prompt.size() &&
-               std::equal(key.begin(), key.end(), prompt.begin());
+               std::equal(key.begin(), key.begin() + pos + unsigned(draft), prompt.begin());
+    }
+
+    bool extends_history(std::span<const int> prompt, size_t insertion) const {
+        // Compare the entire preceding request, including the tail beyond the KV
+        // checkpoint. The only missing tokens may be its native tool catalog.
+        return tools.begin == insertion && tools.end > insertion &&
+               prompt.size() >= key.size() - (tools.end - insertion) &&
+               std::equal(key.begin(), key.begin() + insertion, prompt.begin()) &&
+               std::equal(key.begin() + tools.end, key.end(), prompt.begin() + insertion);
     }
 };
 struct LayerState {
@@ -121,13 +134,19 @@ struct State {
 struct Sequence {
     Clock::time_point begin = Clock::now(), first;
     std::vector<int> prompt;
+    std::optional<ToolScope> scope;
+    ToolSpan tools;
+    bool compaction = false;
     State* state = nullptr;
-    float temperature;
+    float temperature, min_p_offset;
     U pos = 0, remaining, last = 0, accepted = 0, tested = 0;
     U batched_steps = 0, peak_batch = 1;
     int current = -1, previous = -1;
     bool speculate;
+    bool tools_enabled;
     Stats stats;
+
+    bool has_catalog() const { return scope && tools.end > tools.begin; }
 
     std::mutex mutex;
     std::condition_variable changed;
@@ -488,11 +507,22 @@ struct Nano::Impl {
     }
     void project(const Weights& w, Buffer h, U n, Batch batch) {
         linear(w.matrix("output", D, vocab), h, logits, n);
-        for (U i = 0; i < batch.size(); ++i) {
-            float temperature = batch[i]->temperature;
-            if (temperature > 0)
+        for (U i = 0; i < n; ++i) {
+            // Both verification rows belong to one sequence. Ordinary decode
+            // batches may mix tool-enabled requests and text-only summaries.
+            const auto& seq = *batch[batch.size() == 1 ? 0 : i];
+            auto row = rows(logits, i, 1, vocab);
+            if (!seq.tools_enabled)
+                gpu.launch("mask_tool_tokens", {1}, 1,
+                           {row, Arg(tokenizer.tool_marker_id(ToolMarker::call),
+                                     tokenizer.tool_marker_id(ToolMarker::arguments))});
+            if (seq.temperature > 0) {
+                // Reuse the argmax scratch space until selection begins.
+                if (std::isfinite(seq.min_p_offset)) gpu.launch("sample_peaks", {256}, 256, {row, blocks});
                 map("sample_logits", vocab,
-                    {rows(logits, i, 1, vocab), Arg(rng(), std::bit_cast<U>(temperature))});
+                    {row, Arg(rng(), std::bit_cast<U>(seq.temperature)), blocks,
+                     Arg(std::bit_cast<U>(seq.min_p_offset))});
+            }
         }
         gpu.launch("best_block", {n * 1024}, 256, {logits, blocks});
         gpu.launch("best_token", {n}, 256, {logits, blocks, winners});
@@ -569,7 +599,7 @@ struct Nano::Impl {
         moe(w, n);
         map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
         norm(rows(draft_hidden, n - 1, 1), w.floats("nextn.shared_head_norm.weight", D), normed, 1);
-        project(aux, normed, 1, {});
+        project(aux, normed, 1, std::array{&seq});
         gpu.finish();
     }
     void reject(State& state) {
@@ -609,6 +639,43 @@ struct Nano::Impl {
         return prefix.pos;
     }
 
+    // Only the Metal worker reads or changes bindings. The catalog lives in
+    // the key itself, so evicting a checkpoint also evicts its definitions.
+    void clear_catalog(const ToolScope& scope, const Sequence* replay = nullptr) {
+        auto clear = [&](Prefix& p) {
+            if (p.scope != scope) return;
+            if (replay && p.speculate == replay->speculate && p.key == replay->prompt) return;
+            p.scope.reset();
+        };
+        for (auto& slot : states)
+            if (slot.resident) clear(*slot.resident);
+        for (auto& p : prefixes) clear(p);
+    }
+
+    // Return true if this window already owns a matching checkpoint.
+    bool prepare_catalog(Sequence& seq) {
+        if (!seq.scope) return false;
+        const Prefix* source = nullptr;
+        auto visit = [&](const Prefix& p) {
+            if (p.scope != seq.scope || p.speculate != seq.speculate) return;
+            if (seq.compaction ? p.extends_history(seq.prompt, seq.tools.begin) : p.key == seq.prompt)
+                source = &p;
+        };
+        if (seq.state->resident) visit(*seq.state->resident);
+        for (auto& p : prefixes) visit(p);
+        if (!source || !seq.compaction) return source != nullptr;
+
+        const auto [start, end] = source->tools;
+        const auto size = seq.prompt.size() + (end - start);
+        // Never let an implicit catalog take space away from the user's output.
+        if (size + seq.remaining > opt.context) return false;
+        seq.prompt.insert(seq.prompt.begin() + start, source->key.begin() + start, source->key.begin() + end);
+        seq.tools = source->tools;
+        // restore_prefix still checks the complete token key and draft mode.
+        // The request's generation permissions are never changed here.
+        return true;
+    }
+
     U restore_prefix(Sequence& seq) {
         auto& slot = *seq.state;
         if (slot.resident) {
@@ -629,9 +696,14 @@ struct Nano::Impl {
         return load_prefix(slot, *best, best->pos);
     }
 
-    void save_prefix(State& slot, std::span<const int> prompt, U pos, bool speculate) {
+    void save_prefix(const Sequence& seq) {
+        auto& slot = *seq.state;
+        const auto pos = seq.pos;
+        const bool speculate = seq.speculate;
+        const bool scoped = seq.has_catalog();
+        const std::span<const int> prompt = seq.prompt;
         // Draft row pos-1 already consumed token pos. Include it in the exact match.
-        auto key = prompt.first(pos + unsigned(speculate));
+        auto key = scoped ? prompt : prompt.first(pos + unsigned(speculate));
         // Later prefill and decode only append KV rows. Leave large KV in place
         // and checkpoint the recurrent layers, which are overwritten every step.
         const size_t total = key.size_bytes() + state_bytes(slot, pos, speculate);
@@ -648,7 +720,10 @@ struct Nano::Impl {
             std::memcpy(dst, gpu.host(b.slice(0, bytes)), bytes);
             dst += bytes;
         });
-        Prefix prefix{pos, speculate, {key.begin(), key.end()}, std::move(state), bytes + key.size_bytes()};
+        Prefix prefix{pos, speculate, {key.begin(), key.end()}, std::move(state), bytes + key.size_bytes(),
+                      scoped ? seq.scope : std::nullopt, seq.tools};
+        // Keep one active association per window, without dropping reusable KV.
+        if (scoped) clear_catalog(*seq.scope);
         if (resident) {
             slot.resident = std::move(prefix);
         } else {
@@ -672,21 +747,27 @@ struct Nano::Impl {
     // Wait for an older prompt's imminent checkpoint instead of computing a
     // cold prefix twice. Only older requests can be dependencies.
     bool shares_prefill(const Sequence& older, const Sequence& next) const {
-        if (!opt.cache || older.speculate != next.speculate) return false;
+        if (!opt.cache || next.compaction || older.speculate != next.speculate) return false;
         const auto pos = (older.prompt.size() - 1) / opt.batch * opt.batch;
         if (!pos || older.pos >= pos || next.prompt.size() <= pos) return false;
         auto key = std::span(older.prompt).first(pos + unsigned(older.speculate));
-        if (key.size_bytes() + state_bytes(*older.state, U(pos), older.speculate) > opt.prefix_budget)
+        const auto key_bytes = older.has_catalog() ? older.prompt.size() * sizeof(int) : key.size_bytes();
+        if (key_bytes + state_bytes(*older.state, U(pos), older.speculate) > opt.prefix_budget)
             return false;
         return std::equal(key.begin(), key.end(), next.prompt.begin());
     }
 
     void prefill(Sequence& s) {
-        const std::span<const int> prompt = s.prompt;
         if (s.pos == 0) {
+            const bool bound = prepare_catalog(s);
             s.pos = restore_prefix(s);
             s.stats.cached_tokens = int(s.pos);
+            // An identical prompt can hit another thread's KV and go straight
+            // to the final batch. Record this window's own association too.
+            if (s.pos && !bound && s.has_catalog() && s.pos + opt.batch >= s.prompt.size())
+                save_prefix(s);
         }
+        const std::span<const int> prompt = s.prompt;
         const U n = std::min(opt.batch, U(prompt.size()) - s.pos);
         const bool final = s.pos + n == prompt.size();
         reserve_kv(s, s.pos + n);
@@ -701,8 +782,7 @@ struct Nano::Impl {
             emit(s, winner());
         } else {
             // Replay the final batch for fresh logits and the same batch shapes as a cold run.
-            if (opt.cache && prompt.size() - s.pos <= opt.batch)
-                save_prefix(*s.state, prompt, s.pos, s.speculate);
+            if (opt.cache && prompt.size() - s.pos <= opt.batch) save_prefix(s);
             s.send(-1);
         }
     }
@@ -796,6 +876,15 @@ struct Nano::Impl {
                 changed.wait(lock, [&] { return shutdown || !active.empty() || !pending.empty(); });
                 if (shutdown) return;
                 while (!pending.empty() && !free.empty()) {
+                    // Revoke old bindings before this turn can wait for shared
+                    // prefill. A later compaction can bypass that wait.
+                    const auto& next = *pending.front();
+                    if (next.scope && !next.compaction) {
+                        clear_catalog(*next.scope, &next);
+                        // Older prefills may still save KV, but cannot rebind it.
+                        for (auto& older : active)
+                            if (older->scope == next.scope) older->scope.reset();
+                    }
                     active.push_back(std::move(pending.front()));
                     pending.pop_front();
                     active.back()->state = free.back();
@@ -861,13 +950,19 @@ struct Nano::Impl {
 
     Stats generate(const Request& r, const Sink& sink) {
         auto s = std::make_shared<Sequence>();
-        s->prompt = tokenizer.chat(r);
+        s->prompt = tokenizer.chat(r, &s->tools);
+        if (opt.cache) s->scope = r.tool_scope;
+        s->compaction = r.compaction && r.tools_json.empty();
         if (s->prompt.empty() || s->prompt.size() >= opt.context)
             throw ContextWindowExceeded("prompt exceeds context");
         if (r.max_tokens <= 0 || U(r.max_tokens) > max_output_tokens ||
-            !(r.temperature >= 0 && r.temperature <= 2))
+            !(r.temperature >= 0 && r.temperature <= 2) || !(r.min_p >= 0 && r.min_p <= 1))
             throw std::invalid_argument("invalid sampling parameters");
         s->temperature = r.temperature;
+        // p(token) >= min_p * p(best) in logit space, without a softmax.
+        s->min_p_offset = r.min_p > 0 ? float(r.temperature * std::log(r.min_p))
+                                      : -std::numeric_limits<float>::infinity();
+        s->tools_enabled = !r.tools_json.empty() && !r.disable_tools && !r.compaction;
         s->remaining = std::min(U(r.max_tokens), opt.context - U(s->prompt.size()));
         s->speculate = draft && r.temperature == 0 && s->remaining >= 3;
         {

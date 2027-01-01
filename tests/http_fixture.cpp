@@ -47,7 +47,20 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
     if (prompt == "options") {
         sink(request.messages.front().role + ":" + request.messages.front().content + " " +
              request.reasoning_effort + " " + std::to_string(request.temperature) + " " +
-             std::to_string(request.max_tokens));
+             std::to_string(request.min_p) + " " + std::to_string(request.max_tokens));
+        return {3, 1, true};
+    }
+    if (prompt == "preceding-role") {
+        const auto n = request.messages.size();
+        sink(n > 1 ? request.messages[n - 2].role : "none");
+        return {3, 1, true};
+    }
+    if (prompt == "scope") {
+        std::string text = request.disable_tools ? "disabled" : "auto";
+        if (request.compaction) text += " compact";
+        if (const auto& s = request.tool_scope)
+            text += " " + s->installation + "/" + s->session + "/" + s->thread + "/" + s->window;
+        sink(text);
         return {3, 1, true};
     }
     if (request.messages.back().role == "tool") {

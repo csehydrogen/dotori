@@ -60,7 +60,8 @@ struct Tokenizer::Impl {
             throw std::runtime_error("expected the NemoChonk tekken-num3 tokenizer");
         auto tokens = model.strings("tokenizer.ggml.tokens");
         auto types = model.integers("tokenizer.ggml.token_type");
-        if (tokens.size() != types.size() || tokens.size() > INT32_MAX)
+        if (tokens.size() != types.size() || tokens.size() > INT32_MAX ||
+            tokens.size() != static_cast<size_t>(model.integer("nemochonk.vocab_size")))
             throw std::runtime_error("invalid Tekken vocabulary length");
         pieces.reserve(tokens.size());
         ranks.reserve(tokens.size());
@@ -175,22 +176,26 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
     return ids;
 }
 
-std::vector<int> Tokenizer::chat(const Request& request) const {
+std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const {
+    if (tools) *tools = {};
     const auto& messages = request.messages;
     const auto& effort = request.reasoning_effort;
     if (effort != "low" && effort != "high" && effort != "max")
         throw std::invalid_argument("reasoning_effort must be low, high or max");
     std::vector<int> ids{impl_->bos};
     auto control = [&](std::string_view name) { ids.push_back(impl_->controls.at(name)); };
+    auto system_message = [&](std::string_view text) {
+        control("[SYSTEM_PROMPT]");
+        impl_->append(text, ids);
+        control("[/SYSTEM_PROMPT]");
+    };
     bool first_user = true;
     std::vector<std::string_view> call_ids;
     // Insert controls separately so literal strings like "[/INST]" stay plain text.
     for (size_t i = 0; i < messages.size();) {
         const auto& role = messages[i].role;
         if (role == "system") {
-            control("[SYSTEM_PROMPT]");
-            impl_->append(messages[i++].content, ids);
-            control("[/SYSTEM_PROMPT]");
+            system_message(messages[i++].content);
             continue;
         }
         if (role == "tool") {
@@ -217,11 +222,17 @@ std::vector<int> Tokenizer::chat(const Request& request) const {
         if (role != "user" && role != "assistant")
             throw std::invalid_argument("unsupported message role: " + role);
         if (role == "user" && first_user) {
+            const auto start = ids.size();
             if (!request.tools_json.empty()) {
+                // Recover the single-call limit with the catalog. A cache miss
+                // must leave the original tool-free prompt unchanged.
+                if (!request.parallel_tool_calls)
+                    system_message("Make at most one function call on this turn.");
                 control("[AVAILABLE_TOOLS]");
                 impl_->append(request.tools_json, ids);
                 control("[/AVAILABLE_TOOLS]");
             }
+            if (tools) *tools = {start, ids.size()};
             control("[MODEL_SETTINGS]");
             impl_->append("{\"reasoning_effort\": \"" + effort + "\"}", ids);
             control("[/MODEL_SETTINGS]");
@@ -269,5 +280,9 @@ std::optional<ToolMarker> Tokenizer::tool_marker(int token) const {
     if (token == impl_->tool_call) return ToolMarker::call;
     if (token == impl_->arguments) return ToolMarker::arguments;
     return std::nullopt;
+}
+
+int Tokenizer::tool_marker_id(ToolMarker marker) const {
+    return marker == ToolMarker::call ? impl_->tool_call : impl_->arguments;
 }
 } // namespace dotori

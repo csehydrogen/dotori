@@ -71,8 +71,8 @@ Chat parse_chat(const std::string& body) {
         require(depth <= 10, "JSON is nested too deeply.");
         return true;
     });
-    check_fields(j, {"model", "messages", "max_tokens", "max_completion_tokens", "temperature",
-                     "reasoning_effort", "stream", "stream_options"});
+    check_fields(j, {"model", "messages", "max_tokens", "max_completion_tokens", "temperature", "min_p",
+                     "top_p", "reasoning_effort", "stream", "stream_options"});
     require(j.contains("model") && j["model"] == model, "Expected model 'dotori'.");
     require(j.contains("messages") && j["messages"].is_array() && !j["messages"].empty(),
             "Expected a nonempty messages array.");
@@ -97,11 +97,7 @@ Chat parse_chat(const std::string& body) {
                 "Token limit must be an integer from 1 to 262144.");
         request.max_tokens = limit.get<int>();
     }
-    if (j.contains("temperature")) {
-        const auto& t = j["temperature"];
-        require(t.is_number() && t >= 0 && t <= 2, "Temperature must be between 0 and 2.");
-        request.temperature = t.get<float>();
-    }
+    parse_sampling(j, request);
     if (j.contains("reasoning_effort")) {
         const auto& effort = j["reasoning_effort"];
         require(effort == "low" || effort == "high" || effort == "max",

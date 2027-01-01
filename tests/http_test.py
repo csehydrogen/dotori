@@ -127,6 +127,7 @@ class HttpTest(Fixture):
         self.assertEqual(model["context_window"], 8192)
         self.assertEqual(model["max_context_window"], 8192)
         self.assertNotIn("effective_context_window_percent", model)
+        self.assertEqual(model["truncation_policy"], {"mode": "tokens", "limit": 10000})
         self.assertEqual(model["input_modalities"], ["text"])
         self.assertIs(model["supports_search_tool"], True)
         self.assertNotIn("base_instructions", model)
@@ -145,14 +146,16 @@ class HttpTest(Fixture):
         self.assertEqual(result["usage"], {"prompt_tokens": 3, "completion_tokens": n,
                                             "total_tokens": 3 + n})
         self.assertEqual(self.call(chat("options"))["choices"][0]["message"]["content"],
-                         "user:options low 0.000000 262144")
+                         "user:options low 1.000000 0.005000 262144")
         reasoning = self.call(chat("reasoning"))["usage"]
         self.assertEqual(reasoning["prompt_tokens_details"]["cached_tokens"], 2)
         self.assertEqual(reasoning["completion_tokens_details"]["reasoning_tokens"], 4)
         self.assertEqual(reasoning["total_tokens"], 8)
-        body = chat("options", max_completion_tokens=10, reasoning_effort="max", temperature=0.5)
+        body = chat("options", max_completion_tokens=10, reasoning_effort="max",
+                    temperature=0.5, min_p=0, top_p=1)
         body["messages"].insert(0, {"role": "system", "content": "A"})
-        self.assertEqual(self.call(body)["choices"][0]["message"]["content"], "system:A max 0.500000 10")
+        self.assertEqual(self.call(body)["choices"][0]["message"]["content"],
+                         "system:A max 0.500000 0.000000 10")
         limited = self.call(chat(max_tokens=3))
         self.assertEqual(limited["choices"][0]["finish_reason"], "length")
         self.assertEqual(limited["choices"][0]["message"]["content"], "도")
@@ -174,13 +177,14 @@ class HttpTest(Fixture):
         self.assertEqual(limited[-2]["choices"][0]["delta"]["content"], "\ufffd")
 
     def test_output_limits(self):
+        expected = "user:options low 1.000000 0.005000 262144"
         for key in ("max_tokens", "max_completion_tokens"):
             with self.subTest(key=key):
                 result = self.call(chat("options", **{key: 262144}))
-                self.assertEqual(result["choices"][0]["message"]["content"], "user:options low 0.000000 262144")
+                self.assertEqual(result["choices"][0]["message"]["content"], expected)
                 self.call(chat(**{key: 262145}), 400)
         result = self.call(response("options", max_output_tokens=262144), path=RESPONSES)
-        self.assertEqual(result["output"][0]["content"][0]["text"], "user:options low 0.000000 262144")
+        self.assertEqual(result["output"][0]["content"][0]["text"], expected)
         over_limit = self.call(response(max_output_tokens=262145), 400, path=RESPONSES)
         self.assertIsNone(over_limit["error"]["code"])
 
@@ -212,10 +216,25 @@ class HttpTest(Fixture):
         self.assertNotIn("Private", str(self.call(chat("fail"), 500)))
         self.assertEqual(self.stream(prompt="fail")[-1]["error"]["type"], "server_error")
 
+    def test_sampling(self):
+        for path, body in ((CHAT, chat), (RESPONSES, response)):
+            for key, invalid in (("min_p", [-0.01, 1.01, True, "0.1"]), ("top_p", [0.99, True, "1"])):
+                for value in invalid:
+                    with self.subTest(path=path, key=key, value=value):
+                        error = self.call(body(**{key: value}), 400, path)["error"]
+                        self.assertIn(key, error["message"])
+        for temperature, min_p in ((0, 1), (2, 0)):
+            options = {"temperature": temperature, "min_p": min_p, "top_p": 1.0}
+            events = self.events(response(**options))
+            for event in (events[0], events[-1]):
+                for key, value in options.items():
+                    self.assertEqual(event["response"][key], value)
+
     def test_responses(self):
         result = self.call(response(), path=RESPONSES)
         self.assertEqual((result["object"], result["model"], result["status"]),
                          ("response", "dotori", "completed"))
+        self.assertEqual((result["temperature"], result["min_p"], result["top_p"]), (1, 0.005, 1))
         item, = result["output"]
         self.assertEqual((item["type"], item["role"], item["status"]), ("message", "assistant", "completed"))
         self.assertEqual(item["content"][0]["text"], TEXT)
@@ -224,14 +243,15 @@ class HttpTest(Fixture):
         self.assertEqual(result["usage"]["output_tokens"], n)
         self.assertEqual(result["usage"]["total_tokens"], n + 3)
         body = response("options", instructions="A", max_output_tokens=10,
-                        reasoning={"effort": "high"}, temperature=0.5)
+                        reasoning={"effort": "high"}, temperature=0.5, min_p=0.02)
         output = self.call(body, path=RESPONSES)["output"][0]
-        self.assertEqual(output["content"][0]["text"], "system:A high 0.500000 10")
+        self.assertEqual(output["content"][0]["text"], "system:A high 0.500000 0.020000 10")
         # The desktop client sends a summary preference even with the local model catalog.
         for level, expected in (("none", "low"), ("medium", "low"), ("xhigh", "max")):
             body = response("options", reasoning={"effort": level, "summary": "detailed"})
             result = self.events(body)[-1]["response"]
-            self.assertEqual(result["output"][0]["content"][0]["text"], f"user:options {expected} 0.000000 262144")
+            self.assertEqual(result["output"][0]["content"][0]["text"],
+                             f"user:options {expected} 1.000000 0.005000 262144")
         limited = self.call(response("reasoning"), path=RESPONSES)
         self.assertEqual(limited["status"], "incomplete")
         self.assertEqual(limited["incomplete_details"]["reason"], "max_output_tokens")
@@ -298,6 +318,51 @@ class HttpTest(Fixture):
                         response(tools=[{**cached, "filters": {}}])):
             self.call(invalid, 400, RESPONSES)
 
+    def test_codex_compaction_scope(self):
+        turn = dict(installation_id="app", session_id="root", thread_id="child",
+                    context_window_id="window", request_kind="compaction")
+        key = "x-codex-turn-metadata"
+        metadata = {key: json.dumps(turn), "x-codex-installation-id": "app",
+                    "session_id": "root", "thread_id": "child"}
+
+        def scope(meta, **options):
+            body = response("scope", client_metadata=meta, prompt_cache_key="shared", **options)
+            message, = self.call(body, path=RESPONSES)["output"]
+            return message["content"][0]["text"]
+
+        ordinary = {**metadata, key: json.dumps({**turn, "request_kind": "turn"})}
+        self.assertEqual(scope(ordinary, tools=[LOOKUP]), "auto app/root/child/window")
+        for options in ({}, {"tools": []}, {"tools": [], "tool_choice": "none"}):
+            self.assertEqual(scope(metadata, **options), "disabled compact app/root/child/window")
+        # Explicit tools take precedence. Neither a compaction nor tool_choice=none grants calls.
+        for options in ({"client_metadata": metadata}, {"tool_choice": "none"}):
+            instructions = [{"role": "developer", "content": "Only instructions"}]
+            self.call(response(instructions, tools=[LOOKUP], **options), 400, RESPONSES)
+            self.call(response(instructions, tools=[], **options), path=RESPONSES)
+            specs = self.call(response("specs", tools=[LOOKUP], **options), path=RESPONSES)
+            catalog = json.loads(specs["output"][0]["content"][0]["text"])
+            self.assertEqual(catalog[0]["function"]["name"], "lookup")
+            denied = self.call(response("call:one", tools=[LOOKUP], **options), path=RESPONSES)
+            self.assertEqual(denied["incomplete_details"]["reason"], "invalid_tool_call")
+            self.assertEqual(denied["output"], [])
+        self.assertEqual(scope(metadata, tools=[LOOKUP]), "disabled app/root/child/window")
+        self.assertEqual(scope({}, tools=[LOOKUP], tool_choice="none"), "disabled")
+        for choice in ("required", {"type": "function", "name": "lookup"}):
+            self.call(response(tools=[LOOKUP], client_metadata=metadata, tool_choice=choice), 400, RESPONSES)
+
+        # Incomplete, malformed or conflicting hints must never trigger catalog recovery.
+        bad = [{}, {key: turn}, {key: "{"}, {key: " " * 16384 + json.dumps(turn)},
+               {key: "[" * 100 + "]" * 100}, {key: json.dumps({**turn, "request_kind": "summary"})}]
+        for field in turn:
+            bad.append({key: json.dumps({k: v for k, v in turn.items() if k != field})})
+        for field in ("session_id", "thread_id", "x-codex-installation-id", "context_window_id"):
+            bad.append({**metadata, field: "wrong"})
+        for value in ("", " ", "x" * 129, None, 1):
+            bad.append({key: json.dumps({**turn, "context_window_id": value})})
+        for meta in bad:
+            with self.subTest(metadata=repr(meta)[:150]):
+                self.assertEqual(scope(meta), "auto")
+
     def test_client_tool_search(self):
         history = [{"role": "user", "content": "call:search"}]
         body = response(history, tools=[SEARCH])
@@ -358,6 +423,23 @@ class HttpTest(Fixture):
 
         def replay(prompt, **options):
             return response(history + [{"role": "user", "content": prompt}], **options)
+
+        # A text-only follow-up gets a reminder to answer directly. Leave live
+        # tool turns and ordinary conversations unchanged.
+        for body, role in ((replay("preceding-role", tools=[]), "system"),
+                           (replay("preceding-role", tools=[SEARCH], tool_choice="none"), "system"),
+                           (replay("preceding-role", tools=[SEARCH]), "tool"),
+                           (response(history + [{"role": "user", "content": "Extra context"},
+                                                {"role": "user", "content": "preceding-role"}]), "user"),
+                           (response("preceding-role"), "none")):
+            message, = self.call(body, path=RESPONSES)["output"]
+            self.assertEqual(message["content"][0]["text"], role)
+
+        # Preserve the same ordered catalog including loaded schemas when search is declared.
+        def catalog(**options):
+            result = self.call(replay("specs", tools=[SEARCH], **options), path=RESPONSES)
+            return json.loads(result["output"][0]["content"][0]["text"])
+        self.assertEqual(catalog(tool_choice="none"), catalog())
 
         ordinary = {"type": "function", "name": "tool_search"}
         for options in ({}, {"tools": []}, {"tools": [ordinary]}, {"tools": [SEARCH], "tool_choice": "none"}):

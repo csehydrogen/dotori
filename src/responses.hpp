@@ -9,7 +9,7 @@
 namespace dotori {
 struct ResponseRequest {
     Request request;
-    bool stream = false, parallel = true;
+    bool stream = false;
     // The model has a flat tool list. Keep wire names for Responses output and authorization.
     struct Tool {
         std::string ns, name;
@@ -20,6 +20,7 @@ struct ResponseRequest {
     nlohmann::json echo = nlohmann::json::object();
 };
 
+void parse_sampling(const nlohmann::json& body, Request& request);
 ResponseRequest parse_response_request(const std::string& body);
 bool valid_arguments(const std::string& arguments);
 
