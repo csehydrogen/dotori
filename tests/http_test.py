@@ -346,6 +346,37 @@ class HttpTest(Fixture):
         conflict = history[:-1] + [search_output(search, [replacement])]
         self.call(response(conflict, tools=[SEARCH]), 400, RESPONSES)
 
+    def test_tool_search_history_without_active_search(self):
+        history = [{"role": "user", "content": "call:search"}]
+        search, = self.call(response(history, tools=[SEARCH]), path=RESPONSES)["output"]
+        history.extend([search, search_output(search, [LOOKUP, AGENTS])])
+        # Codex replays past searches when it asks for a summary with no tools.
+        message, = self.call(response(history, tools=[]), path=RESPONSES)["output"]
+        lines = message["content"][0]["text"].splitlines()
+        self.assertIn(search["call_id"] + ':tool_search:{"query":"lookup"}', lines)
+        self.assertIn(search["call_id"] + ':{"loaded_tools":["lookup","multi_agent_v1.spawn_agent"]}', lines)
+
+        def replay(prompt, **options):
+            return response(history + [{"role": "user", "content": prompt}], **options)
+
+        ordinary = {"type": "function", "name": "tool_search"}
+        for options in ({}, {"tools": []}, {"tools": [ordinary]}, {"tools": [SEARCH], "tool_choice": "none"}):
+            with self.subTest(options=options):
+                result = self.events(replay("Summarize this session.", **options))[-1]["response"]
+                self.assertEqual(result["output"][0]["type"], "message")
+                denied = self.events(replay("call:one", **options), "incomplete")[-1]["response"]
+                self.assertEqual(denied["incomplete_details"]["reason"], "invalid_tool_call")
+                self.assertEqual(denied["output"], [])
+
+        # Only current declarations can satisfy tool_choice or supply schemas.
+        self.call(replay("call:one", tools=[], tool_choice="required"), 400, RESPONSES)
+        self.call(replay("call:one", tools=[ordinary], tool_choice={"type": "function", "name": "lookup"}),
+                  400, RESPONSES)
+        current = {**LOOKUP, "parameters": {"type": "object"}}
+        message, = self.call(replay("specs", tools=[current]), path=RESPONSES)["output"]
+        spec, = json.loads(message["content"][0]["text"])
+        self.assertEqual(spec["function"]["parameters"], current["parameters"])
+
     def test_tool_search_validation(self):
         history = [{"role": "user", "content": "call:search"}]
         search, = self.call(response(history, tools=[SEARCH]), path=RESPONSES)["output"]
@@ -364,7 +395,8 @@ class HttpTest(Fixture):
                 replay = history + invalid + [{"role": "user", "content": "call:one"}]
                 self.call(response(replay, tools=[SEARCH]), 400, RESPONSES)
         self.call(response(history, tools=[{**SEARCH, "execution": "server"}]), 400, RESPONSES)
-        self.call(response(history + [search, output], tools=[]), 400, RESPONSES)
+        for tools in ({}, [SEARCH], [{**LOOKUP, "parameters": []}]):
+            self.call(response(history + [search, search_output(search, tools)], tools=[]), 400, RESPONSES)
         self.call(response(history, tools=[SEARCH, function]), 400, RESPONSES)
 
     def test_responses_tools(self):
