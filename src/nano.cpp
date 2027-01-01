@@ -182,7 +182,7 @@ struct Nano::Impl {
     size_t prefix_bytes = 0;
     Buffer tokens, streams, normed, shortcut, update, q, k, v, gate, alpha, beta, conv, attn;
     Buffer shared, wide, latent, router, id, probs, up, down, merged, grouped;
-    Buffer index_q, index_gate, index_norm, index_scores, selected;
+    Buffer index_q, index_gate, index_norm, index_scores, selected, decode_scores;
     U index_stride = 0;
     Buffer logits, blocks, winners, draft_hidden;
     std::mt19937 rng{std::random_device{}()};
@@ -242,6 +242,7 @@ struct Nano::Impl {
         index_gate = floats(b * 4);
         index_norm = floats(b * D);
         selected = floats(b * 2048);
+        decode_scores = floats(16 * 2048);
         logits = floats(vocab * outputs);
         blocks = floats(1024 * outputs);
         winners = floats(outputs);
@@ -349,7 +350,7 @@ struct Nano::Impl {
         }
     }
     void gdp(const Weights& w, Batch batch, U layer, U n, bool checkpoint) {
-        gpu.parallel(n >= 8, [&] {
+        gpu.parallel(n == 1 || n >= 8, [&] {
             linear(w.matrix("attn_q", D, 3072), normed, q, n);
             linear(w.matrix("attn_k", D, 9216), normed, k, n);
             linear(w.matrix("attn_v", D, 4608), normed, v, n);
@@ -410,9 +411,15 @@ struct Nano::Impl {
             // Draft prediction uses hidden rows immediately preceding the target position.
             const U pos = batch.front()->pos - (layer == layers ? n : 0);
             prepare_attention(w, first, pos, 0, n, q);
-            const bool paired = n >= 8;
-            gpu.launch(paired ? "prefill_mqa" : "causal_mqa", {paired ? 8u : 16u, n}, 256,
-                       {q, first.k, first.v, selected, attn, pos});
+            if (n == 1) {
+                gpu.launch("decode_scores", {div_up(std::min(pos + 1, 2048u), 8)}, 256,
+                           {q, first.k, selected, decode_scores, pos});
+                gpu.launch("decode_values", {16}, 256, {decode_scores, first.v, selected, attn, pos});
+            } else {
+                const bool paired = n >= 8;
+                gpu.launch(paired ? "prefill_mqa" : "causal_mqa", {paired ? 8u : 16u, n}, 256,
+                           {q, first.k, first.v, selected, attn, pos});
+            }
         } else {
             // Decode queries share a projection, but each sequence has its own KV buffers.
             linear(w.matrix("attn_q", D, 4096), normed, q, n);
