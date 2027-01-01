@@ -30,7 +30,7 @@ namespace {
 using U = uint32_t;
 using Clock = std::chrono::steady_clock;
 constexpr U max_slots = 3;
-constexpr size_t memory_budget = 48ull << 30;
+constexpr size_t memory_budget = 56ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
@@ -225,7 +225,7 @@ struct Nano::Impl {
             throw std::invalid_argument("context must be 2..1048576 and batch 1..256");
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
         check_metadata(file, false, o.context);
-        if (file.size() >= memory_budget) throw std::invalid_argument("model exceeds 48 GiB budget");
+        if (file.size() >= memory_budget) throw std::invalid_argument("model exceeds 56 GiB budget");
         target.mapping = gpu.bind(file.base(), file.size());
         for (U l = 0; l < layers; ++l) {
             if (!routed_layer(l)) continue;
@@ -240,7 +240,7 @@ struct Nano::Impl {
             draft = std::make_unique<GGUF>(o.mtp);
             check_metadata(*draft, true, o.context);
             if (draft->size() >= memory_budget - file.size())
-                throw std::invalid_argument("model and draft exceed 48 GiB budget");
+                throw std::invalid_argument("model and draft exceed 56 GiB budget");
             auxiliary =
                 std::make_unique<Weights>(Weights{*draft, gpu.bind(draft->base(), draft->size()), {}});
         }
@@ -324,7 +324,7 @@ struct Nano::Impl {
         const auto base = fixed + resident + host_reserve;
         const auto shared = opt.cache ? opt.prefix_budget : 0;
         if (base >= memory_budget || shared >= memory_budget - base)
-            throw std::invalid_argument("fixed allocations exceed 48 GiB budget");
+            throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
 
         // Growth replaces one layer buffer at a time. Reserve the largest
         // overlap, and both copies of the shared index scratch during resize.
@@ -333,15 +333,19 @@ struct Nano::Impl {
             row += width;
             largest = std::max(largest, width);
         });
-        const size_t scratch = 2 * sizeof(float) * std::max(opt.batch, 2u);
+        const size_t scratch = opt.context > 2048 ? 2 * sizeof(float) * std::max(opt.batch, 2u) : 0;
         kv_limit = (memory_budget - base - shared) / (row + largest + scratch) / 256 * 256;
-        if (!kv_limit) throw std::invalid_argument("no KV space in 48 GiB budget");
-        opt.context = std::min(opt.context, kv_limit);
+        if (!kv_limit) throw std::invalid_argument("no KV space in 56 GiB budget");
         std::cerr << "Memory: budget=" << memory_budget << " fixed=" << fixed
                   << " shared=" << shared << " snapshots=" << resident
-                  << " host_reserve=" << host_reserve << " kv_positions=" << kv_limit << '\n';
+                  << " host_reserve=" << host_reserve << " replacement=" << kv_limit * largest
+                  << " index_scratch=" << kv_limit * scratch << " kv_bytes=" << kv_limit * row
+                  << " kv_positions=" << kv_limit << '\n';
     }
-    U rounded(U rows) const { return std::min(opt.context, div_up(rows, 256) * 256); }
+    // The catalog reports the configured model window. Admission and growth
+    // must also respect how much KV one generation can actually hold.
+    U generation_limit() const { return std::min(opt.context, kv_limit); }
+    U rounded(U rows) const { return std::min(generation_limit(), div_up(rows, 256) * 256); }
 
     // A reservation covers a complete prompt. Output grows only while some
     // order can finish every active request, even at their output limits.
@@ -360,7 +364,7 @@ struct Nano::Impl {
     bool reserve_kv(Sequence& seq, U needed) {
         auto& state = *seq.state;
         if (needed > state.capacity) {
-            if (needed > opt.context) throw std::logic_error("invalid KV position");
+            if (needed > generation_limit()) throw std::logic_error("invalid KV position");
             const U growth = std::clamp(state.capacity / 2, 256u, 65536u);
             const U target = std::max(needed, state.capacity + growth);
             U capacity = rounded(target);
@@ -723,7 +727,7 @@ struct Nano::Impl {
             // Explicit output budgets take precedence. With the default limit
             // use the space left by the reconstructed prompt, as for explicit tools.
             const auto minimum = seq.default_compaction_limit ? (seq.speculate ? 3u : 1u) : seq.remaining;
-            if (seq.prompt.size() + (end - start) + minimum > opt.context) return nullptr;
+            if (seq.prompt.size() + (end - start) + minimum > generation_limit()) return nullptr;
         }
         return source;
     }
@@ -817,7 +821,7 @@ struct Nano::Impl {
             const bool restore = source && s.compaction;
             const auto [start, end] = restore ? source->tools : ToolSpan{};
             const U size = U(s.prompt.size() + end - start);
-            const U remaining = std::min(s.remaining, opt.context - size);
+            const U remaining = std::min(s.remaining, generation_limit() - size);
             if (!claim(*s.state, size, size + remaining)) {
                 s.send(-1);
                 return;
@@ -1030,6 +1034,10 @@ struct Nano::Impl {
         s->default_compaction_limit = r.default_compaction_limit;
         if (s->prompt.empty() || s->prompt.size() >= opt.context)
             throw ContextWindowExceeded("prompt exceeds context");
+        if (s->prompt.size() >= kv_limit)
+            throw ContextWindowExceeded("Prompt leaves no output space. KV capacity under the 56 GiB "
+                                        "engine budget is " + std::to_string(kv_limit) +
+                                        " total tokens. Shorten the history.");
         if (r.max_tokens <= 0 || U(r.max_tokens) > max_output_tokens ||
             !(r.temperature >= 0 && r.temperature <= 2) || !(r.min_p >= 0 && r.min_p <= 1))
             throw std::invalid_argument("invalid sampling parameters");
@@ -1038,7 +1046,7 @@ struct Nano::Impl {
         s->min_p_offset = r.min_p > 0 ? float(r.temperature * std::log(r.min_p))
                                       : -std::numeric_limits<float>::infinity();
         s->tools_enabled = !r.tools_json.empty() && !r.disable_tools && !r.compaction;
-        s->remaining = std::min(U(r.max_tokens), opt.context - U(s->prompt.size()));
+        s->remaining = std::min(U(r.max_tokens), generation_limit() - U(s->prompt.size()));
         s->speculate = draft && r.temperature == 0 && s->remaining >= 3;
         {
             std::lock_guard lock(mutex);
@@ -1047,7 +1055,7 @@ struct Nano::Impl {
         changed.notify_one();
 
         bool thinking = false, leading = true;
-        std::vector<int> hidden;
+        std::string hidden;
         int reasoning = 0;
         auto deliver = [&](int token) {
             if (token < 0) return sink({});
@@ -1063,7 +1071,7 @@ struct Nano::Impl {
             }
             if (thinking) {
                 ++reasoning;
-                if (leading && sink.reasoning) hidden.push_back(token);
+                if (leading && sink.reasoning) hidden += tokenizer.piece(token);
                 return sink({});
             }
             leading = false;

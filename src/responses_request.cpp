@@ -1,5 +1,4 @@
 #include "responses.hpp"
-#include "reasoning.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -71,8 +70,7 @@ void input_messages(const Json& input, Request& request, bool current_turn, cons
             return item.value("type", "message") == "message" && item.value("role", "") == "user";
         }).base();
     }
-    const std::string* reasoning = nullptr;
-    std::size_t reasoning_tokens = 0;
+    std::string reasoning;
     // A parallel batch may return results in any order. The tokenizer restores call order.
     std::set<std::string> seen;
     std::map<std::string, std::string> pending;
@@ -81,14 +79,23 @@ void input_messages(const Json& input, Request& request, bool current_turn, cons
         const auto type = item.value("type", "message");
         if (type == "reasoning") {
             fields(item, {"type", "id", "summary", "status", "content", "encrypted_content"});
-            require(!reasoning && pending.empty(), "Reasoning must start an assistant turn.");
+            require(reasoning.empty() && pending.empty(), "Reasoning must start an assistant turn.");
             if (item.contains("status") && !item.at("status").is_null())
                 require(item.at("status") == "completed", "Expected completed reasoning.");
-            for (const auto* field : {"summary", "content"})
-                require(!item.contains(field) || item.at(field).is_null() ||
-                            (item.at(field).is_array() && item.at(field).empty()),
-                        "Only encrypted reasoning is supported.");
-            reasoning = &item.at("encrypted_content").get_ref<const std::string&>();
+            require(!item.contains("encrypted_content") || item.at("encrypted_content").is_null(),
+                    "Encrypted reasoning is unsupported.");
+            require(!item.contains("summary") || item.at("summary").is_null() ||
+                        (item.at("summary").is_array() && item.at("summary").empty()),
+                    "Reasoning summaries are unsupported.");
+            const auto& parts = item.at("content");
+            require(parts.is_array() && !parts.empty(), "Expected an array of reasoning text parts.");
+            for (const auto& part : parts) {
+                fields(part, {"type", "text"});
+                const auto& text = part.at("text").get_ref<const std::string&>();
+                require(part.at("type") == "reasoning_text" && !text.empty(),
+                        "Expected nonempty reasoning_text.");
+                reasoning += text;
+            }
             continue;
         }
         if (type == "message") {
@@ -121,7 +128,7 @@ void input_messages(const Json& input, Request& request, bool current_turn, cons
             }
             // A leading reasoning item starts a distinct response, even if the
             // preceding response also ended with an assistant message.
-            if (reasoning || messages.empty() || messages.back().role != "assistant")
+            if (!reasoning.empty() || messages.empty() || messages.back().role != "assistant")
                 messages.push_back({"assistant", ""});
             messages.back().tool_calls.push_back(std::move(call));
         } else if (type == "function_call_output" || type == "tool_search_output") {
@@ -141,20 +148,14 @@ void input_messages(const Json& input, Request& request, bool current_turn, cons
         } else {
             throw std::invalid_argument("Unsupported input item: " + type.substr(0, 80));
         }
-        if (reasoning) {
+        if (!reasoning.empty()) {
             require(messages.back().role == "assistant",
                     "Expected an assistant message or call after reasoning.");
-            auto tokens = open_reasoning(*reasoning);
-            if (pos >= replay_from) {
-                reasoning_tokens += tokens.size() + 2; // Include both native control tokens.
-                if (reasoning_tokens >= max_context_tokens)
-                    throw ContextWindowExceeded("Reasoning history exceeds context.");
-                messages.back().reasoning = std::move(tokens);
-            }
-            reasoning = nullptr;
+            if (pos >= replay_from) messages.back().reasoning = std::move(reasoning);
+            reasoning.clear();
         }
     }
-    require(!reasoning, "Expected an assistant message or call after reasoning.");
+    require(reasoning.empty(), "Expected an assistant message or call after reasoning.");
     require(pending.empty(), "Missing tool output for a call.");
 }
 
@@ -366,7 +367,7 @@ ResponseRequest parse_response_request(const std::string& body) {
                 "Unknown reasoning context.");
         current_turn = context == "current_turn";
         auto summary = r.value("summary", "auto");
-        // Desktop requests summaries by default. Dotori emits only opaque reasoning.
+        // Desktop requests summaries by default. Dotori returns the reasoning text.
         require(summary == "auto" || summary == "none" || summary == "concise" || summary == "detailed",
                 "Unknown reasoning summary preference.");
         request.reasoning_effort = r.value("effort", "low");
@@ -384,12 +385,12 @@ ResponseRequest parse_response_request(const std::string& body) {
             require(text.at("format").at("type") == "text", "Only plain text output is supported.");
         }
     }
-    // Stateless responses include encrypted reasoning by default.
     for (const auto* key : {"metadata", "client_metadata"})
         require(!j.contains(key) || j.at(key).is_object(), "Expected a metadata object.");
     require(!j.contains("prompt_cache_key") || j.at("prompt_cache_key").is_string(),
             "Expected a string prompt_cache_key.");
     if (j.contains("include")) {
+        // Codex sends this hint even when replaying plaintext reasoning.
         require(j.at("include").is_array(), "Expected an include array.");
         for (const auto& item : j.at("include"))
             require(item == "reasoning.encrypted_content", "Unsupported include item.");

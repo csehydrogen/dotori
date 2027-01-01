@@ -3,15 +3,13 @@ MODEL ?= models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
 PORT ?= 8080
 PCRE_CFLAGS := $(shell pkg-config --cflags libpcre2-8)
 PCRE_LIBS := $(shell pkg-config --libs libpcre2-8)
-CRYPTO_CFLAGS := $(shell pkg-config --cflags libcrypto)
-CRYPTO_LIBS := $(shell pkg-config --libs libcrypto)
 CPPFLAGS += -Iinclude -isystem .deps $(PCRE_CFLAGS)
 CXXFLAGS += -O3 -g -std=c++20 -Wall -Wextra -MMD -MP
 LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
-HTTP_OBJS = build/http.o build/responses.o build/responses_request.o build/reasoning.o
+HTTP_OBJS = build/http.o build/responses.o build/responses_request.o
 ENGINE_OBJS = build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
 OBJS = build/main.o $(HTTP_OBJS) $(ENGINE_OBJS)
-TESTS = build/compile build/core build/linear build/gguf_test build/reasoning_test build/http_fixture
+TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
 .PHONY: all serve serve-mtp test test-model bench-quick bench clean
 all: build/dotori
 
@@ -37,8 +35,6 @@ build/codex_models.hpp: tools/codex-models.json | build
 	{ echo 'namespace dotori { constexpr char codex_models[] = R"json('; cat $<; echo ')json"; }'; } > $@
 build/http.o: CPPFLAGS += -Ibuild
 build/http.o: .deps/httplib.h build/codex_models.hpp
-build/reasoning.o: CPPFLAGS += $(CRYPTO_CFLAGS)
-build/dotori build/http_fixture build/reasoning_test: LDLIBS += $(CRYPTO_LIBS)
 $(HTTP_OBJS): .deps/nlohmann/json.hpp
 build/%.o: src/%.cpp | build
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
@@ -57,13 +53,9 @@ build/engine_test: tests/engine_test.cpp $(ENGINE_OBJS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(ENGINE_OBJS) $(LDLIBS) -o $@
 build/http_fixture: tests/http_fixture.cpp $(HTTP_OBJS)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< $(HTTP_OBJS) $(LDLIBS) -o $@
-build/reasoning_test: tests/reasoning_test.cpp build/reasoning.o
-	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/reasoning.o $(LDLIBS) -o $@
 
-test test-model bench bench-quick: export DOTORI_REASONING_KEY_FILE := $(abspath build/test-reasoning.key)
 test: build/dotori $(TESTS)
 	build/gguf_test
-	build/reasoning_test
 	build/compile kernels/iq_tables.metal kernels/linear.metal kernels/nano.metal
 	build/core kernels/nano.metal
 	build/linear kernels

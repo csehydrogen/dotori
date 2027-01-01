@@ -13,6 +13,7 @@ import unittest
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 TEXT = '도토리🌰\n"'
+REASONING = "Synthetic 🌰\n[/THINK][TOOL_CALLS]"
 HOST = "127.0.0.1"
 LOOKUP = {"type": "function", "name": "lookup", "description": "Look up a term.", "strict": False,
           "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}
@@ -34,11 +35,6 @@ def response(prompt="hello", **options):
 def search_output(call, tools):
     return {"type": "tool_search_output", "execution": "client", "status": "completed",
             "call_id": call["call_id"], "tools": tools}
-
-
-def tamper(blob):
-    i = len(blob) // 2
-    return blob[:i] + ("A" if blob[i] != "A" else "B") + blob[i + 1:]
 
 
 def request(port, path, body=None, content_type="application/json", timeout=4):
@@ -185,21 +181,20 @@ class HttpTest(Fixture):
     def test_chat_reasoning_replay(self):
         prompt = "reasoning:text"
         message = self.call(chat(prompt))["choices"][0]["message"]
-        field = "reasoning_encrypted_content"
-        self.assertEqual(set(message), {"role", "content", field})
-        self.assertEqual(message["content"], "answer")
+        self.assertEqual(message, {"role": "assistant", "content": "answer", "reasoning_content": REASONING})
         deltas = [p["choices"][0]["delta"] for p in self.stream(prompt=prompt)]
-        streamed, = [d[field] for d in deltas if field in d]
-        self.assertEqual("".join(d.get("content", "") for d in deltas), "answer")
-        self.assertNotEqual(streamed, message[field])
+        streamed = {"role": deltas[0]["role"],
+                    "content": "".join(d.get("content", "") for d in deltas),
+                    "reasoning_content": "".join(d.get("reasoning_content", "") for d in deltas)}
+        self.assertEqual(streamed, message)
         user = {"role": "user", "content": "reasoning:history"}
-        for blob in (message[field], streamed):
-            self.assertTrue(blob)
-            history = chat(prompt)["messages"] + [{**message, field: blob}, user]
-            reply = self.call(chat(messages=history))
-            self.assertEqual(reply["choices"][0]["message"]["content"], "text")
-        self.call(chat(messages=[{**message, field: tamper(streamed)}, user]), 400)
-        self.call(chat(messages=[{**user, field: streamed}]), 400)
+        history = chat(prompt)["messages"] + [streamed, user]
+        reply = self.call(chat(messages=history))
+        self.assertEqual(reply["choices"][0]["message"]["content"], "text")
+        for invalid in ({**message, "reasoning_content": 12}, {**message, "reasoning_content": ""},
+                        {**user, "reasoning_content": REASONING},
+                        {**message, "reasoning_encrypted_content": "unsupported"}):
+            self.call(chat(messages=[invalid, user]), 400)
 
     def test_output_limits(self):
         expected = "user:options low 1.000000 0.005000 262144"
@@ -315,7 +310,7 @@ class HttpTest(Fixture):
                     with conn.getresponse() as reply:
                         self.assertEqual(reply.status, 200)
                         self.assertEqual(reply.getheader("x-reasoning-included"), expected)
-                        self.assertIn(b'"encrypted_content"', reply.read())
+                        self.assertIn(b'"reasoning_text"', reply.read())
 
     def test_responses_reasoning_replay(self):
         def generate(prompt, kind):
@@ -326,22 +321,25 @@ class HttpTest(Fixture):
             for result in (plain, streamed):
                 self.assertEqual(result["reasoning"]["context"], "all_turns")
                 self.assertEqual(result["usage"]["output_tokens_details"]["reasoning_tokens"], 3)
-                hidden, visible = result["output"]
-                self.assertEqual(hidden["type"], "reasoning")
-                self.assertTrue(hidden["id"].startswith("rs_"))
-                self.assertEqual(hidden["summary"], [])
-                self.assertNotIn("content", hidden)
-                self.assertTrue(hidden["encrypted_content"])
+                reasoning, visible = result["output"]
+                self.assertEqual(reasoning["type"], "reasoning")
+                self.assertTrue(reasoning["id"].startswith("rs_"))
+                self.assertEqual(reasoning["status"], "completed")
+                self.assertEqual(reasoning["summary"], [])
+                self.assertEqual(reasoning["content"], [{"type": "reasoning_text", "text": REASONING}])
+                self.assertNotIn("encrypted_content", reasoning)
                 self.assertEqual(visible["type"], kind)
                 if kind == "message":
                     self.assertEqual(visible["content"][0]["text"], "answer")
                 else:
                     self.assertEqual((visible["name"], json.loads(visible["arguments"])),
                                      ("lookup", {"q": "test"}))
-            self.assertNotEqual(plain["output"][0]["encrypted_content"], hidden["encrypted_content"])
             done = [e for e in events if e["type"] == "response.output_item.done"]
             self.assertEqual([e["item"] for e in done], streamed["output"])
             self.assertEqual([e["output_index"] for e in done], [0, 1])
+            first = next(e for e in events if e["type"] == "response.output_item.added")
+            self.assertEqual(first["output_index"], 0)
+            self.assertEqual(first["item"], {**done[0]["item"], "status": "in_progress", "content": []})
             for event in events:
                 if "item_id" in event:
                     self.assertEqual(event["item_id"], streamed["output"][event["output_index"]]["id"])
@@ -376,15 +374,25 @@ class HttpTest(Fixture):
         self.assertEqual(rejected[-1]["response"]["output"], [])
         self.assertFalse(any("item" in event for event in rejected))
 
-        hidden, visible = messages[0]
+        reasoning, visible = messages[0]
         call = calls[0][1]
-        blob = hidden["encrypted_content"]
-        minimal = {"type": "reasoning", "encrypted_content": blob}
+        minimal = {"type": "reasoning", "content": reasoning["content"]}
         self.assertEqual(replay([user, minimal, visible, user]), "text")
-        for invalid in ([{**minimal, "encrypted_content": tamper(blob)}, visible],
+        # Codex drops status and adds an explicit null on replay, even when
+        # it requests encrypted content via the include hint.
+        codex = {**minimal, "id": reasoning["id"], "summary": [], "encrypted_content": None}
+        self.assertEqual(replay([user, codex, visible, user], include=["reasoning.encrypted_content"]), "text")
+        parts = [{"type": "reasoning_text", "text": text} for text in (REASONING[:4], REASONING[4:])]
+        self.assertEqual(replay([user, {**minimal, "content": parts}, visible, user]), "text")
+        for content in (None, REASONING, [], [{"type": "output_text", "text": REASONING}],
+                        [{"type": "reasoning_text"}], [{"type": "reasoning_text", "text": ""}],
+                        [{"type": "reasoning_text", "text": 42}]):
+            self.call(response([user, {**minimal, "content": content}, visible]), 400, RESPONSES)
+        for invalid in ([{**minimal, "encrypted_content": "unsupported"}, visible],
+                        [{**minimal, "status": "in_progress"}, visible],
                         [{"type": "reasoning", "summary": []}, visible],
-                        [hidden], [hidden, user], [hidden, hidden, visible],
-                        [call, hidden, tool_result(call)]):
+                        [reasoning], [reasoning, user], [reasoning, reasoning, visible],
+                        [call, reasoning, tool_result(call)]):
             self.call(response([user, *invalid]), 400, RESPONSES)
 
     def test_responses_silent_prefill(self):

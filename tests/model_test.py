@@ -70,8 +70,7 @@ def ask(port, prompt, stream):
         usage = packets.pop()["usage"]
         choices = [packet["choices"][0] for packet in packets]
         text = "".join(choice["delta"].get("content", "") for choice in choices)
-        blocks = [c["delta"]["reasoning_encrypted_content"] for c in choices
-                  if "reasoning_encrypted_content" in c["delta"]]
+        blocks = [c["delta"]["reasoning_content"] for c in choices if "reasoning_content" in c["delta"]]
         finish = choices[-1]["finish_reason"]
     else:
         assert mime == "application/json"
@@ -79,13 +78,13 @@ def ask(port, prompt, stream):
         usage = reply["usage"]
         choice = reply["choices"][0]
         text = choice["message"]["content"]
-        blocks = [choice["message"].get("reasoning_encrypted_content")]
+        blocks = [choice["message"].get("reasoning_content")]
         finish = choice["finish_reason"]
     print(f"{mime} {usage} {finish} {text!r}", flush=True)
     assert finish == "stop" and text.strip()
     assert "[THINK]" not in text and "[/THINK]" not in text
     if usage.get("completion_tokens_details", {}).get("reasoning_tokens"):
-        assert len(blocks) == 1 and blocks[0], "missing encrypted chat reasoning"
+        assert len(blocks) == 1 and isinstance(blocks[0], str) and blocks[0], "missing chat reasoning"
     assert 0 < usage["completion_tokens"] <= 256
     assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
     return text, usage
@@ -130,12 +129,14 @@ def tool_roundtrip(port):
         return json.loads(data)["usage"]["input_tokens"]
 
     blocks = [item for item in history if item.get("type") == "reasoning"]
-    assert blocks and all(item["encrypted_content"] for item in blocks)
-    hidden = sum(usage["output_tokens_details"]["reasoning_tokens"] for usage in (first_usage, second_usage))
-    # Replaying both assistant turns restores each block with two native delimiters.
+    assert blocks and all("encrypted_content" not in item and item["content"][0]["type"] == "reasoning_text"
+                          and item["content"][0]["text"] for item in blocks)
+    # Re-encoding generated text can change BPE boundaries. Verify replay
+    # against the same history with reasoning omitted by the client.
     full = input_tokens()
     current = input_tokens(reasoning={"context": "current_turn"})
-    assert full - current == hidden + 2 * len(blocks), (full, current, hidden, len(blocks))
+    history[:] = [item for item in history if item.get("type") != "reasoning"]
+    assert current == input_tokens() and full >= current + 3 * len(blocks)
     print(f"Responses tool {call['name']}({call['arguments']}) returned {text!r}", flush=True)
     return call["arguments"], text, first_usage, second_usage
 
@@ -159,11 +160,10 @@ def long_response(port):
     result = events[-1]["response"]
     assert result["usage"] == reference["usage"], result["usage"]
 
-    # Fresh encryption makes the same reasoning block opaque on each request.
-    def visible(response):
+    def contents(response):
         return [(item["type"], item.get("content")) for item in response["output"]]
 
-    assert visible(result) == visible(reference)
+    assert contents(result) == contents(reference)
 
 
 def prefix_cache(port, draft):
@@ -403,10 +403,15 @@ def run_model(args, draft):
             status, _, data = request(port, "/v1/codex/models")
             info = json.loads(data)["models"][0]
             limit = info["max_context_window"]
-            assert status == 200 and 65536 < limit < 1048576, limit
-            assert info["context_window"] == min(262144, limit), info
+            assert status == 200 and limit == 1048576, limit
+            assert info["context_window"] == 262144, info
             status, _, data = request(port, RESPONSES, response(" red" * limit), timeout=60)
             assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
+            # Inside the model window but beyond this setup's entire physical
+            # KV capacity. Waiting for another request could never help.
+            status, _, data = request(port, RESPONSES, response(" red" * 900000), timeout=60)
+            error = json.loads(data)["error"]
+            assert status == 400 and error["code"] == "context_length_exceeded" and "KV" in error["message"]
             answers = exercise(port, draft)
             cold_siblings(port)
             concurrent_compaction(port)
@@ -416,8 +421,13 @@ def run_model(args, draft):
             assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
     capture_task.result()
     output = "".join(lines)
-    memory = re.search(r"Memory: budget=(\d+) .* kv_positions=(\d+)", output)
-    assert memory and int(memory[1]) == 48 << 30 and int(memory[2]) == limit, memory
+    line = next(line for line in lines if line.startswith("Memory:"))
+    memory = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+    assert memory["budget"] == 56 << 30 and 262144 < memory["kv_positions"] < limit, memory
+    assert memory["kv_bytes"] == memory["kv_positions"] * (9 if draft else 8) * 2560, memory
+    assert str(memory["kv_positions"]) in error["message"]
+    costs = ["fixed", "shared", "snapshots", "host_reserve", "replacement", "index_scratch", "kv_bytes"]
+    assert sum(memory[key] for key in costs) <= memory["budget"], memory
     # Count processed tokens so this check is independent of GPU speed.
     cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)
     assert cancelled and 0 < int(cancelled[1]) < int(cancelled[2]), "prefill ran to completion"

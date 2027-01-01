@@ -2,7 +2,6 @@
 
 #include <functional>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -26,8 +25,8 @@ struct Message {
     std::string role, content;
     std::vector<ToolCall> tool_calls = {};
     std::string tool_call_id = {};
-    // Authenticated inner token IDs from an earlier assistant turn.
-    std::vector<int> reasoning = {};
+    // Replay as ordinary text between native delimiters.
+    std::string reasoning = {};
 };
 // Local cache identity only. Tool permissions always come from the current request.
 struct ToolScope {
@@ -62,7 +61,7 @@ struct Sink {
     // Only real control token IDs reach this callback. Literal marker text stays text.
     std::function<bool(ToolMarker)> marker = {};
     // One completed leading THINK block, separate from visible output.
-    std::function<bool(std::span<const int>)> reasoning = {};
+    std::function<bool(std::string_view)> reasoning = {};
 
     Sink() = default;
     template <class F>

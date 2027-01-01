@@ -8,7 +8,7 @@ See [Clients and sessions](docs/sessions.md) for the phone and laptop design, de
 
 ## Build
 
-Use a Mac with Metal 4 and the Apple command line tools. Development targets an M5 Max with 64 GB of unified memory. The C++20 build needs Make, pkg-config, PCRE2 and OpenSSL libcrypto. Install dependencies with `brew install pkgconf pcre2 openssl@3`. From the repository root run
+Use a Mac with Metal 4 and the Apple command line tools. Development targets an M5 Max with 64 GB of unified memory. The C++20 build needs Make, pkg-config and PCRE2. Install dependencies with `brew install pkgconf pcre2`. From the repository root run
 
 ```sh
 make -j6
@@ -51,7 +51,7 @@ curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"stream":true}'
 ```
 
-Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields include `reasoning_effort` (low, high, max) and `stream_options.include_usage`. Set either `max_tokens` or `max_completion_tokens` to limit output. The API reports the hidden token count in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text.
+Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields include `reasoning_effort` (low, high, max) and `stream_options.include_usage`. Set either `max_tokens` or `max_completion_tokens` to limit output. The API reports reasoning tokens in `usage.completion_tokens_details.reasoning_tokens` and returns [plaintext reasoning](#reasoning-across-turns) separately.
 
 ### Sampling
 
@@ -67,9 +67,9 @@ At the default settings, the sampler keeps tokens with at least 0.5% of the most
 
 ### Token limits
 
-The model supports up to 1,048,576 tokens. Dotori limits each request to the smaller of `--ctx` and the context that fits its [48 GiB budget](#memory-budget). Read the startup log or `/v1/codex/models` for the resulting limit. The prompt includes instructions, tools, messages, replayed reasoning and formatting. Both endpoints accept JSON bodies up to 16 MiB.
+Dotori advertises a 262,144-token default and a 1,048,576-token model maximum. An explicit `--ctx` caps both. The actual generation must fit the [56 GiB engine budget](#memory-budget). Read `kv_positions` in the startup log for the shared physical limit. The prompt includes instructions, tools, messages, replayed reasoning and formatting. Both endpoints accept JSON bodies up to 16 MiB.
 
-The default and maximum output is 262,144 tokens, including hidden reasoning and tool calls. Dotori rejects larger output limits. Generation stops at the requested limit or the remaining context, whichever comes first. A prompt that leaves no output space fails with `context_length_exceeded`.
+The default and maximum output is 262,144 tokens, including reasoning and tool calls. Dotori rejects larger output limits. Generation stops at the requested limit, remaining context or remaining physical KV capacity, whichever comes first. A prompt that leaves no output space fails with `context_length_exceeded`.
 
 At the generation limit, Chat Completions reports `length` and Responses reports `incomplete` with reason `max_output_tokens`. See [Codex context settings](docs/sessions.md#context-and-compaction) for the client-side limits.
 
@@ -77,7 +77,7 @@ At the generation limit, Chat Completions reports `length` and Responses reports
 
 Use `POST /v1/responses` for stateless text turns with optional function calls. Set `stream` to `true` for named server-sent events. The terminal event is `response.completed`, `response.incomplete` or `response.failed`. The existing Chat Completions route retains its text-only request format and stream framing.
 
-During prefill, hidden reasoning or tool buffering, Dotori repeats `response.in_progress` after 15 seconds without a stream event. These events share the response ID and advance the stream sequence number.
+During prefill, reasoning or tool buffering, Dotori repeats `response.in_progress` after 15 seconds without a stream event. These events share the response ID and advance the stream sequence number.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/responses \
@@ -106,17 +106,17 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 - The model sometimes omits the first `[TOOL_CALLS]` marker. Dotori accepts that form only when the entire text before the native `[ARGS]` token exactly matches an allowed tool name. Typing either marker as ordinary text cannot trigger a call.
 - If the model emits an invalid or disallowed call, or omits a required call, Dotori discards the whole group. The response has status `incomplete` and the Dotori-specific reason `invalid_tool_call`. Retrying the same request at temperature zero can repeat the error.
 - Codex can include optional cached search by default. Dotori skips `{"type":"web_search","external_web_access":false}` for `auto` and `none`. Live or required search is rejected.
-- `max_output_tokens` and [sampling parameters](#sampling) follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and omits reasoning text.
+- `max_output_tokens` and [sampling parameters](#sampling) follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and leaves the summary empty.
 - Replay history on every turn. Omit `store` or use `false`. Stored responses and `previous_response_id` are unsupported.
 
 ### Reasoning across turns
 
 Dotori preserves completed reasoning by default when clients replay the returned history. Only the client holds that history across restarts. Replayed reasoning counts toward input usage and can match a cached prefix.
 
-- **Responses** returns an encrypted `reasoning` item before the assistant message or function calls. Keep it in order, including across tool results. The default `reasoning.context` and `auto` both select `all_turns`. Set `current_turn` to use only reasoning since the last user message.
-- **Chat Completions** uses a Dotori extension named `reasoning_encrypted_content` on assistant messages. When streaming, copy that delta field into the assembled assistant message. Clients that omit it replay only visible text.
+- **Responses** returns a `reasoning` item with `reasoning_text` content before the assistant message or function calls. Keep it in order, including across tool results. The default `reasoning.context` and `auto` both select `all_turns`. Set `current_turn` to use only reasoning since the last user message.
+- **Chat Completions** uses `reasoning_content` on assistant messages. When streaming, copy that delta field into the assembled assistant message. Clients that omit it replay only the answer.
 
-Dotori creates a private key at `~/Library/Application Support/Dotori/reasoning.key` on first use. Set `DOTORI_REASONING_KEY_FILE` to use another private file. Protect the key and encrypted history. If the key is lost, replay visible messages and calls without the old encrypted items. Invalid encrypted items produce HTTP 400.
+Reasoning is plaintext. Clients and request logs may retain sensitive content. Dotori tokenizes replayed text as ordinary input, so literal control markers remain text. Earlier encrypted items must be omitted when resuming an old history.
 
 ### Prompt cache
 
@@ -144,11 +144,20 @@ Server logs show `batched_steps` for the number of shared decode steps and `peak
 
 ### Memory budget
 
-Dotori budgets 48 GiB per engine for model mappings, Metal buffers, checkpoints, live KV and temporary allocations during growth. This includes a 1 GiB estimate for the host runtime, tokenizer, requests and allocation overhead. Actual process memory can vary. The budget cannot guarantee 16 GiB of free memory or prevent system-wide memory pressure.
+Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the larger of the prefill chunk size, slot count and two speculative verification rows. A long prompt reuses the same buffers for each chunk. The attention index uses additional temporary scores proportional to the largest live capacity and chunk size.
 
-FP32 attention keys, values and index keys cost 20 KiB per position. Loading the draft adds 2.5 KiB per position and its own weights. On the development Mac, the default three-slot server fits 417,024 positions across all requests, or 224,000 with the draft. Changing the weights, batch size, slots or caching can change the limit.
+Dotori budgets separately for the shared checkpoint cache, recurrent snapshots and a 1 GiB host allowance. The remaining space covers live FP32 KV, one overlapping buffer during growth and both copies of the index scores during resize. Buffers grow on demand. The host allowance estimates runtime, tokenizer and request memory. Actual process memory can vary, so 8 GiB of free memory is not guaranteed.
 
-Each request reserves its entire prompt before prefill. Dotori permits KV growth only when the remaining space allows every request to finish in some order at its output limit. A waiting request keeps its KV intact. Large output limits can therefore serialize requests, especially with the draft loaded. Set smaller output limits when the workload permits.
+Measured with IQ3_S, three slots, a 32-token prefill chunk and the default checkpoint cache on the development Mac.
+
+| Configuration | Weights and fixed buffers | KV per position | Live KV budget | Shared positions |
+| --- | ---: | ---: | ---: | ---: |
+| Default | 37.41 GiB | 20 KiB | 15.48 GiB | 811,776 |
+| With MTP | 40.79 GiB | 22.5 KiB | 12.39 GiB | 577,280 |
+
+Loading the draft reserves space for it even when sampling disables speculation. Changing weights, batch size, slots or caching can change the limit. A cache miss still needs KV during prefill, so recomputing the prompt cannot bypass physical capacity.
+
+Each request reserves its entire prompt before prefill. Dotori permits KV growth only when the remaining space allows every request to finish in some order at its output limit. A waiting request keeps its KV intact. A generation releases its reservation when it stops, including for a tool call or cancellation. The session can continue later using any surviving checkpoint. Large output limits can serialize requests.
 
 ## Execution
 

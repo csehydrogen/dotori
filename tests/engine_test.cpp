@@ -223,10 +223,10 @@ void oversized_prefix(Options options) {
 void memory_pressure(Options options) {
     // Leave less live KV than the default output allowance. The shared cache
     // only allocates actual checkpoints, so this does not fill system memory.
-    options.prefix_budget = 6ull << 30;
+    options.prefix_budget = 14ull << 30;
     options.slots = 2;
     Nano model(options);
-    if (model.context_limit() >= max_output_tokens) throw std::runtime_error("expected KV pressure");
+    if (model.context_limit() != options.context) throw std::runtime_error("model window changed under pressure");
     Request first, second;
     first.temperature = second.temperature = 0;
     std::string padding;

@@ -1,7 +1,6 @@
 // Test-only engine. Exercise the production HTTP routes without weights or Metal.
 #include "dotori/http.hpp"
 
-#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <iostream>
@@ -64,13 +63,13 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         sink(text);
         return {3, 1, true};
     }
-    constexpr int hidden[] = {123456, 65432, 222222};
+    constexpr std::string_view reasoning = "Synthetic 🌰\n[/THINK][TOOL_CALLS]";
     if (prompt == "reasoning:history") {
-        // Check exact synthetic IDs locally and expose only where the block landed.
+        // Verify exact plaintext and report which assistant items received it.
         std::string seen;
         for (const auto& message : request.messages) {
             if (message.reasoning.empty()) continue;
-            if (message.role != "assistant" || !std::ranges::equal(message.reasoning, hidden))
+            if (message.role != "assistant" || message.reasoning != reasoning)
                 throw std::runtime_error("incorrect replayed reasoning");
             seen += message.tool_calls.empty() ? "text" : "call";
         }
@@ -95,7 +94,7 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
                sink.marker(dotori::ToolMarker::arguments) && sink(arguments);
     };
     if (prompt == "reasoning:text" || prompt == "reasoning:call") {
-        if (!sink.reasoning || !sink.reasoning(hidden)) return {3, 5, false, 3};
+        if (!sink.reasoning || !sink.reasoning(reasoning)) return {3, 5, false, 3};
         bool done = prompt == "reasoning:text" ? sink("answer") : call("lookup", R"({"q":"test"})");
         return {3, 9, done, 3};
     }

@@ -1,5 +1,4 @@
 #include "responses.hpp"
-#include "reasoning.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -68,7 +67,7 @@ struct Output {
     Json response;
     int sequence = 0;
     bool connected = true;
-    std::string encrypted_reasoning, message_id, text;
+    std::string reasoning, message_id, text;
     std::size_t sent = 0;
     Calls calls;
 
@@ -98,12 +97,12 @@ struct Output {
     // Never emit an orphaned reasoning item on a length cutoff or malformed
     // tool call. Wait until a message or validated call can follow it.
     void finish_reasoning() {
-        if (encrypted_reasoning.empty()) return;
+        if (reasoning.empty()) return;
         Json item = {{"id", id("rs_")}, {"type", "reasoning"}, {"status", "in_progress"},
-                     {"summary", Json::array()}};
+                     {"summary", Json::array()}, {"content", Json::array()}};
         if (send) emit("response.output_item.added", {{"output_index", 0}, {"item", item}});
         item["status"] = "completed";
-        item["encrypted_content"] = std::exchange(encrypted_reasoning, {});
+        item["content"].push_back({{"type", "reasoning_text"}, {"text", std::exchange(reasoning, {})}});
         if (send) emit("response.output_item.done", {{"output_index", 0}, {"item", item}});
         response["output"].push_back(std::move(item));
     }
@@ -236,11 +235,11 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
             return out.connected;
         };
         Sink sink;
-        sink.reasoning = [&](std::span<const int> tokens) {
+        sink.reasoning = [&](std::string_view block) {
             if (!poll()) return false;
-            if (!out.encrypted_reasoning.empty() || !out.text.empty() || !out.calls.list.empty())
+            if (!out.reasoning.empty() || !out.text.empty() || !out.calls.list.empty())
                 throw std::logic_error("Expected a single leading reasoning block.");
-            out.encrypted_reasoning = seal_reasoning(tokens);
+            out.reasoning = block;
             return true;
         };
         sink.text = [&](std::string_view piece) {

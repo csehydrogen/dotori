@@ -241,8 +241,7 @@ std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const 
         if (role == "user") control("[INST]");
         if (role == "assistant" && !messages[i].reasoning.empty()) {
             control("[THINK]");
-            const auto& reasoning = messages[i].reasoning;
-            ids.insert(ids.end(), reasoning.begin(), reasoning.end());
+            impl_->append(messages[i].reasoning, ids);
             control("[/THINK]");
         }
         const auto start = i;
