@@ -11,7 +11,7 @@ struct Options {
     unsigned batch = 32;
     bool cache = true;
     unsigned slots = 1;
-    std::size_t prefix_budget = 1ull << 30; // Bytes for shared, copied checkpoints.
+    unsigned kv_pages = 0; // Optional lower cap for testing constrained pools.
 };
 
 // Concurrent callers share one Metal worker. Each caller runs its own sink.

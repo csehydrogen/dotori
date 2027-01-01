@@ -1,5 +1,4 @@
 """Run with python3 tests/http_test.py /path/to/http_fixture."""
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
 from http.client import HTTPConnection
 import json
@@ -75,6 +74,10 @@ class Fixture(unittest.TestCase):
         cls.process.terminate()
         cls.process.wait(timeout=4)
         cls.process.stdout.close()
+
+    def expect_engine_event(self, name):
+        self.assertTrue(select.select([self.process.stdout], [], [], 3)[0], name)
+        self.assertEqual(self.process.stdout.readline(), name + b"\n")
 
     def call(self, body=None, status=200, path=CHAT, **options):
         actual, mime, output = request(self.port, path, body, **options)
@@ -422,7 +425,7 @@ class HttpTest(Fixture):
                     self.fail("Missing progress event")
         finally:
             conn.close()
-        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "1")
+        self.expect_engine_event(b"cancelled")
 
     def test_codex_optional_cached_search(self):
         cached = {"type": "web_search", "external_web_access": False}
@@ -744,8 +747,7 @@ class QueueTest(Fixture):
             body = chat if path == CHAT else response
             conn.request("POST", path, json.dumps(body("hold", stream=stream)),
                          {"Content-Type": "application/json"})
-            self.assertTrue(select.select([self.process.stdout], [], [], 3)[0])
-            self.assertEqual(self.process.stdout.readline(), b"generating\n")
+            self.expect_engine_event(b"generating")
             return conn
 
         active = start(True)
@@ -755,25 +757,25 @@ class QueueTest(Fixture):
         self.assertIn(b'"role":"assistant"', reply.readline())
         self.assertEqual(reply.readline(), b"\n")
         self.assertIn(b'"content":"ready"', reply.readline())
-        # Fill all other slots. Each call must reach the engine while the first
-        # stream is still live. Disconnecting that stream must unblock waiters
-        # without waiting for the other calls to finish.
+        # Both waiters must reach the engine while all compute slots are busy.
+        # Only the engine knows which request can reuse the available pages.
         for _ in range(self.slots - 1):
             start(False, RESPONSES)
-        # Both endpoints must share the same generation queue and cancellation logic.
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = [pool.submit(request, self.port, CHAT, chat()),
-                       pool.submit(request, self.port, RESPONSES, response()),
-                       pool.submit(request, self.port, RESPONSES, response())]
-            done, pending = wait(futures, timeout=3, return_when=FIRST_COMPLETED)
-            self.assertEqual(len(done), 1)
-            self.assertEqual(done.pop().result()[0], 429)
-            self.assertEqual(self.call(path="/health")["status"], "ok")
-            reply.close()
-            active.close()
-            self.assertEqual([f.result()[0] for f in pending], [200, 200])
-        start(False).close()
-        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "2")
+        waiter = start(False)
+        start(False, RESPONSES)
+        for path, body in ((CHAT, chat()), (RESPONSES, response(stream=True))):
+            error = self.call(body, 429, path)["error"]
+            self.assertEqual(error["type"], "rate_limit_error")
+        self.assertEqual(self.call(path="/health")["status"], "ok")
+        self.call(chat(model="unknown"), 400)
+        waiter.close()
+        self.expect_engine_event(b"cancelled")
+        reply.close()
+        active.close()
+        self.expect_engine_event(b"cancelled")
+        # Freed tickets are usable while other requests are still pending.
+        self.call(chat())
+        self.call(response(), path=RESPONSES)
         active = start(True, RESPONSES)
         with active.getresponse() as reply:
             for line in reply:
@@ -782,7 +784,7 @@ class QueueTest(Fixture):
             else:
                 self.fail("Expected an incremental Responses text delta")
         active.close()
-        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "3")
+        self.expect_engine_event(b"cancelled")
 
 
 class ConcurrentQueueTest(QueueTest):

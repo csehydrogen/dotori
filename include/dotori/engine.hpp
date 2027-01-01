@@ -52,6 +52,8 @@ struct Stats {
     bool stopped = false;
     int reasoning_tokens = 0;
     int cached_tokens = 0;
+    unsigned peak_batch = 1;
+    unsigned kv_stalls = 0;
 };
 enum class ToolMarker { call, arguments };
 struct Sink {

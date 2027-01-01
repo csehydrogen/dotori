@@ -9,7 +9,7 @@ LDLIBS += -framework Foundation -framework Metal $(PCRE_LIBS)
 HTTP_OBJS = build/http.o build/responses.o build/responses_request.o
 ENGINE_OBJS = build/gguf.o build/tokenizer.o build/gpu.o build/nano.o
 OBJS = build/main.o $(HTTP_OBJS) $(ENGINE_OBJS)
-TESTS = build/compile build/core build/linear build/gguf_test build/http_fixture
+TESTS = build/memory_test build/compile build/core build/linear build/gguf_test build/http_fixture
 .PHONY: all serve serve-mtp test test-model bench-quick bench clean
 all: build/dotori
 
@@ -45,6 +45,8 @@ build/dotori: $(OBJS)
 
 build/compile build/core build/linear: build/%: tests/%.cpp build/gpu.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/gpu.o $(LDLIBS) -o $@
+build/memory_test: tests/memory_test.cpp | build
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< -o $@
 build/gguf_test: tests/gguf_test.cpp build/gguf.o
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) $< build/gguf.o $(LDLIBS) -o $@
 build/tokenizer_test: tests/tokenizer_test.cpp build/tokenizer.o build/gguf.o
@@ -56,6 +58,7 @@ build/http_fixture: tests/http_fixture.cpp $(HTTP_OBJS)
 
 test: build/dotori $(TESTS)
 	build/gguf_test
+	build/memory_test
 	build/compile kernels/iq_tables.metal kernels/linear.metal kernels/nano.metal
 	build/core kernels/nano.metal
 	build/linear kernels

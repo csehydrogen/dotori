@@ -35,13 +35,13 @@ The earlier 512/256 benchmark used an 8,192-token context on the same hardware. 
 | --- | ---: | ---: | ---: | --- |
 | Conversation | 20% | 9.97 s | 63.6% | Update a trip itinerary, write a checklist, then recall the new meeting time. |
 | Coding | 35% | 36.56 s | 69.6% | Request two source files sequentially, diagnose a bug, then write a regression test. |
-| Long session | 20% | 187.50 s | 60.3% | Read two CI log excerpts, then recall both failures after crossing the cache budget. |
+| Long session | 20% | 187.50 s | 60.3% | Read two CI log excerpts, then recall both failures in a 51,468-token history. |
 | Subagents | 15% | 10.42 s | 49.7% | Launch two workers, generate a parent wait call concurrently, then combine both answers. |
 | Background | 10% | 24.26 s | 0% | Start a short interactive request as the first text of a background review becomes visible. |
 
 Each trial issued 17 requests with 191,400 cumulative input tokens and 1,737 generated tokens. The median foreground request during the background review took 0.69 seconds. All three trials reached three-way decoding during the subagent scenario.
 
-The longest prompt is 51,468 tokens. The final turn adds only 18 tokens, but the previous prompt exceeds the 1 GiB shared checkpoint budget. This case exercises the cache boundary and leaves full-window stress testing for a separate run.
+The longest prompt is 51,468 tokens. The final turn adds only 18 tokens. The previous prompt exceeded the original 1 GiB shared checkpoint budget. This case checks long-prefix reuse in the [shared page pool](../README.md#prompt-cache). It leaves full-window stress testing for a separate run.
 
 The weights are initial priorities for a personal assistant. Each trial keeps the cache enabled throughout the five scenarios. The first request in each starts with a distinct prompt. Follow-up turns replay visible messages, calls and results. Each response must finish naturally within a 2,048-token ceiling. The benchmark checks expected results and tool arguments.
 
@@ -316,6 +316,22 @@ For `make bench BENCH_ARGS="--repeat 3"`, we used the same ten serial requests a
 | **Weighted session score** | 186.57 | 191.49 | +2.6% |
 
 The last long-session turn reused 51,424 tokens in each trial. Decode throughput on that turn rose from 80.6 to 87.1 tokens/s. Prefill still dominated the long session, whose total time rose by 0.1%. All 51 requests matched the reference outputs, tool arguments and token counts. Every trial reached three simultaneous decodes.
+
+### Alternating long sessions with paged KV
+
+The regular benchmark exercises one long history. To check retention across unrelated turns, we alternated two 51,468-token prompts on one fresh server. Each exceeded the former 1 GiB checkpoint budget. We used IQ3_S, three slots, 32-token chunks and greedy decoding without MTP on the M5 Max.
+
+Both prompts used the [secret-word fixture](../tests/model_test.py) with 51,434 repetitions of a single padding token. We sent MAPLE with red padding and BIRCH with blue padding, then repeated both in the same order. Finally, we shortened the MAPLE padding to 50,000 repetitions. Each turn allowed 128 output tokens.
+
+| Turn | Input | Reused | Prefilled | Wall time |
+| --- | ---: | ---: | ---: | ---: |
+| MAPLE | 51,468 | 0 | 51,468 | 78.65 s |
+| BIRCH | 51,468 | 0 | 51,468 | 69.39 s |
+| MAPLE replay | 51,468 | 51,456 | 12 | 0.50 s |
+| BIRCH replay | 51,468 | 51,456 | 12 | 0.43 s |
+| MAPLE edit | 50,034 | 49,152 | 882 | 1.64 s |
+
+Both replays matched their original replies and output lengths. The edit reused an intermediate checkpoint. These timings come from one run and compare cold requests with replays on the same build.
 
 ## Reading results
 

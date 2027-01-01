@@ -124,40 +124,44 @@ Reasoning is plaintext. Clients and request logs may retain sensitive content. D
 
 During [Codex compaction](docs/sessions.md#context-and-compaction), Dotori can restore omitted definitions from a matching checkpoint. This preserves the prompt prefix while keeping the summary text-only. Restored tokens count toward input usage. Ordinary requests without tools never inherit a catalog.
 
-Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
+Dotori saves the recurrent state and convolution history before the final prompt chunk. A matching request restores the longest available checkpoint and processes the remaining tokens for fresh logits. Speculative decoding matches one extra input token already consumed by the draft.
 
-Shared checkpoints have a 1 GiB budget across local clients. Dotori evicts the least recently used checkpoints first. Each holds token IDs, attention keys and values, index keys, recurrent state and convolution history.
+Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. A speculative draft that trails the target cannot supply that checkpoint.
 
-Beyond roughly 50,000 tokens without MTP, a checkpoint exceeds that budget. Dotori can keep one such checkpoint in the last slot to finish when the worker becomes idle. It leaves attention buffers in place and copies only token IDs and about 30 MiB of recurrent state and convolution history. The next request can reuse that slot if its prefix and draft mode match. On a miss, Dotori frees the slot's buffers and checks for a shorter shared checkpoint. Restarting the server clears both caches.
+All sessions share one pool of FP32 attention pages. A checkpoint references those pages and stores its token IDs and about 30 MiB of recurrent state in additional pool pages. Appending to a shared partial page copies that page first. A complete page stays shared across matching live requests and checkpoints.
+
+When space runs out, Dotori removes the least recently used checkpoints. Active requests keep their pages. Checkpoints are optional and disappear on restart. With `--no-cache`, live generations still use the pool and release their pages on completion.
 
 Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
 
 ### Continuous batching
 
-Both API routes share three active slots by default. Use `--slots 1` for serial execution or `--slots 2` for a smaller memory footprint. Two more requests can wait in FIFO order. Further requests get HTTP 429. The unauthenticated API binds to 127.0.0.1. Tool execution and image input are unsupported.
+Both API routes share three active slots by default. Use `--slots 1` for serial execution or `--slots 2` for two active requests. HTTP accepts up to the slot count plus two outstanding requests, then returns 429. The unauthenticated API binds to 127.0.0.1. Tool execution and image input are unsupported.
 
-Each iteration processes at most one prompt chunk per prefilling request, then decodes one token per ready sequence in a shared Metal pass. Requests can join or leave between iterations. A later request can wait for an upcoming shared checkpoint. Oversized checkpoints are private to their slot. HTTP threads handle streaming and disconnects independently of the Metal worker.
+Each iteration processes at most one prompt chunk per prefilling request, then decodes ready sequences together. Requests can join or leave between iterations. Slots have separate page tables and recurrent state. They share model weights, projection scratch space and the page pool.
 
-Each slot has separate attention, convolution and recurrent state. Slots share model weights and projection scratch space. The live KV cache grows during prefill and decoding, including when restoring a checkpoint. The log field `kv_capacity` reports allocated positions for that request. An idle slot holding an oversized checkpoint retains this allocation in addition to the shared cache. Use `--no-cache` to release all KV buffers after each request.
+The scheduler considers requests that fit and prefers the longest reusable prefix, then the fewest additional pages, then arrival order. A sibling can wait for a common checkpoint. After four bypasses, an older request gets priority over later arrivals. Requests sharing a tool catalog scope stay ordered.
 
-Server logs show `batched_steps` for the number of shared decode steps and `peak_batch` for the largest group that included the request. Per-request times overlap and include time spent waiting for peers. Use wall time for the entire workload.
+Server logs show `queue_s` through admission, `batched_steps` for shared decode steps and `peak_batch` for the largest decode group. `kv_capacity` counts mapped positions per request and `kv_copies` counts its partial page copies. `kv_stalls` counts pauses while waiting for safe KV growth. `kv_used` and `kv_committed` count occupied and allocated pool pages before release. `kv_evictions` counts checkpoint evictions since startup. Request times overlap, so use wall time for the entire workload.
 
 ### Memory budget
 
 Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the larger of the prefill chunk size, slot count and two speculative verification rows. A long prompt reuses the same buffers for each chunk. The attention index uses additional temporary scores proportional to the largest live capacity and chunk size.
 
-Dotori budgets separately for the shared checkpoint cache, recurrent snapshots and a 1 GiB host allowance. The remaining space covers live FP32 KV, one overlapping buffer during growth and both copies of the index scores during resize. Buffers grow on demand. The host allowance estimates runtime, tokenizer and request memory. Actual process memory can vary, so 8 GiB of free memory is not guaranteed.
+Dotori reserves 1 GiB for the host and allows both old and new index score buffers during resizing. The remaining space sets the shared pool limit. The host allowance estimates runtime, tokenizer and request memory. Actual process memory can vary, so 8 GiB of free memory is not guaranteed.
 
-Measured with IQ3_S, three slots, a 32-token prefill chunk and the default checkpoint cache on the development Mac.
+Each page holds 256 positions across all attention layers, including index keys. A page costs 5 MiB, or 5.625 MiB with MTP. Dotori allocates Metal buffers in segments of up to 16 pages on demand and releases empty segments when requests finish. Growing the pool leaves existing pages in place.
 
-| Configuration | Weights and fixed buffers | KV per position | Live KV budget | Shared positions |
-| --- | ---: | ---: | ---: | ---: |
-| Default | 37.41 GiB | 20 KiB | 15.48 GiB | 811,776 |
-| With MTP | 40.79 GiB | 22.5 KiB | 12.39 GiB | 577,280 |
+Measured with IQ3_S, three slots and a 32-token prefill chunk on the development Mac.
 
-Loading the draft reserves space for it even when sampling disables speculation. Changing weights, batch size, slots or caching can change the limit. A cache miss still needs KV during prefill, so recomputing the prompt cannot bypass physical capacity.
+| Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Default | 37.41 GiB | 20 KiB | 17.37 GiB | 3,557 | 910,592 |
+| With MTP | 40.79 GiB | 22.5 KiB | 14.05 GiB | 2,558 | 654,848 |
 
-Each request reserves its entire prompt before prefill. Dotori permits KV growth only when the remaining space allows every request to finish in some order at its output limit. A waiting request keeps its KV intact. A generation releases its reservation when it stops, including for a tool call or cancellation. The session can continue later using any surviving checkpoint. Large output limits can serialize requests.
+These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even when sampling disables speculation. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
+
+Each request reserves its prompt before prefill. The scheduler counts shared full pages once and reserves private space for writable tails. It permits growth only when every active request can finish in some order at its output limit. Otherwise, a request waits with its KV intact. A generation releases its reservation when it stops, including for a tool call or cancellation. Large output limits can serialize requests.
 
 ## Execution
 
@@ -182,6 +186,6 @@ See [benchmarking](docs/benchmarking.md) for the measurements, score calculation
 
 `make test` runs synthetic GGUF, GPU numerical, local HTTP and benchmark tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
-`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. It also checks shared prefix reuse, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
+`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. Small pools force two decoders to pause and resume, share pages and survive eviction. Tests also cover branching prompts, committed output replay, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

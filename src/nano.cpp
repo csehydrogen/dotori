@@ -2,8 +2,8 @@
 #include "dotori/gguf.hpp"
 #include "dotori/gpu.hpp"
 #include "dotori/linear.hpp"
-#include "dotori/memory.hpp"
 #include "dotori/tokenizer.hpp"
+#include "kv_pool.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -30,6 +30,7 @@ namespace {
 using U = uint32_t;
 using Clock = std::chrono::steady_clock;
 constexpr U max_slots = 3;
+constexpr U checkpoint_interval = 16384;
 constexpr size_t memory_budget = 56ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
@@ -96,14 +97,16 @@ struct Weights {
     }
 };
 struct Prefix {
-    U pos;
-    bool speculate;
-    std::vector<int> key;
-    std::unique_ptr<std::byte[]> state;
-    size_t bytes;
+    U pos = 0;
+    bool speculate = false;
+    // Full attention pages are shared. Checkpoint data starts with the
+    // token key in the first snapshot page, followed by the recurrent state.
+    std::vector<U> pages, snapshot;
+    std::span<const int> key;
     std::optional<ToolScope> scope;
     ToolSpan tools;
 
+    bool identical(std::span<const int> prompt) const { return std::ranges::equal(key, prompt); }
     bool matches(std::span<const int> prompt, bool draft) const {
         // A scoped key also retains the final prompt batch for catalog validation.
         return speculate == draft && pos < prompt.size() &&
@@ -120,16 +123,21 @@ struct Prefix {
     }
 };
 struct LayerState {
-    Buffer k, v, index_k;
+    Buffer table;
+    uint64_t* addresses = nullptr;
+    U page_layer = 0;
     Buffer memory, history, saved_memory, saved_history;
 };
 struct State {
     LayerState cache[layers + 1];
     Buffer hidden;
-    U capacity = 0;
-    KvClaim claim;
-    // For an oversized prefix, KV stays in this slot. Only recurrent state is copied.
-    std::optional<Prefix> resident;
+    std::vector<U> pages;
+    U held = 0, limit = 0;
+    // A partially filled last page will be copied before either child
+    // appends. Charge it as private even while both tables still alias it.
+    KvClaim claim(U pos) const {
+        return {held, limit, std::span(pages).first(std::min(U(pages.size()), pos / KvPool::tokens))};
+    }
 };
 
 // The Metal worker owns the live state. Queue usage with each token or prefill
@@ -144,7 +152,11 @@ struct Sequence {
     State* state = nullptr;
     float temperature, min_p_offset;
     U pos = 0, remaining, last = 0, accepted = 0, tested = 0;
-    U batched_steps = 0, peak_batch = 1;
+    U batched_steps = 0;
+    U bypasses = 0, copies = 0, branch = 0;
+    bool blocked = false;
+    double queue_s = 0;
+    std::vector<int> decoded;
     int current = -1, previous = -1;
     bool speculate;
     bool tools_enabled;
@@ -165,6 +177,11 @@ struct Sequence {
 
     void send(int token) {
         std::lock_guard lock(mutex);
+        // A queued heartbeat already allows the caller to detect a disconnect.
+        // Preserve distinct prefill progress and every generated token.
+        if (token < 0 && !output.empty() && output.back().token < 0 &&
+            output.back().stats.prompt_tokens == stats.prompt_tokens)
+            return;
         output.push_back({token, stats});
         changed.notify_one();
     }
@@ -200,17 +217,21 @@ struct Nano::Impl {
     std::unique_ptr<GGUF> draft;
     Tokenizer tokenizer;
     GPU gpu;
+    KvPool pool{gpu};
     Weights target;
     std::unique_ptr<Weights> auxiliary;
     std::array<Matrix, layers> decode_routers{};
     std::array<State, max_slots> states;
+    // Keep submissions from one tool window ordered through tokenization.
+    std::array<std::mutex, 32> scope_locks;
     std::mutex mutex;
     std::condition_variable changed;
     std::deque<std::shared_ptr<Sequence>> pending;
+    std::vector<std::shared_ptr<Sequence>> active;
     bool shutdown = false;
     std::thread worker;
     std::list<Prefix> prefixes;
-    size_t prefix_bytes = 0;
+    U evictions = 0;
     Buffer tokens, streams, normed, shortcut, update, q, k, v, gate, alpha, beta, conv, attn;
     Buffer shared, wide, latent, router, id, probs, up, down, merged, grouped;
     Buffer index_q, index_gate, index_norm, index_scores, selected, decode_scores;
@@ -248,8 +269,16 @@ struct Nano::Impl {
         const U b = std::max(o.batch, outputs);
         for (auto& state : std::span(states).first(o.slots)) {
             state.hidden = floats(b * D);
-            for (U i = 0; i < layers; i++) {
-                if (mqa(i)) continue;
+            U page_layer = 0;
+            state.pages.reserve(div_up(opt.context, KvPool::tokens));
+            for (U i = 0; i < layers + unsigned(bool(draft)); i++) {
+                if (mqa(i)) {
+                    auto& layer = state.cache[i];
+                    layer.page_layer = page_layer++;
+                    layer.table = gpu.allocate(div_up(opt.context, KvPool::tokens) * sizeof(uint64_t));
+                    layer.addresses = static_cast<uint64_t*>(gpu.host(layer.table));
+                    continue;
+                }
                 auto& s = state.cache[i];
                 s.memory = floats(state_size);
                 s.history = floats(conv_size);
@@ -305,89 +334,126 @@ struct Nano::Impl {
         worker.join();
     }
     Buffer floats(size_t n) { return gpu.allocate(n * sizeof(float)); }
-    void kv_layer(LayerState& s, auto visit) const {
-        visit(s.k, 256 * sizeof(float));
-        visit(s.v, 256 * sizeof(float));
-        if (opt.context > 2048) visit(s.index_k, 128 * sizeof(float));
-    }
-    void kv_buffers(State& state, bool speculate, auto visit) const {
-        for (U i = 0; i < layers + unsigned(speculate); ++i)
-            if (mqa(i)) kv_layer(state.cache[i], visit);
-    }
     void configure_memory() {
-        // Account for weights once, plus fixed Metal buffers, the shared LRU,
-        // and resident recurrent snapshots (including one replacement in flight).
+        // The model, tables, chunk-sized activations and live recurrent buffers
+        // are already allocated. Snapshots compete directly with KV for pages.
         const auto fixed = std::max(gpu.buffer_bytes(), gpu.allocated_bytes());
-        const auto snapshot = state_bytes(states[0], 0, bool(draft)) + opt.context * sizeof(int);
-        const auto resident = opt.cache ? (opt.slots + 1) * snapshot : 0;
-        constexpr size_t host_reserve = 1ull << 30; // Tokenizer, requests, runtime and allocation rounding.
-        const auto base = fixed + resident + host_reserve;
-        const auto shared = opt.cache ? opt.prefix_budget : 0;
-        if (base >= memory_budget || shared >= memory_budget - base)
+        constexpr size_t host_reserve = 1ull << 30;
+        const U attention_layers = draft ? 9 : 8;
+        const size_t bytes = KvPool::layer_bytes * attention_layers;
+        // Only one sequence uses score scratch at a time. Allow both
+        // page-rounded allocations to coexist while the score buffer grows.
+        auto scratch = [&](U pages) -> size_t {
+            const U tokens = std::min(pages, pages_for(opt.context)) * KvPool::tokens;
+            if (tokens <= 2048) return 0;
+            return 2 * GPU::allocation_size(tokens * sizeof(float) * std::max(opt.batch, 2u));
+        };
+        if (fixed + host_reserve >= memory_budget)
             throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
-
-        // Growth replaces one layer buffer at a time. Reserve the largest
-        // overlap, and both copies of the shared index scratch during resize.
-        size_t row = 0, largest = 0;
-        kv_buffers(states[0], bool(draft), [&](Buffer, size_t width) {
-            row += width;
-            largest = std::max(largest, width);
-        });
-        const size_t scratch = opt.context > 2048 ? 2 * sizeof(float) * std::max(opt.batch, 2u) : 0;
-        kv_limit = (memory_budget - base - shared) / (row + largest + scratch) / 256 * 256;
-        if (!kv_limit) throw std::invalid_argument("no KV space in 56 GiB budget");
+        const auto available = memory_budget - fixed - host_reserve;
+        U pages = std::min<U>(max_kv_pages, available / bytes);
+        if (opt.kv_pages) pages = std::min(opt.kv_pages, pages);
+        while (pages && pages * bytes + scratch(pages) > available)
+            --pages;
+        if (!pages) throw std::invalid_argument("no KV space in 56 GiB budget");
+        pool.configure(pages, attention_layers);
+        kv_limit = pages * KvPool::tokens;
         std::cerr << "Memory: budget=" << memory_budget << " fixed=" << fixed
-                  << " shared=" << shared << " snapshots=" << resident
-                  << " host_reserve=" << host_reserve << " replacement=" << kv_limit * largest
-                  << " index_scratch=" << kv_limit * scratch << " kv_bytes=" << kv_limit * row
-                  << " kv_positions=" << kv_limit << '\n';
+                  << " host_reserve=" << host_reserve << " index_scratch=" << scratch(pages)
+                  << " kv_bytes=" << pages * bytes << " kv_pages=" << pages << " kv_positions=" << kv_limit
+                  << '\n';
     }
-    // The catalog reports the configured model window. Admission and growth
-    // must also respect how much KV one generation can actually hold.
     U generation_limit() const { return std::min(opt.context, kv_limit); }
-    U rounded(U rows) const { return std::min(generation_limit(), div_up(rows, 256) * 256); }
 
-    // A reservation covers a complete prompt. Output grows only while some
-    // order can finish every active request, even at their output limits.
-    bool claim(State& slot, U rows, U limit) {
-        KvClaim next{std::max({slot.claim.held, slot.capacity, rounded(rows)}), rounded(limit)};
-        if (next.held == slot.claim.held && next.limit == slot.claim.limit) return true;
-        std::array<KvClaim, max_slots> claims;
-        for (U i = 0; i < max_slots; ++i)
-            claims[i] = &states[i] == &slot ? next : states[i].claim;
-        if (!can_finish(claims, kv_limit)) return false;
-        slot.claim = next;
-        return true;
-    }
-    // Grow only between completed dispatches. Keep each layer contiguous and
-    // replace one buffer at a time, so growth never duplicates the whole slot.
-    bool reserve_kv(Sequence& seq, U needed) {
-        auto& state = *seq.state;
-        if (needed > state.capacity) {
-            if (needed > generation_limit()) throw std::logic_error("invalid KV position");
-            const U growth = std::clamp(state.capacity / 2, 256u, 65536u);
-            const U target = std::max(needed, state.capacity + growth);
-            U capacity = rounded(target);
-            if (capacity > state.claim.held && !claim(state, capacity, state.claim.limit)) {
-                if (!claim(state, needed, state.claim.limit)) return false;
-                capacity = state.claim.held;
-            }
-            kv_buffers(state, seq.speculate,
-                       [&](Buffer& b, size_t width) { gpu.resize(b, capacity * width, seq.pos * width); });
-            state.capacity = capacity;
+    static U pages_for(U rows) { return div_up(rows, KvPool::tokens); }
+    void map_page(State& state, U logical, U id) {
+        for (U i = 0; i < layers + unsigned(bool(draft)); ++i) {
+            if (!mqa(i)) continue;
+            auto& layer = state.cache[i];
+            layer.addresses[logical] = pool.address(id) + layer.page_layer * KvPool::layer_bytes;
         }
-        // Shared scratch is released at idle, even if a slot keeps its KV.
-        if (state.capacity > 2048 && state.capacity > index_stride) {
-            gpu.resize(index_scores, sizeof(float) * state.capacity * std::max(opt.batch, 2u));
-            index_stride = state.capacity;
-        }
-        return true;
     }
     void release_kv(State& state) {
-        state.resident.reset();
-        // Include any partially grown buffers after an allocation failure.
-        kv_buffers(state, bool(draft), [&](Buffer& b, size_t) { gpu.resize(b, 0); });
-        state.capacity = 0;
+        for (U id : state.pages)
+            pool.release(id, true);
+        state.pages.clear();
+        state.held = state.limit = 0;
+    }
+    void drop(Prefix& p) {
+        for (U id : p.pages)
+            pool.release(id, false);
+        for (U id : p.snapshot)
+            pool.release(id, false);
+    }
+    void evict() {
+        drop(prefixes.back());
+        prefixes.pop_back();
+        ++evictions;
+    }
+    template <typename Allocate> auto allocate_live(Allocate allocate) {
+        try {
+            return allocate();
+        } catch (const std::runtime_error&) {
+            // A real allocation can fail below the process budget. Release
+            // optional state, then retry once without dropping a live page.
+            while (!prefixes.empty())
+                evict();
+            pool.trim();
+            return allocate();
+        }
+    }
+    U allocate_page() {
+        while (!pool.free_pages() && !prefixes.empty())
+            evict();
+        if (!pool.free_pages()) throw std::logic_error("missing reserved KV page");
+        return allocate_live([&] { return pool.take(true); });
+    }
+    bool fits(const Sequence* replace, KvClaim candidate, unsigned* extra = nullptr) const {
+        std::array<KvClaim, max_slots> claims{};
+        U i = 0;
+        for (const auto& seq : active)
+            if (seq.get() != replace) claims[i++] = seq->state->claim(seq->pos);
+        claims.back() = candidate;
+        return can_finish(claims, pool.capacity(), extra);
+    }
+    bool reserve_kv(Sequence& seq, U needed) {
+        auto& slot = *seq.state;
+        const U count = pages_for(needed);
+        if (count > slot.held) {
+            auto next = slot.claim(seq.pos);
+            next.held = count;
+            if (count > slot.limit) throw std::logic_error("invalid KV reservation");
+            if (!fits(&seq, next)) return false;
+            slot.held = count;
+        }
+        // No command buffer is in flight. Copy a shared tail before writing
+        // through it, or recover exclusive ownership by evicting its snapshot.
+        if (seq.pos % KvPool::tokens) {
+            auto& id = slot.pages[seq.pos / KvPool::tokens];
+            while (pool.shared(id) && !pool.free_pages() && !prefixes.empty())
+                evict();
+            if (pool.shared(id)) {
+                const U copy = allocate_page();
+                std::memcpy(pool.data(copy), pool.data(id), pool.page_bytes());
+                pool.release(id, true);
+                id = copy;
+                map_page(slot, seq.pos / KvPool::tokens, id);
+                ++seq.copies;
+            }
+        }
+        while (slot.pages.size() < count) {
+            U id = allocate_page();
+            map_page(slot, U(slot.pages.size()), id);
+            slot.pages.push_back(id);
+        }
+        pool.bind();
+        const U capacity = U(slot.pages.size()) * KvPool::tokens;
+        if (capacity > 2048 && capacity > index_stride) {
+            allocate_live(
+                [&] { gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, 2u)); });
+            index_stride = capacity;
+        }
+        return true;
     }
     static Buffer rows(Buffer b, U start, U count, U width = D) {
         return b.slice(4ull * start * width, 4ull * count * width);
@@ -484,21 +550,31 @@ struct Nano::Impl {
         linear(w.matrix("attn_output", 1536, D), attn, update, n);
     }
 
-    void fill_kv(const Weights& w, U layer, LayerState& s, U n, U pos, Buffer input, Buffer query = {}) {
+    void fill_kv(const Weights& w, U layer, State& slot, U n, U pos, Buffer input, Buffer query = {}) {
+        auto& s = slot.cache[layer];
+        // Most projections write straight into one page. Only a chunk or
+        // speculative pair that straddles a page needs a scatter dispatch.
+        U offset = pos % KvPool::tokens;
+        bool split = offset + n > KvPool::tokens;
+        auto page = pool.layer(slot.pages[pos / KvPool::tokens], s.page_layer);
+        auto keys = split ? rows(v, 0, n, 256) : rows(page, offset, n, 256);
+        auto values = split ? rows(v, n, n, 256) : rows(page, KvPool::tokens + offset, n, 256);
         mixer(w, layer, input, n,
               {query.bytes ? w.matrix("attn_q", D, 4096).mixer(query) : MixerProjection{},
-               w.matrix("attn_k", D, 256).mixer(rows(s.k, pos, n, 256)),
-               w.matrix("attn_v", D, 256).mixer(rows(s.v, pos, n, 256)),
+               w.matrix("attn_k", D, 256).mixer(keys), w.matrix("attn_v", D, 256).mixer(values),
                opt.context > 2048 ? w.matrix("indexer.attn_k", D, 128).mixer(k) : MixerProjection{}});
         if (opt.context > 2048) {
-            norm(k, w.floats("indexer.k_norm.weight", 128), rows(s.index_k, pos, n, 128), n, 128,
+            auto index = split ? index_norm : rows(page, 4 * KvPool::tokens + offset, n, 128);
+            norm(k, w.floats("indexer.k_norm.weight", 128), index, n, 128,
                  w.floats("indexer.k_norm.bias", 128));
         }
+        if (split) gpu.launch("store_kv", {n}, 256, {keys, values, index_norm, s.table, pos});
     }
 
-    void prepare_attention(const Weights& w, U layer, LayerState& s, U pos, U row, U n, Buffer query = {}) {
+    void prepare_attention(const Weights& w, U layer, State& slot, U pos, U row, U n, Buffer query = {}) {
+        auto& s = slot.cache[layer];
         auto input = rows(normed, row, n);
-        fill_kv(w, layer, s, n, pos, input, query);
+        fill_kv(w, layer, slot, n, pos, input, query);
         if (pos + n > 2048) {
             norm(input, w.floats("indexer.q_norm.weight", D), index_norm, n, D,
                  w.floats("indexer.q_norm.bias", D));
@@ -508,7 +584,7 @@ struct Nano::Impl {
             });
             Arg shape(pos, index_stride);
             gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
-                       {index_q, s.index_k, index_gate, index_scores, shape});
+                       {index_q, s.table, index_gate, index_scores, shape});
             gpu.launch("select_keys", {n}, 256, {index_scores, rows(selected, row, n, 2048), shape});
         }
     }
@@ -517,27 +593,27 @@ struct Nano::Impl {
         if (batch.size() == 1) {
             // Draft prediction uses hidden rows immediately preceding the target position.
             const U pos = batch.front()->pos - (layer == layers ? n : 0);
-            prepare_attention(w, layer, first, pos, 0, n, q);
+            prepare_attention(w, layer, *batch.front()->state, pos, 0, n, q);
             if (n == 1) {
                 gpu.launch("decode_scores", {div_up(std::min(pos + 1, 2048u), 8)}, 256,
-                           {q, first.k, selected, decode_scores, pos});
-                gpu.launch("decode_values", {16}, 256, {decode_scores, first.v, selected, attn, pos});
+                           {q, first.table, selected, decode_scores, pos});
+                gpu.launch("decode_values", {16}, 256, {decode_scores, first.table, selected, attn, pos});
             } else {
                 const bool paired = n >= 8;
                 gpu.launch(paired ? "prefill_mqa" : "causal_mqa", {paired ? 8u : 16u, n}, 256,
-                           {q, first.k, first.v, selected, attn, pos});
+                           {q, first.table, selected, attn, pos});
             }
         } else {
-            // Decode queries share a projection, but each sequence has its own KV buffers.
+            // Decode queries share a projection. Each sequence has its own page table.
             linear(w.matrix("attn_q", D, 4096), normed, q, n);
             for (U i = 0; i < n; ++i)
-                prepare_attention(w, layer, batch[i]->state->cache[layer], batch[i]->pos, i, 1);
+                prepare_attention(w, layer, *batch[i]->state, batch[i]->pos, i, 1);
             // A two-row dispatch still needs valid bindings for the unused third slot.
             auto& second = batch[1]->state->cache[layer];
             auto& last = batch.back()->state->cache[layer];
             Arg positions(batch[0]->pos, batch[1]->pos, batch.back()->pos, 0);
             gpu.launch("batched_mqa", {16, n}, 256,
-                       {q, selected, attn, positions, first.k, first.v, second.k, second.v, last.k, last.v});
+                       {q, selected, attn, positions, first.table, second.table, last.table});
         }
         linear(w.matrix("attn_output", 4096, D), attn, update, n);
     }
@@ -647,7 +723,7 @@ struct Nano::Impl {
         norm(draft_hidden, w.floats("attn_norm.weight", D), normed, n);
         if (!need_logits) {
             // The only draft block has no downstream layer. Prefill needs just its KV cache.
-            fill_kv(w, layers, seq.state->cache[layers], n, pos, normed);
+            fill_kv(w, layers, *seq.state, n, pos, normed);
             gpu.finish();
             return;
         }
@@ -671,123 +747,184 @@ struct Nano::Impl {
         // KV entries for the rejected position are overwritten on the next step.
     }
 
-    // Only visit live state at a completed batch boundary, after gpu.finish().
-    // The recurrent layers cannot rewind by merely shortening the attention KV.
-    void prefix_buffers(State& state, U kv_rows, bool speculate, auto visit) const {
-        if (kv_rows) kv_buffers(state, speculate, [&](Buffer b, size_t width) { visit(b, kv_rows * width); });
+    // Checkpoint storage is drawn from exactly the same pages as live KV.
+    // The key always fits in one page (at most 4 MiB). The recurrent matrices
+    // and convolution histories continue across the remaining pages.
+    void recurrent(State& slot, const Prefix& prefix, bool save) {
+        size_t offset = prefix.key.size_bytes();
+        auto transfer = [&](Buffer b) {
+            auto* data = static_cast<std::byte*>(gpu.host(b));
+            size_t left = b.bytes;
+            while (left) {
+                size_t part = offset % pool.page_bytes();
+                size_t n = std::min(left, pool.page_bytes() - part);
+                auto* page = pool.data(prefix.snapshot.at(offset / pool.page_bytes())) + part;
+                if (save)
+                    std::memcpy(page, data, n);
+                else
+                    std::memcpy(data, page, n);
+                offset += n;
+                data += n;
+                left -= n;
+            }
+        };
         for (U i = 0; i < layers; ++i) {
             if (mqa(i)) continue;
-            auto& s = state.cache[i];
-            visit(s.memory, s.memory.bytes);
-            visit(s.history, s.history.bytes);
+            transfer(slot.cache[i].memory);
+            transfer(slot.cache[i].history);
         }
     }
 
-    size_t state_bytes(State& state, U kv_rows, bool speculate) const {
-        size_t bytes = 0;
-        prefix_buffers(state, kv_rows, speculate, [&](Buffer, size_t size) { bytes += size; });
-        return bytes;
-    }
-
-    U load_prefix(State& slot, const Prefix& prefix, U kv_rows) {
-        auto* src = prefix.state.get();
-        prefix_buffers(slot, kv_rows, prefix.speculate, [&](Buffer b, size_t bytes) {
-            std::memcpy(gpu.host(b.slice(0, bytes)), src, bytes);
-            src += bytes;
-        });
-        return prefix.pos;
-    }
-
-    // Only the Metal worker reads or changes bindings. The catalog lives in
-    // the key itself, so evicting a checkpoint also evicts its definitions.
+    // Only the worker reads or changes bindings. Evicting a checkpoint also
+    // evicts its catalog. Scope identity alone never authorizes a tool call.
     void clear_catalog(const ToolScope& scope, const Sequence* replay = nullptr) {
-        auto clear = [&](Prefix& p) {
-            if (p.scope != scope) return;
-            if (replay && p.speculate == replay->speculate && p.key == replay->prompt) return;
+        for (auto& p : prefixes) {
+            if (p.scope != scope) continue;
+            if (replay && p.speculate == replay->speculate && p.identical(replay->prompt)) continue;
             p.scope.reset();
-        };
-        for (auto& slot : states)
-            if (slot.resident) clear(*slot.resident);
-        for (auto& p : prefixes) clear(p);
+        }
     }
 
-    // Look up an optional catalog without changing a prompt that may have to wait.
     const Prefix* matching_catalog(const Sequence& seq) const {
         if (!seq.scope) return nullptr;
-        const Prefix* source = nullptr;
-        auto visit = [&](const Prefix& p) {
-            if (p.scope != seq.scope || p.speculate != seq.speculate) return;
-            if (seq.compaction ? p.extends_history(seq.prompt, seq.tools.begin) : p.key == seq.prompt)
-                source = &p;
-        };
-        if (seq.state->resident) visit(*seq.state->resident);
-        for (auto& p : prefixes) visit(p);
-        if (source && seq.compaction) {
-            auto [start, end] = source->tools;
-            // Explicit output budgets take precedence. With the default limit
-            // use the space left by the reconstructed prompt, as for explicit tools.
+        for (auto& p : prefixes) {
+            if (p.scope != seq.scope || p.speculate != seq.speculate) continue;
+            if (!seq.compaction) return p.identical(seq.prompt) ? &p : nullptr;
+            if (!p.extends_history(seq.prompt, seq.tools.begin)) return nullptr;
+            // Explicit output budgets take precedence. Implicit limits use
+            // the space left by the reconstructed prompt.
             const auto minimum = seq.default_compaction_limit ? (seq.speculate ? 3u : 1u) : seq.remaining;
-            if (seq.prompt.size() + (end - start) + minimum > generation_limit()) return nullptr;
+            if (seq.prompt.size() + p.tools.end - p.tools.begin + minimum > generation_limit())
+                return nullptr;
+            return &p;
         }
-        return source;
+        return nullptr;
     }
 
-    U restore_prefix(Sequence& seq) {
-        auto& slot = *seq.state;
-        if (slot.resident) {
-            // For the same draft mode a resident prefix is longer than any shared one.
-            if (slot.resident->matches(seq.prompt, seq.speculate))
-                return load_prefix(slot, *slot.resident, 0);
-            release_kv(slot);
-            slot.claim.held = rounded(U(seq.prompt.size()));
-        }
-        auto best = prefixes.end();
-        for (auto it = prefixes.begin(); it != prefixes.end(); ++it) {
-            if (best != prefixes.end() && it->pos <= best->pos) continue;
-            if (it->matches(seq.prompt, seq.speculate)) best = it;
-        }
-        if (best == prefixes.end()) return 0;
-        // Leave room for the first uncached chunk before copying the checkpoint.
-        if (!reserve_kv(seq, std::min(U(seq.prompt.size()), best->pos + opt.batch)))
-            throw std::logic_error("missing KV reservation for checkpoint");
-        prefixes.splice(prefixes.begin(), prefixes, best);
-        return load_prefix(slot, *best, best->pos);
-    }
-
-    void save_prefix(const Sequence& seq) {
-        auto& slot = *seq.state;
+    void save_prefix(const Sequence& seq, bool boundary) {
         const auto pos = seq.pos;
-        const bool speculate = seq.speculate;
-        const bool scoped = seq.has_catalog();
-        const std::span<const int> prompt = seq.prompt;
-        // Draft row pos-1 already consumed token pos. Include it in the exact match.
-        auto key = scoped ? prompt : prompt.first(pos + unsigned(speculate));
-        // Later prefill and decode only append KV rows. Leave large KV in place
-        // and checkpoint the recurrent layers, which are overwritten every step.
-        const size_t total = key.size_bytes() + state_bytes(slot, pos, speculate);
-        const bool resident = total > opt.prefix_budget;
-        const U kv_rows = resident ? 0 : pos;
-        const size_t bytes = resident ? state_bytes(slot, 0, speculate) : total - key.size_bytes();
-        while (!resident && prefix_bytes + total > opt.prefix_budget) {
-            prefix_bytes -= prefixes.back().bytes;
-            prefixes.pop_back();
-        }
-        auto state = std::make_unique_for_overwrite<std::byte[]>(bytes);
-        auto* dst = state.get();
-        prefix_buffers(slot, kv_rows, speculate, [&](Buffer b, size_t bytes) {
-            std::memcpy(dst, gpu.host(b.slice(0, bytes)), bytes);
-            dst += bytes;
-        });
-        Prefix prefix{pos, speculate, {key.begin(), key.end()}, std::move(state), bytes + key.size_bytes(),
-                      scoped ? seq.scope : std::nullopt, seq.tools};
-        // Keep one active association per window, without dropping reusable KV.
-        if (scoped) clear_catalog(*seq.scope);
-        if (resident) {
-            slot.resident = std::move(prefix);
-        } else {
+        const bool scoped = boundary && seq.has_catalog();
+        // A speculative prefill at row pos-1 already consumed token pos.
+        const U key_size = scoped ? U(seq.prompt.size()) : pos + unsigned(seq.speculate);
+        if (key_size > seq.prompt.size() + seq.decoded.size()) return;
+        constexpr size_t recurrent_bytes = 32ull * (state_size + conv_size) * sizeof(float);
+        const U count =
+            U((recurrent_bytes + key_size * sizeof(int) + pool.page_bytes() - 1) / pool.page_bytes());
+        if (count + pages_for(pos) > pool.capacity()) return;
+        while (pool.free_pages() < count && !prefixes.empty())
+            evict();
+        if (pool.free_pages() < count) return;
+        Prefix prefix;
+        try {
+            prefix.pos = pos;
+            prefix.speculate = seq.speculate;
+            prefix.snapshot.reserve(count);
+            for (U i = 0; i < count; ++i)
+                prefix.snapshot.push_back(pool.take(false));
+            auto* key = reinterpret_cast<int*>(pool.data(prefix.snapshot.front()));
+            const size_t prompt = std::min<size_t>(seq.prompt.size(), key_size);
+            std::copy_n(seq.prompt.begin(), prompt, key);
+            if (key_size > prompt) std::copy_n(seq.decoded.begin(), key_size - prompt, key + prompt);
+            prefix.key = {key, key_size};
+            recurrent(*seq.state, prefix, true);
+            if (scoped) {
+                prefix.scope = seq.scope;
+                prefix.tools = seq.tools;
+                clear_catalog(*seq.scope);
+            }
+            prefix.pages.assign(seq.state->pages.begin(), seq.state->pages.begin() + pages_for(pos));
+            for (auto id : prefix.pages)
+                pool.retain(id, false);
             prefixes.push_front(std::move(prefix));
-            prefix_bytes += total;
+        } catch (const std::exception& e) {
+            // Checkpoint creation is optional. Never fail a live generation
+            // because an idle snapshot could not be materialized.
+            drop(prefix);
+            std::cerr << "Skipping KV checkpoint: " << e.what() << '\n';
         }
+    }
+
+    using Hit = std::list<Prefix>::iterator;
+    struct Plan {
+        Hit hit;
+        const Prefix* catalog = nullptr;
+        std::vector<int> expanded;
+        KvClaim claim;
+        KvCandidate rank;
+    };
+
+    // Defer a sibling outside the active slots until a useful common batch
+    // boundary. If the prompts diverge early, save the branch point itself.
+    bool wait_for_branch(std::span<const int> prompt, bool speculate, U cached) {
+        if (!opt.cache) return false;
+        for (auto& peer : active) {
+            if (peer->speculate != speculate || peer->pos >= peer->prompt.size()) continue;
+            const auto common = std::ranges::mismatch(peer->prompt, prompt).in1 - peer->prompt.begin();
+            if (common <= unsigned(speculate)) continue;
+            const U start = peer->pos;
+            const U final = start + (U(peer->prompt.size()) - 1 - start) / opt.batch * opt.batch;
+            const U end = std::min({U(common) - unsigned(speculate), U(prompt.size()) - 1, final});
+            if (end <= start) continue;
+            const U pos = start + (end - start) / opt.batch * opt.batch;
+            if (pos <= std::max(cached, peer->pos) || (pos < final && pos < KvPool::tokens)) continue;
+            if (!peer->branch || pos < peer->branch) peer->branch = pos;
+            return true;
+        }
+        return false;
+    }
+
+    bool plan(const Sequence& seq, Plan& p) {
+        std::span<const int> prompt = seq.prompt;
+        p.catalog = matching_catalog(seq);
+        if (p.catalog && seq.compaction) {
+            const auto [start, end] = p.catalog->tools;
+            p.expanded = seq.prompt;
+            p.expanded.insert(p.expanded.begin() + start, p.catalog->key.begin() + start,
+                              p.catalog->key.begin() + end);
+            prompt = p.expanded;
+        }
+        p.hit = prefixes.end();
+        p.rank.bypasses = seq.bypasses;
+        for (auto it = prefixes.begin(); it != prefixes.end(); ++it) {
+            if (it->pos > p.rank.reusable && it->matches(prompt, seq.speculate)) {
+                p.hit = it;
+                p.rank.reusable = it->pos;
+            }
+        }
+        if (wait_for_branch(prompt, seq.speculate, p.rank.reusable)) return false;
+        p.claim.held = pages_for(U(prompt.size()));
+        p.claim.limit = pages_for(std::min(generation_limit(), U(prompt.size()) + seq.remaining));
+        if (p.hit != prefixes.end())
+            p.claim.pages = std::span(p.hit->pages).first(p.hit->pos / KvPool::tokens);
+        return fits(nullptr, p.claim, &p.rank.incremental);
+    }
+
+    // No worker dispatch or cache mutation can intervene between planning
+    // and pinning. Only the partial tail needs a private copy on first write.
+    void admit(Sequence& seq, State& slot, Plan& p) {
+        seq.state = &slot;
+        seq.queue_s = std::chrono::duration<double>(Clock::now() - seq.begin).count();
+        if (seq.scope && !seq.compaction) clear_catalog(*seq.scope, &seq);
+        if (!p.expanded.empty()) {
+            seq.prompt = std::move(p.expanded);
+            seq.tools = p.catalog->tools;
+            seq.remaining = std::min(seq.remaining, generation_limit() - U(seq.prompt.size()));
+        }
+        slot.held = p.claim.held;
+        slot.limit = p.claim.limit;
+        if (p.hit == prefixes.end()) return;
+        auto& prefix = *p.hit;
+        prefixes.splice(prefixes.begin(), prefixes, p.hit);
+        for (U id : prefix.pages) {
+            pool.retain(id, true);
+            map_page(slot, U(slot.pages.size()), id);
+            slot.pages.push_back(id);
+        }
+        recurrent(slot, prefix, false);
+        seq.pos = prefix.pos;
+        seq.stats.cached_tokens = int(seq.pos);
+        if (!p.catalog && seq.has_catalog() && seq.pos + opt.batch >= seq.prompt.size())
+            save_prefix(seq, true);
     }
 
     void emit(Sequence& s, int token) {
@@ -798,48 +935,12 @@ struct Nano::Impl {
             s.remaining = 0;
             return;
         }
+        if (opt.cache) s.decoded.push_back(token);
         s.current = token;
         s.send(token);
     }
 
-    // Wait for an older prompt's imminent checkpoint instead of computing a
-    // cold prefix twice. Only older requests can be dependencies.
-    bool shares_prefill(const Sequence& older, const Sequence& next) const {
-        if (!opt.cache || next.compaction || older.speculate != next.speculate) return false;
-        const auto pos = (older.prompt.size() - 1) / opt.batch * opt.batch;
-        if (!pos || older.pos >= pos || next.prompt.size() <= pos) return false;
-        auto key = std::span(older.prompt).first(pos + unsigned(older.speculate));
-        const auto key_bytes = older.has_catalog() ? older.prompt.size() * sizeof(int) : key.size_bytes();
-        if (key_bytes + state_bytes(*older.state, U(pos), older.speculate) > opt.prefix_budget)
-            return false;
-        return std::equal(key.begin(), key.end(), next.prompt.begin());
-    }
-
     void prefill(Sequence& s) {
-        if (s.pos == 0) {
-            const auto* source = matching_catalog(s);
-            const bool restore = source && s.compaction;
-            const auto [start, end] = restore ? source->tools : ToolSpan{};
-            const U size = U(s.prompt.size() + end - start);
-            const U remaining = std::min(s.remaining, generation_limit() - size);
-            if (!claim(*s.state, size, size + remaining)) {
-                s.send(-1);
-                return;
-            }
-            if (restore) {
-                s.prompt.insert(s.prompt.begin() + start, source->key.begin() + start,
-                                source->key.begin() + end);
-                s.tools = source->tools;
-                s.remaining = remaining;
-            }
-            const bool bound = source != nullptr;
-            s.pos = restore_prefix(s);
-            s.stats.cached_tokens = int(s.pos);
-            // An identical prompt can hit another thread's KV and go straight
-            // to the final batch. Record this window's own association too.
-            if (s.pos && !bound && s.has_catalog() && s.pos + opt.batch >= s.prompt.size())
-                save_prefix(s);
-        }
         const std::span<const int> prompt = s.prompt;
         const U n = std::min(opt.batch, U(prompt.size()) - s.pos);
         const bool final = s.pos + n == prompt.size();
@@ -854,8 +955,10 @@ struct Nano::Impl {
             s.last = n - 1;
             emit(s, winner());
         } else {
-            // Replay the final batch for fresh logits and the same batch shapes as a cold run.
-            if (opt.cache && prompt.size() - s.pos <= opt.batch) save_prefix(s);
+            const bool boundary = prompt.size() - s.pos <= opt.batch;
+            if (opt.cache && (boundary || s.pos == s.branch || s.pos % checkpoint_interval < n))
+                save_prefix(s, boundary);
+            if (s.branch <= s.pos) s.branch = 0;
             s.send(-1);
         }
     }
@@ -897,15 +1000,11 @@ struct Nano::Impl {
         advance(batch, {ids, n}, n);
         for (U i = 0; i < n; ++i) {
             auto& s = *batch[i];
-            // A shared step advances only the target. Discard the draft before
-            // any target-only growth. A final single step leaves its prefix valid.
-            if (s.speculate && s.remaining > 1) {
-                s.state->resident.reset();
-                kv_layer(s.state->cache[layers], [&](Buffer& b, size_t) { gpu.resize(b, 0); });
-            }
+            // Shared decode advances only the target. Any saved draft
+            // prefixes have their own references and remain reusable.
             s.speculate = false;
             s.batched_steps += n > 1;
-            s.peak_batch = std::max(s.peak_batch, n);
+            s.stats.peak_batch = std::max(s.stats.peak_batch, n);
             ++s.pos;
             try {
                 emit(s, winner(i));
@@ -933,58 +1032,101 @@ struct Nano::Impl {
         if (stats.completion_tokens > 1 && elapsed > 0)
             std::cerr << " decode_tps=" << (stats.completion_tokens - 1) / elapsed;
         if (s.tested) std::cerr << " accepted=" << s.accepted << "/" << s.tested;
-        std::cerr << " batched_steps=" << s.batched_steps << " peak_batch=" << s.peak_batch
-                  << " kv_capacity=" << s.state->capacity << '\n';
+        std::cerr << " batched_steps=" << s.batched_steps << " peak_batch=" << stats.peak_batch
+                  << " queue_s=" << s.queue_s << " kv_capacity=" << s.state->pages.size() * KvPool::tokens
+                  << " kv_copies=" << s.copies << " kv_stalls=" << stats.kv_stalls
+                  << " kv_used=" << pool.capacity() - pool.free_pages()
+                  << " kv_committed=" << pool.committed_pages() << " kv_evictions=" << evictions << '\n';
+    }
+
+    using Jobs = std::deque<std::shared_ptr<Sequence>>;
+    void admit_waiters(Jobs& waiting, std::vector<State*>& free) {
+        std::erase_if(waiting, [](const auto& job) { return job->cancelled.load() || job->done; });
+        // Retry stalled live growth before allowing new arrivals to take
+        // any pages just released by a peer.
+        const bool blocked = std::any_of(active.begin(), active.end(), [](auto& s) { return s->blocked; });
+        while (!blocked && !waiting.empty() && !free.empty()) {
+            auto best = waiting.end();
+            Plan selected;
+            for (auto it = waiting.begin(); it != waiting.end(); ++it) {
+                auto& s = **it;
+                if (s.done) continue;
+                // Never let a summary overtake a replacement or removal of the
+                // tool catalog. Independent windows are free to pass it.
+                auto same = [&](const auto& other) { return other->scope == s.scope; };
+                if (s.scope && (std::any_of(waiting.begin(), it, same) ||
+                                std::any_of(active.begin(), active.end(), same)))
+                    continue;
+                try {
+                    Plan candidate;
+                    if (plan(s, candidate) &&
+                        (best == waiting.end() || better_candidate(candidate.rank, selected.rank))) {
+                        selected = std::move(candidate);
+                        best = it;
+                    }
+                } catch (...) {
+                    s.finish(std::current_exception());
+                    continue;
+                }
+                // Once an older request has waited through enough admissions,
+                // let active work drain instead of filling behind it again.
+                if (s.bypasses >= max_bypasses) break;
+            }
+            if (best == waiting.end()) break;
+            for (auto it = waiting.begin(); it != best; ++it)
+                ++(*it)->bypasses;
+            auto job = std::move(*best);
+            waiting.erase(best);
+            try {
+                admit(*job, *free.back(), selected);
+                free.pop_back();
+                active.push_back(std::move(job));
+            } catch (...) {
+                release_kv(*job->state);
+                job->finish(std::current_exception());
+            }
+        }
+        for (auto& s : waiting)
+            if (!s->done) s->send(-1);
     }
 
     void schedule() {
         std::vector<State*> free;
         for (auto& state : std::span(states).first(opt.slots))
             free.push_back(&state);
-        std::vector<std::shared_ptr<Sequence>> active;
+        Jobs waiting;
         active.reserve(opt.slots);
         while (true) {
             {
                 std::unique_lock lock(mutex);
-                changed.wait(lock, [&] { return shutdown || !active.empty() || !pending.empty(); });
+                changed.wait(lock, [&] {
+                    return shutdown || !active.empty() || !waiting.empty() || !pending.empty();
+                });
                 if (shutdown) return;
-                while (!pending.empty() && !free.empty()) {
-                    // Revoke old bindings before this turn can wait for shared
-                    // prefill. A later compaction can bypass that wait.
-                    const auto& next = *pending.front();
-                    if (next.scope && !next.compaction) {
-                        clear_catalog(*next.scope, &next);
-                        // Older prefills may still save KV, but cannot rebind it.
-                        for (auto& older : active)
-                            if (older->scope == next.scope) older->scope.reset();
-                    }
-                    active.push_back(std::move(pending.front()));
+                while (!pending.empty()) {
+                    waiting.push_back(std::move(pending.front()));
                     pending.pop_front();
-                    active.back()->state = free.back();
-                    free.pop_back();
                 }
             }
+            admit_waiters(waiting, free);
 
-            // Admit new work every iteration. Bound prefill work per sequence
-            // so an arriving long prompt cannot monopolize the Metal stream.
             Sequence* ready[max_slots];
             auto* end = ready;
-            for (auto it = active.begin(); it != active.end(); ++it) {
-                auto& s = **it;
+            for (auto& job : active) {
+                auto& s = *job;
                 if (s.cancelled) continue;
-                if (!s.pos && std::any_of(active.begin(), it,
-                                          [&](const auto& prev) { return shares_prefill(*prev, s); })) {
-                    s.send(-1);
-                    continue;
-                }
                 try {
                     if (s.pos < s.prompt.size()) prefill(s);
                     if (s.remaining && s.current >= 0) {
                         if (!reserve_kv(s, s.pos + (s.speculate && s.remaining >= 2 ? 2 : 1))) {
-                            // Wait with KV intact. Another sequence can finish and release its claim.
+                            // Preserve the live table. At least one other job
+                            // can reach completion without any eviction.
+                            if (!s.blocked) ++s.stats.kv_stalls;
+                            s.blocked = true;
                             s.send(-1);
                             continue;
                         }
+                        s.blocked = false;
                         *end++ = &s;
                     }
                 } catch (...) {
@@ -992,8 +1134,6 @@ struct Nano::Impl {
                     s.finish(std::current_exception());
                 }
             }
-            // A row can cancel while a peer prefills. Avoid a shared step that
-            // would discard the surviving sequence's draft unnecessarily.
             end = std::remove_if(ready, end, [](Sequence* s) { return s->cancelled.load(); });
             Batch batch(ready, end);
             if (!batch.empty()) {
@@ -1005,20 +1145,22 @@ struct Nano::Impl {
                         s->finish(std::current_exception());
                 }
             }
-            std::erase_if(active, [&](const auto& job) {
+            auto retired = std::erase_if(active, [&](const auto& job) {
                 if (!job->done && job->remaining && !job->cancelled) return false;
-                free.push_back(job->state);
-                job->state->claim = {};
                 if (!job->done) {
+                    // Keep a long committed target continuation. A speculative
+                    // draft still trails its last verified rows at this point.
+                    if (opt.cache && !job->cancelled && !job->speculate &&
+                        job->pos >= job->prompt.size() + KvPool::tokens)
+                        save_prefix(*job, false);
                     report(*job);
                     job->finish();
                 }
-                // Only the last slot returned to an idle worker can stay warm.
-                // It is also the first slot assigned to the next request.
-                if (!job->state->resident || free.size() != opt.slots || job->error || job->cancelled)
-                    release_kv(*job->state);
+                release_kv(*job->state);
+                free.push_back(job->state);
                 return true;
             });
+            if (retired) pool.trim();
             if (active.empty() && index_stride) {
                 gpu.resize(index_scores, 0);
                 index_stride = 0;
@@ -1027,6 +1169,11 @@ struct Nano::Impl {
     }
 
     Stats generate(const Request& r, const Sink& sink) {
+        std::unique_lock<std::mutex> order;
+        if (opt.cache && r.tool_scope) {
+            const auto lane = std::hash<std::string>{}(r.tool_scope->window) % scope_locks.size();
+            order = std::unique_lock(scope_locks[lane]);
+        }
         auto s = std::make_shared<Sequence>();
         s->prompt = tokenizer.chat(r, &s->tools);
         if (opt.cache) s->scope = r.tool_scope;
@@ -1052,6 +1199,7 @@ struct Nano::Impl {
             std::lock_guard lock(mutex);
             pending.push_back(s);
         }
+        if (order.owns_lock()) order.unlock();
         changed.notify_one();
 
         bool thinking = false, leading = true;

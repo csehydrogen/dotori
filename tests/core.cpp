@@ -1,6 +1,6 @@
 // Scalar references for the fixed NemoChonk Nano graph. No GGUF file needed.
+#include "../src/kv_pool.hpp"
 #include "dotori/gpu.hpp"
-#include "dotori/memory.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -327,14 +327,59 @@ void long_selection(GPU& g) {
     select_keys(g, offset, stride, score, chosen);
 }
 
+// Interleave logical pages in reverse order across independently allocated
+// segments. Keep the host views for a check independent of shader indexing.
+Buffer page_table(GPU& g, U tokens, std::vector<Buffer>& segments, std::vector<Buffer>& pages) {
+    constexpr size_t bytes = 256 * 640 * sizeof(float);
+    const U n = (tokens + 255) / 256, count = std::min(3u, n);
+    const auto first = segments.size();
+    for (U i = 0; i < count; ++i)
+        segments.push_back(g.allocate((1 + (n - i - 1) / count) * bytes));
+    auto table = g.allocate(n * sizeof(uint64_t));
+    auto entries = static_cast<uint64_t*>(g.host(table));
+    for (U i = 0; i < n; ++i) {
+        U slot = n - 1 - i;
+        auto page = segments[first + slot % count].slice((slot / count) * bytes, bytes);
+        pages.push_back(page);
+        entries[i] = g.address(page);
+    }
+    return table;
+}
+
 // Check the lightning indexer independently of top-k so floating-point
 // differences near the cutoff cannot conceal a tie-breaking error.
 void attention(GPU& g, U offset) {
     const U stride = offset + rows;
     Array iq(g, rows * 4 * 128), ik(g, stride * 128), gates(g, rows * 4), score(g, rows * stride);
+    Array q(g, rows * 16 * 256), keys(g, stride * 256), values(g, stride * 256), out(g, q.size);
+    std::vector<Buffer> segments, pages;
+    Buffer table = page_table(g, stride, segments, pages);
+    g.use_segments(segments);
+    // Split before a page boundary. The second scatter crosses into the next
+    // physical buffer and must leave the first scatter's prefix untouched.
+    for (U start = 0; start < stride;) {
+        U n = std::min(251u, stride - start);
+        auto part = [&](Array<>& data, U width) {
+            return data.buf.slice(start * width * sizeof(float), n * width * sizeof(float));
+        };
+        g.launch("store_kv", {n}, 256, {part(keys, 256), part(values, 256), part(ik, 128), table, start});
+        start += n;
+    }
     std::fill_n(score.data, score.size, -999.f);
-    g.launch("index_scores", {(stride + 7) / 8, rows}, 256, {iq, ik, gates, score, Arg(offset, stride)});
+    g.launch("index_scores", {(stride + 7) / 8, rows}, 256, {iq, table, gates, score, Arg(offset, stride)});
     g.finish();
+    for (U j = 0; j < stride; ++j) {
+        const auto page = static_cast<const float*>(g.host(pages[j / 256]));
+        const U row = j % 256;
+        auto verify = [&](const Array<>& data, U base, U width) {
+            const float* start = page + base + row * width;
+            if (!std::equal(start, start + width, data.data + j * width))
+                throw std::runtime_error("incorrect KV scatter or page address");
+        };
+        verify(keys, 0, 256);
+        verify(values, 256 * 256, 256);
+        verify(ik, 256 * 512, 128);
+    }
     for (U t = 0; t < rows; ++t) {
         for (U k = 0; k < stride; ++k) {
             U pos = t * stride + k;
@@ -355,17 +400,19 @@ void attention(GPU& g, U offset) {
     }
     Array<U> chosen(g, rows * 2048);
     auto selected = select_keys(g, offset, stride, score, chosen);
-    Array q(g, rows * 16 * 256), keys(g, stride * 256), values(g, stride * 256), out(g, q.size);
     Array paired(g, q.size), decoded(g, q.size), scores(g, 16 * 2048);
-    g.launch("causal_mqa", {16, rows}, 256, {q, keys, values, chosen, out, offset});
-    g.launch("prefill_mqa", {8, rows}, 256, {q, keys, values, chosen, paired, offset});
+    g.launch("causal_mqa", {16, rows}, 256, {q, table, chosen, out, offset});
+    g.launch("prefill_mqa", {8, rows}, 256, {q, table, chosen, paired, offset});
     for (U t = 0; t < rows; ++t) {
         U pos = offset + t;
         g.launch("decode_scores", {(std::min(pos + 1, 2048u) + 7) / 8}, 256,
-                 {q.row(t), keys, chosen.row(t), scores, pos});
-        g.launch("decode_values", {16}, 256, {scores, values, chosen.row(t), decoded.row(t), pos});
+                 {q.row(t), table, chosen.row(t), scores, pos});
+        g.launch("decode_values", {16}, 256, {scores, table, chosen.row(t), decoded.row(t), pos});
     }
     g.finish();
+    g.use_segments({});
+    for (auto& segment : segments)
+        g.resize(segment, 0);
     for (U i = 0; i < q.size; ++i) {
         check("prefill_mqa", i, paired[i], out[i], 0);
         check("decode_mqa", i, decoded[i], out[i], 0);
@@ -397,22 +444,61 @@ void batched_attention(GPU& g) {
     Array q(g, rows * dim), single(g, q.size), batch(g, q.size);
     Array keys(g, rows * context * 256), values(g, keys.size);
     Array<U> chosen(g, rows * 2048);
+    Buffer tables[rows];
+    std::vector<Buffer> segments, pages;
+    for (auto& table : tables)
+        table = page_table(g, context, segments, pages);
+    g.use_segments(segments);
     // A short dense sequence and two sparse sequences with distinct KV and selected keys.
     for (U t = 0; t < rows; ++t) {
         for (U i = 0; i < 2048; ++i)
             chosen[t * 2048 + i] = (pos[t] + context - i) % context;
-        g.launch("causal_mqa", {16}, 256,
-                 {q.row(t), keys.row(t), values.row(t), chosen.row(t), single.row(t), pos[t]});
+        g.launch("store_kv", {context}, 256, {keys.row(t), values.row(t), keys.row(t), tables[t], 0u});
+        g.launch("causal_mqa", {16}, 256, {q.row(t), tables[t], chosen.row(t), single.row(t), pos[t]});
     }
     g.finish();
     for (U n : {2u, 3u}) {
         std::fill_n(batch.data, batch.size, -5.f);
         g.launch("batched_mqa", {16, n}, 256,
-                 {q, chosen, batch, Arg(pos[0], pos[1], pos[2], 0), keys.row(0), values.row(0), keys.row(1),
-                  values.row(1), keys.row(2), values.row(2)});
+                 {q, chosen, batch, Arg(pos[0], pos[1], pos[2], 0), tables[0], tables[1], tables[2]});
         g.finish();
         for (U i = 0; i < batch.size; ++i)
             check("batched_mqa", i, batch[i], i < n * dim ? single[i] : -5.f, 0);
+    }
+    g.use_segments({});
+    for (auto& segment : segments)
+        g.resize(segment, 0);
+}
+
+void remap_page(GPU& g) {
+    // Touch the last possible row with a single physical page. Map it to a
+    // different segment between dispatches and verify that writes move too.
+    constexpr U pos = (1u << 20) - 1;
+    Array<uint64_t> table(g, (pos + 1) / 256);
+    Array k(g, 256), v(g, 256), ik(g, 128);
+    Buffer pages[2] = {g.allocate(256 * 640 * sizeof(float)), g.allocate(256 * 640 * sizeof(float))};
+    for (U i = 0; i < 2; ++i) {
+        k[0] = float(i + 1);
+        table[pos / 256] = g.address(pages[i]);
+        g.use_segments({pages + i, 1});
+        g.launch("store_kv", {1}, 256, {k, v, ik, table, pos});
+        try {
+            g.use_segments({});
+            throw std::runtime_error("remapped KV during encoding");
+        } catch (const std::logic_error&) {
+        }
+        g.finish();
+        try {
+            g.resize(pages[i], 0);
+            throw std::runtime_error("released a bound KV segment");
+        } catch (const std::logic_error&) {
+        }
+        g.use_segments({});
+    }
+    for (U i = 0; i < 2; ++i) {
+        const auto data = static_cast<const float*>(g.host(pages[i]));
+        check("remapped KV", i, data[255 * 256], i + 1, 0);
+        g.resize(pages[i], 0);
     }
 }
 
@@ -571,6 +657,9 @@ void resize_buffer(GPU& g) {
     constexpr size_t mib = 1u << 20;
     for (size_t step = 1; step <= 6; ++step) {
         g.resize(cache, step * mib, cache.bytes);
+        g.use_segments({&cache, 1});
+        if (!g.address(cache)) throw std::runtime_error("missing GPU address");
+        g.use_segments({});
         static_cast<float*>(g.host(cache))[0] = float(step);
         if (g.allocated_bytes() > baseline + cache.bytes + mib)
             throw std::runtime_error("Metal retained old buffers during growth");
@@ -580,21 +669,55 @@ void resize_buffer(GPU& g) {
         throw std::runtime_error("Metal retained the released slot");
 }
 
-void memory_claims() {
-    // Two 400-page requests may each need 600 pages. Allow both starts,
-    // then protect the last 100 pages needed for one request to finish.
-    auto fits = [](KvClaim a, KvClaim b, KvClaim c = {}) {
-        return can_finish(std::array{a, b, c}, 1000);
+void pool_lifecycle(GPU& g) {
+    Array<uint64_t> table(g, 2);
+    Array keys(g, 512), values(g, 512), index(g, 256);
+    const auto baseline = g.buffer_bytes();
+    KvPool pool(g);
+    pool.configure(18, 2);
+    auto expect = [&](U free, U committed) {
+        if (pool.free_pages() != free || pool.committed_pages() != committed ||
+            g.buffer_bytes() != baseline + committed * pool.page_bytes())
+            throw std::runtime_error("incorrect KV segment or reference accounting");
     };
-    if (!fits({400, 600}, {400, 600}) || !fits({500, 600}, {400, 600}) ||
-        fits({500, 600}, {401, 600}) || fits({500, 600}, {500, 600}) ||
-        !fits({600, 600}, {400, 600}) || !fits({0, 0}, {600, 600}))
-        throw std::runtime_error("unsafe KV growth or unnecessary eviction");
-    // Finishing the smallest job first must unlock a real completion order.
-    if (!fits({200, 1000}, {400, 750}, {200, 350}) ||
-        fits({200, 1000}, {400, 850}, {200, 350}) ||
-        fits({1001, 1001}, {}) || fits({1, 1001}, {}))
-        throw std::runtime_error("incorrect KV admission under contention");
+    expect(18, 0);
+    U active[16];
+    for (auto& id : active)
+        id = pool.take(true);
+    expect(2, 16);
+    pool.release(active[7], true);
+    if (pool.take(true) != active[7]) throw std::runtime_error("allocated past a free KV page");
+    expect(2, 16);
+
+    // Cross from the full first segment into the short final segment.
+    const U tail = pool.take(true), snapshot = pool.take(false);
+    expect(0, 18);
+    table[0] = pool.address(active[7]) + KvPool::layer_bytes;
+    table[1] = pool.address(tail) + KvPool::layer_bytes;
+    pool.bind();
+    g.launch("store_kv", {2}, 256, {keys, values, index, table, 255u});
+    g.finish();
+
+    // A checkpoint keeps the tail alive after the generation ends.
+    pool.retain(tail, false);
+    if (!pool.shared(tail)) throw std::runtime_error("missing checkpoint reference");
+    for (auto id : active)
+        pool.release(id, true);
+    pool.release(tail, true);
+    pool.trim();
+    expect(16, 2);
+    pool.retain(tail, true);
+    pool.release(tail, false);
+    pool.release(snapshot, false);
+    pool.bind();
+    pool.trim();
+    expect(17, 2);
+    if (pool.shared(tail)) throw std::runtime_error("leaked checkpoint reference");
+    auto data = reinterpret_cast<const float*>(pool.data(tail) + KvPool::layer_bytes);
+    check("retained tail", 0, data[0], keys[256], 0);
+    pool.release(tail, true);
+    pool.trim();
+    expect(18, 0);
 }
 
 void sampling(GPU& g) {
@@ -664,9 +787,10 @@ int main(int argc, char** argv) try {
     failed_batch(gpu);
     failed_parallel_batch(gpu);
     resize_buffer(gpu);
-    memory_claims();
     batched_attention(gpu);
+    remap_page(gpu);
     long_selection(gpu);
+    pool_lifecycle(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;
 } catch (const std::exception& e) {

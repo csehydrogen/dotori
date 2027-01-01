@@ -15,7 +15,7 @@ import time
 from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
 DEFAULT_BATCH = 32
-LONG_LIMIT = 256  # Cross the initial KV allocation during decode.
+LONG_LIMIT = 288  # Commit over a full page of decode state.
 
 
 @contextmanager
@@ -164,6 +164,15 @@ def long_response(port):
         return [(item["type"], item.get("content")) for item in response["output"]]
 
     assert contents(result) == contents(reference)
+    # The batched generation ended in target-only mode. Replaying all its
+    # output can reuse the prompt and every decoded token except the last
+    # sample, which has not been fed through the model yet.
+    history = [{"role": "user", "content": body["input"]}, *result["output"],
+               {"role": "user", "content": "Continue."}]
+    status, _, data = request(port, RESPONSES, response(history, max_output_tokens=1), timeout=300)
+    assert status == 200, data[:512]
+    usage = json.loads(data)["usage"]
+    assert usage["input_tokens_details"]["cached_tokens"] == result["usage"]["total_tokens"] - 1, usage
 
 
 def prefix_cache(port, draft):
@@ -210,6 +219,17 @@ def cold_siblings(port):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(sibling, [17, 23])) == [0, 256]
+
+    # Neither final prompt boundary covers the common branch. Save a
+    # checkpoint at the divergence while both requests are in flight.
+    def branch(color):
+        body = chat(" gold" * 256 + (" " + color) * 192, max_tokens=1)
+        status, _, data = request(port, CHAT, body, timeout=300)
+        assert status == 200, data[:512]
+        return json.loads(data)["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        assert sorted(pool.map(branch, ["blue", "green"])) == [0, 256]
 
 
 def concurrent_compaction(port):
@@ -292,8 +312,7 @@ def concurrent_compaction(port):
 
 
 def aligned_prefix(port):
-    # One uncached token beyond a 768-position checkpoint. Restoring 768
-    # positions first would immediately trigger geometric growth to 1,280.
+    # The fourth page should be private while the first three stay shared.
     for cached in (0, 768):
         status, _, data = request(port, CHAT, chat(" green" * 754, max_tokens=1), timeout=300)
         assert status == 200, data[:512]
@@ -409,7 +428,7 @@ def run_model(args, draft):
             assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
             # Inside the model window but beyond this setup's entire physical
             # KV capacity. Waiting for another request could never help.
-            status, _, data = request(port, RESPONSES, response(" red" * 900000), timeout=60)
+            status, _, data = request(port, RESPONSES, response(" red" * 1000000), timeout=60)
             error = json.loads(data)["error"]
             assert status == 400 and error["code"] == "context_length_exceeded" and "KV" in error["message"]
             answers = exercise(port, draft)
@@ -426,7 +445,8 @@ def run_model(args, draft):
     assert memory["budget"] == 56 << 30 and 262144 < memory["kv_positions"] < limit, memory
     assert memory["kv_bytes"] == memory["kv_positions"] * (9 if draft else 8) * 2560, memory
     assert str(memory["kv_positions"]) in error["message"]
-    costs = ["fixed", "shared", "snapshots", "host_reserve", "replacement", "index_scratch", "kv_bytes"]
+    assert memory["kv_pages"] * 256 == memory["kv_positions"]
+    costs = ["fixed", "host_reserve", "index_scratch", "kv_bytes"]
     assert sum(memory[key] for key in costs) <= memory["budget"], memory
     # Count processed tokens so this check is independent of GPU speed.
     cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)

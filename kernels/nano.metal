@@ -197,14 +197,39 @@ kernel void gdp_rms(device float2* y [[buffer(0)]], device const float2* w [[buf
     y[i]=x*rsqrt(mean_square+1e-5f)*w[i % (24*32)];
 }
 
+// Each table entry points to one attention layer inside a 256-token page.
+// The physical page may be shared or reside in any one of the KV segments.
+struct KVLayer {
+    float k[256][256];
+    float v[256][256];
+    float4 index[256][32];
+};
+struct KVPage {
+    device KVLayer* layer;
+};
+static_assert(sizeof(KVLayer) == 256 * 640 * sizeof(float));
+static_assert(sizeof(KVPage) == 8);
+
+// Scatter a projected batch spanning pages without splitting the projections.
+kernel void store_kv(device const float* k [[buffer(0)]], device const float* v [[buffer(1)]],
+                     device const float4* index [[buffer(2)]], device const KVPage* table [[buffer(3)]],
+                     constant uint& offset [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                     uint i [[thread_index_in_threadgroup]]) {
+    uint j = offset + t;
+    device KVLayer* layer = table[j >> 8].layer;
+    layer->k[j & 255][i] = k[t * 256 + i];
+    layer->v[j & 255][i] = v[t * 256 + i];
+    if (i < 32) layer->index[j & 255][i] = index[t * 32 + i];
+}
+
 // Lightning indexer. One SIMD group per (query token, cached key).
-kernel void index_scores(device const float4* q [[buffer(0)]], device const float4* k [[buffer(1)]],
+kernel void index_scores(device const float4* q [[buffer(0)]], device const KVPage* table [[buffer(1)]],
                          device const float* gates [[buffer(2)]], device float* scores [[buffer(3)]],
                          constant uint2& cfg [[buffer(4)]], uint2 pos [[threadgroup_position_in_grid]],
                          uint i [[thread_index_in_threadgroup]]) {
     uint j = pos.x * 8 + i / 32, t = pos.y;
     if (j > cfg.x + t) return;
-    float4 key = k[j * 32 + i % 32];
+    float4 key = table[j >> 8].layer->index[j & 255][i % 32];
     float score = 0;
     for (uint h = 0; h < 4; h++) {
         float v = simd_sum(dot(q[(4 * t + h) * 32 + i % 32], key));
@@ -314,16 +339,17 @@ inline T mqa_softmax(threadgroup T* logits, uint n, uint i, threadgroup T* tmp) 
 
 // A single query has only 16 heads. Spread its keys across the GPU instead:
 // one SIMD group scores one key against all heads, sharing each key load.
-kernel void decode_scores(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
+kernel void decode_scores(device const float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],
                           device const uint* chosen [[buffer(2)]], device float* scores [[buffer(3)]],
                           constant uint& pos [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
                           uint i [[thread_index_in_threadgroup]]) {
     uint a = group * 8 + i / 32;
     if (a >= min(pos + 1, 2048u)) return;
     uint j = pos < 2048 ? a : chosen[a];
+    device const float* keys = table[j >> 8].layer->k[j & 255];
     float accum[16] = {};
     for (uint d = i % 32; d < 256; d += 32) {
-        float key = keys[j * 256 + d];
+        float key = keys[d];
         for (uint h = 0; h < 16; ++h)
             accum[h] += queries[h * 256 + d] * key;
     }
@@ -333,32 +359,33 @@ kernel void decode_scores(device const float* queries [[buffer(0)]], device cons
     }
 }
 
-// Stage the sparse offsets alongside the scores so the value loop can issue
-// independent loads without waiting for an index lookup in device memory.
-kernel void decode_values(device const float* scores [[buffer(0)]], device const float* values [[buffer(1)]],
+// Resolve row addresses alongside the scores so the value loop can issue
+// independent loads without waiting for a page lookup in device memory.
+kernel void decode_values(device const float* scores [[buffer(0)]], device const KVPage* table [[buffer(1)]],
                           device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
                           constant uint& pos [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
                           uint i [[thread_index_in_threadgroup]]) {
     threadgroup float logits[2048], tmp[8];
-    threadgroup uint offsets[2048];
+    device const float* threadgroup values[2048];
     uint n = min(pos + 1, 2048u);
     for (uint a = i; a < n; a += 256) {
         logits[a] = scores[h * 2048 + a];
-        offsets[a] = (pos < 2048 ? a : chosen[a]) * 256;
+        uint j = pos < 2048 ? a : chosen[a];
+        values[a] = table[j >> 8].layer->v[j & 255];
     }
     float sum = mqa_softmax(logits, n, i, tmp);
     float acc = 0;
     #pragma clang loop unroll_count(32)
     for (uint a = 0; a < n; ++a)
-        acc += logits[a] * values[offsets[a] + i];
+        acc += logits[a] * values[a][i];
     result[h * 256 + i] = acc / sum;
 }
 
 // Prefill uses float2 to share each KV read across adjacent query heads.
 // Keep the scalar reduction order in each component, including the value sum.
 template <typename T>
-inline void mqa_head(device const float* queries, device const float* keys,
-                     device const float* values, device const uint* chosen, device float* result,
+inline void mqa_head(device const float* queries, device const KVPage* table,
+                     device const uint* chosen, device float* result,
                      uint pos, uint2 tile, uint i, threadgroup T* logits, threadgroup T* tmp) {
     constexpr bool paired = is_same_v<T, float2>;
     uint t = tile.y, n = min(pos + 1, 2048u);
@@ -366,11 +393,12 @@ inline void mqa_head(device const float* queries, device const float* keys,
     uint l = i % 32;
     for (uint a = i / 32; a < n; a += 8) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
+        device const float* keys = table[j >> 8].layer->k[j & 255];
         T accum = 0;
         for (uint d = l; d < 256; d += 32) {
             T q = queries[qidx + d];
             if constexpr (paired) q.y = queries[qidx + 256 + d];
-            accum += q * keys[j * 256 + d];
+            accum += q * keys[d];
         }
         T score = simd_sum(accum) * 0.0625f;
         if (l == 0) logits[a] = score;
@@ -381,7 +409,7 @@ inline void mqa_head(device const float* queries, device const float* keys,
     #pragma clang loop unroll_count(8)
     for (uint a = 0; a < n; a++) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
-        acc += logits[a] * values[j * 256 + i];
+        acc += logits[a] * table[j >> 8].layer->v[j & 255][i];
     }
     if constexpr (paired) {
         result[qidx + i] = acc.x / sum.x;
@@ -391,34 +419,32 @@ inline void mqa_head(device const float* queries, device const float* keys,
     }
 }
 
-kernel void prefill_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
-                        device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
-                        device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
+kernel void prefill_mqa(device const float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],
+                        device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
+                        constant uint& offset [[buffer(4)]],
                         uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
     threadgroup float2 logits[2048], tmp[8];
-    mqa_head(queries, keys, values, chosen, result, offset + tile.y, tile, i, logits, tmp);
+    mqa_head(queries, table, chosen, result, offset + tile.y, tile, i, logits, tmp);
 }
 
-kernel void causal_mqa(device const float* queries [[buffer(0)]], device const float* keys [[buffer(1)]],
-                       device const float* values [[buffer(2)]], device const uint* chosen [[buffer(3)]],
-                       device float* result [[buffer(4)]], constant uint& offset [[buffer(5)]],
+kernel void causal_mqa(device const float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],
+                       device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
+                       constant uint& offset [[buffer(4)]],
                        uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
     threadgroup float logits[2048], tmp[8];
-    mqa_head(queries, keys, values, chosen, result, offset + tile.y, tile, i, logits, tmp);
+    mqa_head(queries, table, chosen, result, offset + tile.y, tile, i, logits, tmp);
 }
 
 // Independent decode rows can attend in parallel without copying their KV histories.
 kernel void batched_mqa(device const float* queries [[buffer(0)]], device const uint* chosen [[buffer(1)]],
                         device float* result [[buffer(2)]], constant uint4& positions [[buffer(3)]],
-                        device const float* k0 [[buffer(4)]], device const float* v0 [[buffer(5)]],
-                        device const float* k1 [[buffer(6)]], device const float* v1 [[buffer(7)]],
-                        device const float* k2 [[buffer(8)]], device const float* v2 [[buffer(9)]],
+                        device const KVPage* table0 [[buffer(4)]], device const KVPage* table1 [[buffer(5)]],
+                        device const KVPage* table2 [[buffer(6)]],
                         uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
     threadgroup float logits[2048], tmp[8];
     uint t = tile.y;
-    device const float* keys = t == 0 ? k0 : (t == 1 ? k1 : k2);
-    device const float* values = t == 0 ? v0 : (t == 1 ? v1 : v2);
-    mqa_head(queries, keys, values, chosen, result, positions[t], tile, i, logits, tmp);
+    device const KVPage* table = t == 0 ? table0 : (t == 1 ? table1 : table2);
+    mqa_head(queries, table, chosen, result, positions[t], tile, i, logits, tmp);
 }
 
 // Only native tool control tokens are forbidden. Literal marker text is ordinary BPE.

@@ -8,10 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <ctime>
-#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -119,16 +117,13 @@ Chat parse_chat(const std::string& body) {
     return chat;
 }
 
-// Admit tickets in FIFO order up to the engine's slot count. A streaming response
-// holds its ticket until the body finishes or the peer leaves.
+// The scheduler needs to see both waiters to compare KV reuse and capacity.
+// Bound outstanding requests here, including streams until their bodies finish.
 struct Queue {
-    struct Ticket;
-    const unsigned slots;
     std::mutex mutex;
-    std::condition_variable changed;
-    std::deque<Ticket*> tickets;
+    size_t available;
 
-    explicit Queue(unsigned slots) : slots(slots) {}
+    explicit Queue(unsigned slots) : available(size_t(slots) + 2) {}
 
     struct Ticket {
         Queue& queue;
@@ -136,27 +131,16 @@ struct Queue {
 
         explicit Ticket(Queue& q) : queue(q) {
             std::lock_guard lock(q.mutex);
-            admitted = q.tickets.size() < size_t(q.slots) + 2;
-            if (admitted) q.tickets.push_back(this);
+            admitted = q.available != 0;
+            if (admitted) --q.available;
         }
         Ticket(const Ticket&) = delete;
         Ticket& operator=(const Ticket&) = delete;
 
-        bool wait(const HttpRequest& req) {
-            std::unique_lock lock(queue.mutex);
-            while (!req.is_connection_closed()) {
-                auto first = queue.tickets.begin();
-                if (std::find(first, queue.tickets.end(), this) - first < queue.slots) return true;
-                queue.changed.wait_for(lock, std::chrono::milliseconds(50));
-            }
-            return false;
-        }
-
         ~Ticket() {
             if (!admitted) return;
             std::lock_guard lock(queue.mutex);
-            std::erase(queue.tickets, this);
-            queue.changed.notify_all();
+            ++queue.available;
         }
     };
 };
@@ -325,7 +309,7 @@ void serve(int port, Generate generate, unsigned slots, unsigned context,
                     reply(res, 429, error("Generation queue is full.", "rate_limit_error"));
                     return;
                 }
-                if (!ticket->wait(req)) return;
+                if (req.is_connection_closed()) return;
                 if constexpr (std::is_same_v<decltype(input), ResponseRequest>) {
                     // Codex otherwise adds prior reasoning to reported usage a second time.
                     if (input.echo["reasoning"]["context"] == "all_turns")

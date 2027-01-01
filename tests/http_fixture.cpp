@@ -1,16 +1,13 @@
 // Test-only engine. Exercise the production HTTP routes without weights or Metal.
 #include "dotori/http.hpp"
 
-#include <atomic>
 #include <chrono>
 #include <iostream>
-#include <mutex>
 #include <stdexcept>
 #include <thread>
 
 namespace {
 dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink) {
-    static std::atomic<int> cancelled{0};
     const auto& prompt = request.messages.back().content;
     if (prompt == "too-long") throw dotori::ContextWindowExceeded("Prompt exceeds the context.");
     if (prompt == "fail") throw std::runtime_error("Private engine details");
@@ -19,7 +16,7 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         for (int i = 0; i < 35; ++i) {
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             if (!sink("")) {
-                ++cancelled;
+                std::cout << "cancelled" << std::endl;
                 return {i, 0, false};
             }
         }
@@ -32,16 +29,12 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         // A bounded wait also makes failures in the disconnect check visible.
         for (int i = 0; i < 600; ++i) {
             if (!sink("")) {
-                ++cancelled;
+                std::cout << "cancelled" << std::endl;
                 return {3, 1, false};
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
         throw std::runtime_error("Missing cancellation");
-    }
-    if (prompt == "cancelled") {
-        sink(std::to_string(cancelled.load()));
-        return {3, 1, true};
     }
     if (prompt == "reasoning") return {3, 5, false, 4, 2};
     if (prompt == "options") {
@@ -147,15 +140,7 @@ int main(int argc, char** argv) {
     if (argc == 3) {
         dotori::serve(std::stoi(argv[1]), generate, std::stoul(argv[2]));
     } else if (argc == 2) {
-        std::mutex active;
-        dotori::serve(
-            std::stoi(argv[1]),
-            [&](const auto& request, const auto& sink) {
-                std::unique_lock lock(active, std::try_to_lock);
-                if (!lock) throw std::logic_error("Concurrent inference");
-                return generate(request, sink);
-            },
-            1, 8192, std::chrono::milliseconds(100));
+        dotori::serve(std::stoi(argv[1]), generate, 1, 8192, std::chrono::milliseconds(100));
     } else {
         return 2;
     }

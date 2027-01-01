@@ -17,15 +17,15 @@ static Request catalog_turn() {
     return turn;
 }
 
-static void resident_catalog_removal(Nano& model) {
+static void cached_catalog_removal(Nano& model) {
     auto sink = [](std::string_view) { return true; };
     auto turn = catalog_turn();
     auto removal = turn;
     removal.tools_json.clear();
     removal.max_tokens = 1;
 
-    // Replay the resident checkpoint so the first callback is in decode.
-    // The shorter turn on a second slot removes the tools and finishes first.
+    // Replay the cached checkpoint so the first callback is in decode.
+    // Submit a removal while the older turn still owns the same tool scope.
     model.generate(turn, sink);
     turn.max_tokens = 48;
     Stats removed;
@@ -33,12 +33,12 @@ static void resident_catalog_removal(Nano& model) {
         if (!removed.prompt_tokens) removed = model.generate(removal, sink);
         return true;
     });
-    // Verify that the older slot stayed warm without rebinding the catalog.
+    // Verify that the older prefix stayed warm without rebinding the catalog.
     turn.tool_scope.reset();
     turn.max_tokens = 4;
     if (!removed.prompt_tokens || !replay.cached_tokens ||
         model.generate(turn, sink).cached_tokens != replay.cached_tokens)
-        throw std::runtime_error("expected resident KV to survive overlapping turns");
+        throw std::runtime_error("expected cached KV to survive overlapping turns");
 
     auto summary = removal;
     summary.max_tokens = 4;
@@ -48,7 +48,7 @@ static void resident_catalog_removal(Nano& model) {
     auto compacted = model.generate(summary, sink);
     summary.tool_scope.reset();
     if (compacted.prompt_tokens != model.generate(summary, sink).prompt_tokens)
-        throw std::runtime_error("resident checkpoint restored removed tools");
+        throw std::runtime_error("cached checkpoint restored removed tools");
 }
 
 static void shared_catalog_removal(Nano& model) {
@@ -70,8 +70,8 @@ static void shared_catalog_removal(Nano& model) {
     // Finish after the removal, so a stale summary could republish its tools.
     for (int i = 0; i < 256; ++i) summary.messages.back().content += " green";
 
-    // A peer is prefilling the identical prompt. Start compaction on the
-    // third slot from the waiting turn's first prefill heartbeat.
+    // A peer is prefilling the identical prompt. Queue compaction from
+    // the waiting turn's first heartbeat. It cannot overtake the removal.
     Stats removed, concurrent;
     model.generate(peer, [&](std::string_view) {
         if (!removed.prompt_tokens)
@@ -158,9 +158,9 @@ void cancellation(Nano& model) {
     std::cout << "Engine callback and cancellation checks passed\n";
 }
 
-void oversized_prefix(Options options) {
-    // Force the same cache boundary as a long session with a short sparse prompt.
-    options.prefix_budget = 32u << 20;
+void paged_prefix(Options options) {
+    // Fit several sparse and dense sessions without a private slot for any.
+    options.kv_pages = 128;
     options.slots = 3;
     Nano model(options);
     auto turn = [&](const std::string& prompt, int cached, int limit = 4) {
@@ -195,7 +195,7 @@ void oversized_prefix(Options options) {
     turn(extended, 2144);
     turn(extended, 2176);
 
-    // Keep a shared checkpoint while switching between oversized prefixes.
+    // Switching between unrelated sessions preserves both checkpoint chains.
     auto small = prompt("MAPLE", 16);
     turn(small, 0);
     auto other = prompt("BIRCH", 127);
@@ -204,26 +204,55 @@ void oversized_prefix(Options options) {
     // Extending this prompt changes the draft's extra token at position 160.
     auto longer = other + " Use uppercase letters.";
     turn(longer, options.mtp.empty() ? 160 : 0);
-    // Grow the retained KV past its initial 256 positions, then fall back
-    // to the shared cache on a mismatch. The previous slot must be gone.
+    // Growing through a page boundary must not modify the cached tail.
     for (int i = 0; i < 128; ++i) longer += " red";
     turn(longer, 160);
     turn(longer, 288);
     turn(small, 32);
-    turn(other, 0);
+    turn(other, 160);
+    if (turn(original, 2144, 256) != cold) throw std::runtime_error("lost interleaved long prefix");
     if (!options.mtp.empty()) {
         turn(other, 0, 2); // Same tokens, target-only mode.
-        turn(other, 0);
+        turn(other, 160);
     }
     text_only_after_tools(model);
-    resident_catalog_removal(model);
-    std::cout << "Oversized prefix and text-only generation checks passed\n";
+    cached_catalog_removal(model);
+    std::cout << "Paged prefix and text-only generation checks passed\n";
+}
+
+void concurrent_growth(Options options) {
+    // Each prompt starts in one page and finishes in three. With four
+    // pages, both may start but only one can grow past the first page.
+    options.kv_pages = 4;
+    options.slots = 2;
+    options.cache = false;
+    Nano model(options);
+    Request r;
+    r.temperature = 0;
+    r.messages = {{"user", "Count from 1 to 300. One integer per line."}};
+    r.max_tokens = 512;
+    std::string left, right;
+    Stats second;
+    auto first = model.generate(r, [&](std::string_view piece) {
+        left += piece;
+        if (!second.prompt_tokens)
+            second = model.generate(r, [&](std::string_view part) {
+                right += part;
+                return true;
+            });
+        return true;
+    });
+    if (first.peak_batch != 2 || second.peak_batch != 2 || first.kv_stalls + second.kv_stalls != 1 ||
+        first.completion_tokens != r.max_tokens || second.completion_tokens != r.max_tokens || left.empty() ||
+        left != right)
+        throw std::runtime_error("failed to pause and resume concurrent KV growth");
+    std::cout << "Concurrent KV growth and resume checks passed\n";
 }
 
 void memory_pressure(Options options) {
-    // Leave less live KV than the default output allowance. The shared cache
-    // only allocates actual checkpoints, so this does not fill system memory.
-    options.prefix_budget = 14ull << 30;
+    // Eighteen pages fit two small prefixes with their recurrent state.
+    // An unbounded request can fill the entire pool.
+    options.kv_pages = 18;
     options.slots = 2;
     Nano model(options);
     if (model.context_limit() != options.context) throw std::runtime_error("model window changed under pressure");
@@ -234,7 +263,7 @@ void memory_pressure(Options options) {
     first.messages = {{"user", "Ignore this padding:" + padding + "\nWhat is 5 + 3? Reply with digits only."}};
     second.messages = {{"user", "What is 6 times 7? Reply with the number only."}};
     std::string answer;
-    Stats resumed;
+    Stats resumed, short_job;
     auto done = model.generate(first, [&](std::string_view) {
         if (!resumed.prompt_tokens) {
             // Neither sequence can finish at its limit alongside the other's
@@ -243,6 +272,14 @@ void memory_pressure(Options options) {
             if (cancelled.prompt_tokens || cancelled.completion_tokens)
                 throw std::runtime_error("prefilled a blocked request");
             resumed = model.generate(second, [&](std::string_view piece) {
+                if (!short_job.prompt_tokens) {
+                    // B is blocked behind A. A short job C can use the second
+                    // slot and finish while A retains its live reservation.
+                    auto third = second;
+                    third.max_tokens = 64;
+                    third.messages = {{"user", "Count up from one to a hundred, one per line."}};
+                    short_job = model.generate(third, [](std::string_view) { return true; });
+                }
                 answer += piece;
                 return true;
             });
@@ -251,7 +288,52 @@ void memory_pressure(Options options) {
     });
     if (!done.stopped || !resumed.stopped || answer.find("42") == std::string::npos)
         throw std::runtime_error("blocked request failed to resume");
-    std::cout << "KV pressure, cancellation and resumption checks passed\n";
+    if (short_job.peak_batch != 2 || done.peak_batch != 2)
+        throw std::runtime_error("short request failed to bypass a blocked peer");
+
+    auto single = [&](std::string name, bool hit) {
+        auto r = second;
+        r.max_tokens = 1;
+        r.messages = {{"user", name + padding.substr(0, 384)}};
+        auto result = model.generate(r, [](std::string_view) { return true; });
+        if ((result.cached_tokens > 0) != hit) throw std::runtime_error("unexpected LRU eviction: " + name);
+    };
+    single("alpha", false);
+    single("beta", false);
+    single("alpha", true);
+    single("gamma", false);
+    single("alpha", true);
+    single("beta", false);
+
+    // Two 11-page generations cannot finish together in 18 pages unless
+    // their common ten pages count only once. Growing the second tail also
+    // forces eviction of the snapshot while both children are still live.
+    std::string text = "The secret word is MAPLE. Ignore this padding:";
+    for (int i = 0; i < 2543; ++i)
+        text += " red";
+    Request shared;
+    shared.messages = {{"user", text + "\nReply with the secret word only."}};
+    shared.temperature = 0;
+    shared.max_tokens = 128;
+    std::string cold, left, right;
+    model.generate(shared, [&](std::string_view piece) {
+        cold += piece;
+        return true;
+    });
+    Stats sibling;
+    auto parent = model.generate(shared, [&](std::string_view piece) {
+        left += piece;
+        if (!sibling.prompt_tokens)
+            sibling = model.generate(shared, [&](std::string_view part) {
+                right += part;
+                return true;
+            });
+        return true;
+    });
+    if (parent.cached_tokens != 2560 || sibling.cached_tokens != 2560 || parent.peak_batch != 2 ||
+        sibling.peak_batch != 2 || cold.empty() || left != cold || right != cold)
+        throw std::runtime_error("shared pages did not survive concurrent decode and eviction");
+    std::cout << "KV pressure, bypass, cancellation, resumption and eviction checks passed\n";
 }
 
 int main(int argc, char** argv) try {
@@ -269,11 +351,12 @@ int main(int argc, char** argv) try {
         cancellation(model);
         shared_catalog_removal(model);
     }
+    concurrent_growth(options);
     memory_pressure(options);
-    oversized_prefix(options);
+    paged_prefix(options);
     if (argc == 3) {
         options.mtp = argv[2];
-        oversized_prefix(options);
+        paged_prefix(options);
     }
     return 0;
 } catch (const std::exception& e) {
