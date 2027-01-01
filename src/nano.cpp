@@ -14,6 +14,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <list>
 #include <mutex>
 #include <optional>
@@ -122,7 +123,7 @@ struct Sequence {
     Clock::time_point begin = Clock::now(), first;
     std::vector<int> prompt;
     State* state = nullptr;
-    float temperature;
+    float temperature, min_p_offset;
     U pos = 0, remaining, last = 0, accepted = 0, tested = 0;
     U batched_steps = 0, peak_batch = 1;
     int current = -1, previous = -1;
@@ -494,12 +495,17 @@ struct Nano::Impl {
             // batches may mix tool-enabled requests and text-only summaries.
             const auto& seq = *batch[batch.size() == 1 ? 0 : i];
             auto row = rows(logits, i, 1, vocab);
-            if (seq.temperature > 0)
-                map("sample_logits", vocab, {row, Arg(rng(), std::bit_cast<U>(seq.temperature))});
             if (!seq.tools_enabled)
                 gpu.launch("mask_tool_tokens", {1}, 1,
                            {row, Arg(tokenizer.tool_marker_id(ToolMarker::call),
                                      tokenizer.tool_marker_id(ToolMarker::arguments))});
+            if (seq.temperature > 0) {
+                // Reuse the argmax scratch space until selection begins.
+                if (std::isfinite(seq.min_p_offset)) gpu.launch("sample_peaks", {256}, 256, {row, blocks});
+                map("sample_logits", vocab,
+                    {row, Arg(rng(), std::bit_cast<U>(seq.temperature)), blocks,
+                     Arg(std::bit_cast<U>(seq.min_p_offset))});
+            }
         }
         gpu.launch("best_block", {n * 1024}, 256, {logits, blocks});
         gpu.launch("best_token", {n}, 256, {logits, blocks, winners});
@@ -872,9 +878,12 @@ struct Nano::Impl {
         if (s->prompt.empty() || s->prompt.size() >= opt.context)
             throw ContextWindowExceeded("prompt exceeds context");
         if (r.max_tokens <= 0 || U(r.max_tokens) > max_output_tokens ||
-            !(r.temperature >= 0 && r.temperature <= 2))
+            !(r.temperature >= 0 && r.temperature <= 2) || !(r.min_p >= 0 && r.min_p <= 1))
             throw std::invalid_argument("invalid sampling parameters");
         s->temperature = r.temperature;
+        // p(token) >= min_p * p(best) in logit space, without a softmax.
+        s->min_p_offset = r.min_p > 0 ? float(r.temperature * std::log(r.min_p))
+                                      : -std::numeric_limits<float>::infinity();
         s->tools_enabled = !r.tools_json.empty();
         s->remaining = std::min(U(r.max_tokens), opt.context - U(s->prompt.size()));
         s->speculate = draft && r.temperature == 0 && s->remaining >= 3;

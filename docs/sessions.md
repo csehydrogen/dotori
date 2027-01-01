@@ -44,6 +44,8 @@ Restart the client after editing its configuration. In the desktop app, select C
 
 The catalog enables client-side tool search. Codex sends a smaller initial set of tools and looks up additional definitions when Dotori requests them. The provider receives the text, tool definitions and tool results in each request. Loaded tool definitions and accumulated history count against the context limit.
 
+The catalog sets a 10,000-token truncation policy for tool results. Codex can truncate longer results before sending them to Dotori. This setting is separate from the model’s output limit. When Codex omits sampling parameters, Dotori uses the [server defaults](../README.md#sampling).
+
 If you see `Expected model 'dotori'.` after switching providers, Codex may still be sending the previous model name. Check that `curl -fsS http://127.0.0.1:8080/v1/codex/models` returns a model with `"slug": "dotori"`. Verify the catalog URL and port in the active client's configuration. Restart the client and check the new chat's model picker.
 
 ### Model instructions
@@ -74,6 +76,8 @@ Dotori omits `effective_context_window_percent`. Codex 0.180.0 applies its own 9
 | 1,048,576 (maximum) | 943,718 | 996,147 |
 
 [Codex 0.180.0 computes both percentages](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630) from its selected window. By default, both checks count the entire active context, so the 90% threshold wins. The [95% check](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/context_window.rs#L93-L146) still includes the initial prefix when the compaction scope excludes it. Neither check interrupts a running generation.
+
+Compaction can miss the [prompt cache](../README.md#prompt-cache) even when Codex replays the same messages. Codex sends the summary request without tools. Nano’s template places tool definitions before the first user message, so omitting them changes the prompt early. Dotori can only restore a checkpoint if every token through that checkpoint matches.
 
 ### Verify in the desktop app
 

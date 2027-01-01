@@ -28,10 +28,11 @@ struct Message {
 struct Request {
     std::vector<Message> messages;
     int max_tokens = max_output_tokens;
-    float temperature = 0;
+    float temperature = 1;
     std::string reasoning_effort = "low";
     // Serialized Mistral function definitions, or empty for text-only generation.
     std::string tools_json = {};
+    double min_p = 0.005;
 };
 struct Stats {
     int prompt_tokens = 0, completion_tokens = 0;

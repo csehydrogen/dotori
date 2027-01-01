@@ -30,6 +30,7 @@ void cancellation(Options options) {
     options.batch = 16;
     Nano model(options);
     Request request;
+    request.temperature = 0;
     request.messages = {{"user", "What is 6 times 7? Reply with the number only."}};
     request.max_tokens = 128;
 
@@ -63,6 +64,7 @@ void oversized_prefix(Options options) {
     Nano model(options);
     auto turn = [&](const std::string& prompt, int cached, int limit = 4) {
         Request request;
+        request.temperature = 0;
         request.messages = {{"user", prompt}};
         request.max_tokens = limit;
         std::string answer;

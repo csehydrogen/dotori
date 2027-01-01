@@ -214,7 +214,7 @@ def context_limits(args):
     # Exercise the true generation boundary cheaply, including hidden output.
     with server(args, False, context=64) as port:
         prompt = "Count from 1 to 300. One integer per line."
-        status, _, data = request(port, RESPONSES, response(prompt), timeout=300)
+        status, _, data = request(port, RESPONSES, response(prompt, temperature=0), timeout=300)
         result = json.loads(data)
         assert status == 200 and result["status"] == "incomplete", result
         assert result["usage"]["total_tokens"] == 64, result

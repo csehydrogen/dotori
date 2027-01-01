@@ -21,6 +21,6 @@
     "max_context_window": 1048576,
     "input_modalities": ["text"],
     "experimental_supported_tools": [],
-    "truncation_policy": {"mode": "tokens", "limit": 2048}
+    "truncation_policy": {"mode": "tokens", "limit": 10000}
   }]
 }

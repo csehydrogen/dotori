@@ -20,6 +20,7 @@ struct ResponseRequest {
     nlohmann::json echo = nlohmann::json::object();
 };
 
+void parse_sampling(const nlohmann::json& body, Request& request);
 ResponseRequest parse_response_request(const std::string& body);
 bool valid_arguments(const std::string& arguments);
 

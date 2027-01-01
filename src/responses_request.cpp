@@ -235,11 +235,28 @@ bool valid_arguments(const std::string& arguments) {
     }
 }
 
+void parse_sampling(const Json& body, Request& request) {
+    if (body.contains("temperature")) {
+        const auto& t = body.at("temperature");
+        require(t.is_number() && t >= 0 && t <= 2, "Temperature must be between 0 and 2.");
+        request.temperature = t.get<float>();
+    }
+    if (body.contains("min_p")) {
+        const auto& p = body.at("min_p");
+        require(p.is_number() && p >= 0 && p <= 1, "min_p must be between 0 and 1.");
+        request.min_p = p.get<double>();
+    }
+    if (body.contains("top_p")) {
+        const auto& p = body.at("top_p");
+        require(p.is_number() && p == 1, "Only top_p=1 is supported.");
+    }
+}
+
 ResponseRequest parse_response_request(const std::string& body) {
     auto j = parse(body);
     fields(j, {"model", "instructions", "input", "stream", "tools", "tool_choice", "parallel_tool_calls",
-               "max_output_tokens", "temperature", "reasoning", "store", "previous_response_id", "text",
-               "include", "prompt_cache_key", "metadata", "client_metadata"});
+               "max_output_tokens", "temperature", "min_p", "top_p", "reasoning", "store",
+               "previous_response_id", "text", "include", "prompt_cache_key", "metadata", "client_metadata"});
     require(j.at("model") == "dotori",
             "Expected model 'dotori'. For Codex, set this provider's model_catalog_url to the "
             "server's /v1/codex/models endpoint and select Dotori.");
@@ -257,11 +274,7 @@ ResponseRequest parse_response_request(const std::string& body) {
                 "max_output_tokens must be an integer from 1 to 262144.");
         request.max_tokens = n.get<int>();
     }
-    if (j.contains("temperature")) {
-        const auto& t = j.at("temperature");
-        require(t.is_number() && t >= 0 && t <= 2, "Temperature must be between 0 and 2.");
-        request.temperature = t.get<float>();
-    }
+    parse_sampling(j, request);
     if (j.contains("reasoning")) {
         const auto& r = j.at("reasoning");
         fields(r, {"effort", "summary"});
@@ -309,6 +322,8 @@ ResponseRequest parse_response_request(const std::string& body) {
                    {"metadata", Json::object()},
                    {"reasoning", {{"effort", request.reasoning_effort}}},
                    {"temperature", request.temperature},
+                   {"min_p", request.min_p},
+                   {"top_p", 1.0},
                    {"max_output_tokens", request.max_tokens},
                    {"parallel_tool_calls", result.parallel}};
     for (const char* key : {"tools", "tool_choice", "instructions", "metadata", "reasoning", "text"})

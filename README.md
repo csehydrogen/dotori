@@ -51,7 +51,19 @@ curl -NsS http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"dotori","messages":[{"role":"user","content":"Write a haiku about acorns."}],"stream":true}'
 ```
 
-Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields include `temperature` (0–2, default 0), `reasoning_effort` (low, high, max), and `stream_options.include_usage`. Set either `max_tokens` or `max_completion_tokens` to limit output. The API reports the hidden token count in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text.
+Omit the `stream` field for a single JSON response. Text messages support `system`, `user`, and `assistant`. Optional fields include `reasoning_effort` (low, high, max) and `stream_options.include_usage`. Set either `max_tokens` or `max_completion_tokens` to limit output. The API reports the hidden token count in `usage.completion_tokens_details.reasoning_tokens` when present and omits the reasoning text.
+
+### Sampling
+
+Both API routes and `dotori run` use [Mistral’s recommended settings](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview#usage-guidelines) by default.
+
+| API field | Default | Behavior |
+| --- | ---: | --- |
+| `temperature` | 1 | Accepts 0–2. Set 0 for greedy decoding, including speculative decoding with `--mtp`. |
+| `top_p` | 1 | Only 1 is supported. This leaves nucleus filtering off. |
+| `min_p` | 0.005 | Accepts 0–1. Set 0 to disable this filter. |
+
+At the default settings, the sampler keeps tokens with at least 0.5% of the most likely allowed token’s probability. It applies this filter after temperature scaling. Greedy decoding skips sampling. Use `--temperature` and `--min-p` to override the defaults for `dotori run`. Both benchmark suites explicitly request greedy decoding for reproducibility.
 
 ### Token limits
 
@@ -93,7 +105,7 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 - The model sometimes omits the first `[TOOL_CALLS]` marker. Dotori accepts that form only when the entire text before the native `[ARGS]` token exactly matches an allowed tool name. Typing either marker as ordinary text cannot trigger a call.
 - If the model emits an invalid or disallowed call, or omits a required call, Dotori discards the whole group. The response has status `incomplete` and the Dotori-specific reason `invalid_tool_call`. Retrying the same request at temperature zero can repeat the error.
 - Codex can include optional cached search by default. Dotori skips `{"type":"web_search","external_web_access":false}` for `auto` and `none`. Live or required search is rejected.
-- `max_output_tokens` and `temperature` follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and never returns hidden reasoning.
+- `max_output_tokens` and [sampling parameters](#sampling) follow the limits above. `reasoning.effort` supports low, high and max. Codex presets none, minimal and medium use low, while xhigh uses max. The server accepts summary preferences and never returns hidden reasoning.
 - Replay history on every turn. Omit `store` or use `false`. Stored responses and `previous_response_id` are unsupported.
 
 ### Prompt cache

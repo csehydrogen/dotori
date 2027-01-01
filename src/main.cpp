@@ -13,9 +13,17 @@ unsigned number(std::string_view text) {
         throw std::invalid_argument("expected a positive number");
     return n;
 }
+double sampling_value(std::string_view key, std::string_view text, unsigned max) {
+    double value;
+    auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (ec != std::errc{} || p != text.data() + text.size() || !(value >= 0 && value <= max))
+        throw std::invalid_argument(std::string(key) + " must be 0.." + std::to_string(max));
+    return value;
+}
 void usage() {
     std::cout << "dotori serve --model FILE [--port 8080] [--slots 3] [--no-cache]\n"
                  "dotori run --model FILE --prompt TEXT [--max-tokens 262144] [--effort low|high|max]\n"
+                 "           [--temperature 1] [--min-p 0.005]\n"
                  "Options: --mtp FILE --ctx 1048576 --batch 32 --kernels kernels\n";
 }
 } // namespace
@@ -62,6 +70,10 @@ int main(int argc, char** argv) try {
             req.max_tokens = int(limit);
         } else if (key == "--effort" && cmd == "run")
             req.reasoning_effort = v;
+        else if (key == "--temperature" && cmd == "run")
+            req.temperature = float(sampling_value(key, v, 2));
+        else if (key == "--min-p" && cmd == "run")
+            req.min_p = sampling_value(key, v, 1);
         else
             throw std::invalid_argument("unknown option " + std::string(key));
     }

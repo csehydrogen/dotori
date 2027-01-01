@@ -584,11 +584,20 @@ void sampling(GPU& g) {
     Array logits(g, vocab);
     Array<U> blocks(g, 1024), token(g, 1);
     std::vector<double> ref(vocab);
-    for (float temperature : {0.5f, 1.5f}) {
-        // Token 37 wins cold and the largest Gumbel draw wins hot, both by over one logit.
+    for (auto [temperature, min_p] : {std::pair{0.5f, 0.}, {1.5f, 0.}, {1.f, 0.005},
+                                      {0.5f, 0.005}, {1.5f, 0.005}, {1.f, 1.}}) {
+        // Place the real peak in the final block. Disabled controls with larger
+        // scores must not raise the threshold. Test ties at min_p=1 as well.
         std::fill_n(logits.data, vocab, 0.f);
-        logits[37] = 10;
+        logits[9] = logits[32] = 100;
+        logits[vocab - 1] = 10;
+        logits[37] = min_p == 1 ? 10 : 5;
+        logits[1100] = 7;
         for (U i = 0; i < vocab; ++i) {
+            if (i == 9 || i == 32 || std::exp((logits[i] - 10.) / temperature) < min_p) {
+                ref[i] = -std::numeric_limits<double>::infinity();
+                continue;
+            }
             U x = seed + i * 747796405u;
             x = ((x >> ((x >> 28) + 4)) ^ x) * 277803737u;
             x ^= x >> 22;
@@ -596,12 +605,22 @@ void sampling(GPU& g) {
             double gumbel = -std::log(-std::log(u));
             ref[i] = logits[i] + temperature * gumbel;
         }
-        g.launch("sample_logits", {1024}, 256, {logits, Arg(seed, std::bit_cast<U>(temperature))});
+        g.launch("mask_tool_tokens", {1}, 1, {logits, Arg(9, 32)});
+        float offset = -std::numeric_limits<float>::infinity();
+        if (min_p > 0) {
+            offset = float(temperature * std::log(min_p));
+            g.launch("sample_peaks", {256}, 256, {logits, blocks});
+        }
+        g.launch("sample_logits", {1024}, 256,
+                 {logits, Arg(seed, std::bit_cast<U>(temperature)), blocks, Arg(std::bit_cast<U>(offset))});
         g.launch("best_block", {1024}, 256, {logits, blocks});
         g.launch("best_token", {1}, 256, {logits, blocks, token});
         g.finish();
         for (U i = 0; i < vocab; ++i)
-            check("sample_logits", i, logits[i], ref[i]);
+            if (std::isfinite(ref[i]))
+                check("sample_logits", i, logits[i], ref[i]);
+            else if (logits[i] != ref[i])
+                throw std::runtime_error("min-p retained an excluded token");
         check("sample_token", 0, token[0], std::max_element(ref.begin(), ref.end()) - ref.begin(), 0);
     }
 }
