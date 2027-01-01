@@ -22,6 +22,7 @@ class Nano {
   public:
     explicit Nano(const Options&);
     ~Nano();
+    unsigned context_limit() const;
     Stats generate(const Request&, const Sink&);
 };
 } // namespace dotori

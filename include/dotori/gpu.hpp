@@ -62,5 +62,6 @@ class GPU {
     void finish();
     std::string name() const;
     size_t allocated_bytes() const;
+    size_t buffer_bytes() const;
 };
 } // namespace dotori

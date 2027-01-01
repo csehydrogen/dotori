@@ -2,6 +2,7 @@
 #include "dotori/gguf.hpp"
 #include "dotori/gpu.hpp"
 #include "dotori/linear.hpp"
+#include "dotori/memory.hpp"
 #include "dotori/tokenizer.hpp"
 #include <algorithm>
 #include <array>
@@ -29,6 +30,7 @@ namespace {
 using U = uint32_t;
 using Clock = std::chrono::steady_clock;
 constexpr U max_slots = 3;
+constexpr size_t memory_budget = 48ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
@@ -125,6 +127,7 @@ struct State {
     LayerState cache[layers + 1];
     Buffer hidden;
     U capacity = 0;
+    KvClaim claim;
     // For an oversized prefix, KV stays in this slot. Only recurrent state is copied.
     std::optional<Prefix> resident;
 };
@@ -137,6 +140,7 @@ struct Sequence {
     std::optional<ToolScope> scope;
     ToolSpan tools;
     bool compaction = false;
+    bool default_compaction_limit = false;
     State* state = nullptr;
     float temperature, min_p_offset;
     U pos = 0, remaining, last = 0, accepted = 0, tested = 0;
@@ -211,6 +215,7 @@ struct Nano::Impl {
     Buffer shared, wide, latent, router, id, probs, up, down, merged, grouped;
     Buffer index_q, index_gate, index_norm, index_scores, selected, decode_scores;
     U index_stride = 0;
+    U kv_limit = 0;
     Buffer logits, blocks, winners, draft_hidden;
     std::mt19937 rng{std::random_device{}()};
 
@@ -220,6 +225,7 @@ struct Nano::Impl {
             throw std::invalid_argument("context must be 2..1048576 and batch 1..256");
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
         check_metadata(file, false, o.context);
+        if (file.size() >= memory_budget) throw std::invalid_argument("model exceeds 48 GiB budget");
         target.mapping = gpu.bind(file.base(), file.size());
         for (U l = 0; l < layers; ++l) {
             if (!routed_layer(l)) continue;
@@ -233,6 +239,8 @@ struct Nano::Impl {
         if (!o.mtp.empty()) {
             draft = std::make_unique<GGUF>(o.mtp);
             check_metadata(*draft, true, o.context);
+            if (draft->size() >= memory_budget - file.size())
+                throw std::invalid_argument("model and draft exceed 48 GiB budget");
             auxiliary =
                 std::make_unique<Weights>(Weights{*draft, gpu.bind(draft->base(), draft->size()), {}});
         }
@@ -282,8 +290,9 @@ struct Nano::Impl {
         logits = floats(vocab * outputs);
         blocks = floats(1024 * outputs);
         winners = floats(outputs);
+        configure_memory();
         std::cerr << "Metal: " << gpu.name() << " | " << file.tensors().size() << " tensors | context "
-                  << o.context << " | batch " << o.batch << " | slots " << o.slots << " | MTP "
+                  << opt.context << " | batch " << opt.batch << " | slots " << opt.slots << " | MTP "
                   << (draft ? "greedy" : "off") << "\n";
         worker = std::thread([this] { schedule(); });
     }
@@ -305,15 +314,60 @@ struct Nano::Impl {
         for (U i = 0; i < layers + unsigned(speculate); ++i)
             if (mqa(i)) kv_layer(state.cache[i], visit);
     }
+    void configure_memory() {
+        // Account for weights once, plus fixed Metal buffers, the shared LRU,
+        // and resident recurrent snapshots (including one replacement in flight).
+        const auto fixed = std::max(gpu.buffer_bytes(), gpu.allocated_bytes());
+        const auto snapshot = state_bytes(states[0], 0, bool(draft)) + opt.context * sizeof(int);
+        const auto resident = opt.cache ? (opt.slots + 1) * snapshot : 0;
+        constexpr size_t host_reserve = 1ull << 30; // Tokenizer, requests, runtime and allocation rounding.
+        const auto base = fixed + resident + host_reserve;
+        const auto shared = opt.cache ? opt.prefix_budget : 0;
+        if (base >= memory_budget || shared >= memory_budget - base)
+            throw std::invalid_argument("fixed allocations exceed 48 GiB budget");
+
+        // Growth replaces one layer buffer at a time. Reserve the largest
+        // overlap, and both copies of the shared index scratch during resize.
+        size_t row = 0, largest = 0;
+        kv_buffers(states[0], bool(draft), [&](Buffer, size_t width) {
+            row += width;
+            largest = std::max(largest, width);
+        });
+        const size_t scratch = 2 * sizeof(float) * std::max(opt.batch, 2u);
+        kv_limit = (memory_budget - base - shared) / (row + largest + scratch) / 256 * 256;
+        if (!kv_limit) throw std::invalid_argument("no KV space in 48 GiB budget");
+        opt.context = std::min(opt.context, kv_limit);
+        std::cerr << "Memory: budget=" << memory_budget << " fixed=" << fixed
+                  << " shared=" << shared << " snapshots=" << resident
+                  << " host_reserve=" << host_reserve << " kv_positions=" << kv_limit << '\n';
+    }
+    U rounded(U rows) const { return std::min(opt.context, div_up(rows, 256) * 256); }
+
+    // A reservation covers a complete prompt. Output grows only while some
+    // order can finish every active request, even at their output limits.
+    bool claim(State& slot, U rows, U limit) {
+        KvClaim next{std::max({slot.claim.held, slot.capacity, rounded(rows)}), rounded(limit)};
+        if (next.held == slot.claim.held && next.limit == slot.claim.limit) return true;
+        std::array<KvClaim, max_slots> claims;
+        for (U i = 0; i < max_slots; ++i)
+            claims[i] = &states[i] == &slot ? next : states[i].claim;
+        if (!can_finish(claims, kv_limit)) return false;
+        slot.claim = next;
+        return true;
+    }
     // Grow only between completed dispatches. Keep each layer contiguous and
     // replace one buffer at a time, so growth never duplicates the whole slot.
-    void reserve_kv(Sequence& seq, U needed) {
+    bool reserve_kv(Sequence& seq, U needed) {
         auto& state = *seq.state;
         if (needed > state.capacity) {
             if (needed > opt.context) throw std::logic_error("invalid KV position");
             const U growth = std::clamp(state.capacity / 2, 256u, 65536u);
             const U target = std::max(needed, state.capacity + growth);
-            const U capacity = std::min(opt.context, div_up(target, 256) * 256);
+            U capacity = rounded(target);
+            if (capacity > state.claim.held && !claim(state, capacity, state.claim.limit)) {
+                if (!claim(state, needed, state.claim.limit)) return false;
+                capacity = state.claim.held;
+            }
             kv_buffers(state, seq.speculate,
                        [&](Buffer& b, size_t width) { gpu.resize(b, capacity * width, seq.pos * width); });
             state.capacity = capacity;
@@ -323,6 +377,7 @@ struct Nano::Impl {
             gpu.resize(index_scores, sizeof(float) * state.capacity * std::max(opt.batch, 2u));
             index_stride = state.capacity;
         }
+        return true;
     }
     void release_kv(State& state) {
         state.resident.reset();
@@ -652,9 +707,9 @@ struct Nano::Impl {
         for (auto& p : prefixes) clear(p);
     }
 
-    // Return true if this window already owns a matching checkpoint.
-    bool prepare_catalog(Sequence& seq) {
-        if (!seq.scope) return false;
+    // Look up an optional catalog without changing a prompt that may have to wait.
+    const Prefix* matching_catalog(const Sequence& seq) const {
+        if (!seq.scope) return nullptr;
         const Prefix* source = nullptr;
         auto visit = [&](const Prefix& p) {
             if (p.scope != seq.scope || p.speculate != seq.speculate) return;
@@ -663,17 +718,14 @@ struct Nano::Impl {
         };
         if (seq.state->resident) visit(*seq.state->resident);
         for (auto& p : prefixes) visit(p);
-        if (!source || !seq.compaction) return source != nullptr;
-
-        const auto [start, end] = source->tools;
-        const auto size = seq.prompt.size() + (end - start);
-        // Never let an implicit catalog take space away from the user's output.
-        if (size + seq.remaining > opt.context) return false;
-        seq.prompt.insert(seq.prompt.begin() + start, source->key.begin() + start, source->key.begin() + end);
-        seq.tools = source->tools;
-        // restore_prefix still checks the complete token key and draft mode.
-        // The request's generation permissions are never changed here.
-        return true;
+        if (source && seq.compaction) {
+            auto [start, end] = source->tools;
+            // Explicit output budgets take precedence. With the default limit
+            // use the space left by the reconstructed prompt, as for explicit tools.
+            const auto minimum = seq.default_compaction_limit ? (seq.speculate ? 3u : 1u) : seq.remaining;
+            if (seq.prompt.size() + (end - start) + minimum > opt.context) return nullptr;
+        }
+        return source;
     }
 
     U restore_prefix(Sequence& seq) {
@@ -683,6 +735,7 @@ struct Nano::Impl {
             if (slot.resident->matches(seq.prompt, seq.speculate))
                 return load_prefix(slot, *slot.resident, 0);
             release_kv(slot);
+            slot.claim.held = rounded(U(seq.prompt.size()));
         }
         auto best = prefixes.end();
         for (auto it = prefixes.begin(); it != prefixes.end(); ++it) {
@@ -691,7 +744,8 @@ struct Nano::Impl {
         }
         if (best == prefixes.end()) return 0;
         // Leave room for the first uncached chunk before copying the checkpoint.
-        reserve_kv(seq, std::min(U(seq.prompt.size()), best->pos + opt.batch));
+        if (!reserve_kv(seq, std::min(U(seq.prompt.size()), best->pos + opt.batch)))
+            throw std::logic_error("missing KV reservation for checkpoint");
         prefixes.splice(prefixes.begin(), prefixes, best);
         return load_prefix(slot, *best, best->pos);
     }
@@ -759,7 +813,22 @@ struct Nano::Impl {
 
     void prefill(Sequence& s) {
         if (s.pos == 0) {
-            const bool bound = prepare_catalog(s);
+            const auto* source = matching_catalog(s);
+            const bool restore = source && s.compaction;
+            const auto [start, end] = restore ? source->tools : ToolSpan{};
+            const U size = U(s.prompt.size() + end - start);
+            const U remaining = std::min(s.remaining, opt.context - size);
+            if (!claim(*s.state, size, size + remaining)) {
+                s.send(-1);
+                return;
+            }
+            if (restore) {
+                s.prompt.insert(s.prompt.begin() + start, source->key.begin() + start,
+                                source->key.begin() + end);
+                s.tools = source->tools;
+                s.remaining = remaining;
+            }
+            const bool bound = source != nullptr;
             s.pos = restore_prefix(s);
             s.stats.cached_tokens = int(s.pos);
             // An identical prompt can hit another thread's KV and go straight
@@ -770,7 +839,7 @@ struct Nano::Impl {
         const std::span<const int> prompt = s.prompt;
         const U n = std::min(opt.batch, U(prompt.size()) - s.pos);
         const bool final = s.pos + n == prompt.size();
-        reserve_kv(s, s.pos + n);
+        if (!reserve_kv(s, s.pos + n)) throw std::logic_error("missing KV reservation for prefill");
         advance(std::array{&s}, prompt.subspan(s.pos, n), unsigned(final));
         if (s.speculate && n > unsigned(final))
             predict(s, prompt.subspan(s.pos + 1, n - unsigned(final)), s.state->hidden, false);
@@ -907,7 +976,11 @@ struct Nano::Impl {
                 try {
                     if (s.pos < s.prompt.size()) prefill(s);
                     if (s.remaining && s.current >= 0) {
-                        reserve_kv(s, s.pos + (s.speculate && s.remaining >= 2 ? 2 : 1));
+                        if (!reserve_kv(s, s.pos + (s.speculate && s.remaining >= 2 ? 2 : 1))) {
+                            // Wait with KV intact. Another sequence can finish and release its claim.
+                            s.send(-1);
+                            continue;
+                        }
                         *end++ = &s;
                     }
                 } catch (...) {
@@ -931,6 +1004,7 @@ struct Nano::Impl {
             std::erase_if(active, [&](const auto& job) {
                 if (!job->done && job->remaining && !job->cancelled) return false;
                 free.push_back(job->state);
+                job->state->claim = {};
                 if (!job->done) {
                     report(*job);
                     job->finish();
@@ -953,6 +1027,7 @@ struct Nano::Impl {
         s->prompt = tokenizer.chat(r, &s->tools);
         if (opt.cache) s->scope = r.tool_scope;
         s->compaction = r.compaction && r.tools_json.empty();
+        s->default_compaction_limit = r.default_compaction_limit;
         if (s->prompt.empty() || s->prompt.size() >= opt.context)
             throw ContextWindowExceeded("prompt exceeds context");
         if (r.max_tokens <= 0 || U(r.max_tokens) > max_output_tokens ||
@@ -971,18 +1046,27 @@ struct Nano::Impl {
         }
         changed.notify_one();
 
-        bool thinking = false;
+        bool thinking = false, leading = true;
+        std::vector<int> hidden;
         int reasoning = 0;
         auto deliver = [&](int token) {
             if (token < 0) return sink({});
-            if (token == 34 || token == 35) {
-                thinking = token == 34;
+            if (token == 34) {
+                thinking = true;
+                return sink({});
+            }
+            if (token == 35) {
+                if (thinking && leading && sink.reasoning && !hidden.empty() && !sink.reasoning(hidden))
+                    return false;
+                leading = thinking = false;
                 return sink({});
             }
             if (thinking) {
                 ++reasoning;
+                if (leading && sink.reasoning) hidden.push_back(token);
                 return sink({});
             }
+            leading = false;
             if (sink.marker) {
                 if (auto marker = tokenizer.tool_marker(token)) return sink.marker(*marker);
             }
@@ -1018,6 +1102,9 @@ struct Nano::Impl {
 Nano::Nano(const Options& o) : impl(std::make_unique<Impl>(o)) {
 }
 Nano::~Nano() = default;
+unsigned Nano::context_limit() const {
+    return impl->opt.context;
+}
 Stats Nano::generate(const Request& r, const Sink& sink) {
     return impl->generate(r, sink);
 }

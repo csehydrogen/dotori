@@ -70,6 +70,8 @@ def ask(port, prompt, stream):
         usage = packets.pop()["usage"]
         choices = [packet["choices"][0] for packet in packets]
         text = "".join(choice["delta"].get("content", "") for choice in choices)
+        blocks = [c["delta"]["reasoning_encrypted_content"] for c in choices
+                  if "reasoning_encrypted_content" in c["delta"]]
         finish = choices[-1]["finish_reason"]
     else:
         assert mime == "application/json"
@@ -77,10 +79,13 @@ def ask(port, prompt, stream):
         usage = reply["usage"]
         choice = reply["choices"][0]
         text = choice["message"]["content"]
+        blocks = [choice["message"].get("reasoning_encrypted_content")]
         finish = choice["finish_reason"]
     print(f"{mime} {usage} {finish} {text!r}", flush=True)
     assert finish == "stop" and text.strip()
     assert "[THINK]" not in text and "[/THINK]" not in text
+    if usage.get("completion_tokens_details", {}).get("reasoning_tokens"):
+        assert len(blocks) == 1 and blocks[0], "missing encrypted chat reasoning"
     assert 0 < usage["completion_tokens"] <= 256
     assert usage["total_tokens"] == usage["prompt_tokens"] + usage["completion_tokens"]
     return text, usage
@@ -112,10 +117,25 @@ def tool_roundtrip(port):
     assert first_usage["input_tokens_details"]["cached_tokens"] == 0, first_usage
     cached = second_usage["input_tokens_details"]["cached_tokens"]
     assert cached == (first_usage["input_tokens"] - 1) // DEFAULT_BATCH * DEFAULT_BATCH, second_usage
-    message, = reply
-    assert message["type"] == "message", reply
+    message, = [item for item in reply if item["type"] == "message"]
     text = message["content"][0]["text"]
     assert re.search(r"\b17\.625\b", text), reply
+    history.extend(reply)
+    history.append({"role": "user", "content": "Repeat your answer."})
+
+    def input_tokens(**options):
+        body = response(history, tools=[tool], temperature=0, max_output_tokens=1, **options)
+        status, _, data = request(port, RESPONSES, body, timeout=300)
+        assert status == 200, data[:512]
+        return json.loads(data)["usage"]["input_tokens"]
+
+    blocks = [item for item in history if item.get("type") == "reasoning"]
+    assert blocks and all(item["encrypted_content"] for item in blocks)
+    hidden = sum(usage["output_tokens_details"]["reasoning_tokens"] for usage in (first_usage, second_usage))
+    # Replaying both assistant turns restores each block with two native delimiters.
+    full = input_tokens()
+    current = input_tokens(reasoning={"context": "current_turn"})
+    assert full - current == hidden + 2 * len(blocks), (full, current, hidden, len(blocks))
     print(f"Responses tool {call['name']}({call['arguments']}) returned {text!r}", flush=True)
     return call["arguments"], text, first_usage, second_usage
 
@@ -138,7 +158,12 @@ def long_response(port):
     assert events[-1]["type"] == "response.incomplete", events[-1]
     result = events[-1]["response"]
     assert result["usage"] == reference["usage"], result["usage"]
-    assert [i["content"] for i in result["output"]] == [i["content"] for i in reference["output"]]
+
+    # Fresh encryption makes the same reasoning block opaque on each request.
+    def visible(response):
+        return [(item["type"], item.get("content")) for item in response["output"]]
+
+    assert visible(result) == visible(reference)
 
 
 def prefix_cache(port, draft):
@@ -292,16 +317,19 @@ def exercise(port, draft):
 def context_limits(args):
     # Exercise the true generation boundary cheaply, including hidden output.
     with server(args, False, context=64) as port:
-        # A catalog would expand this 25-token summary to 45 tokens. Restore
-        # it only when the caller still has room for the requested output.
+        # Restore the 20-token catalog if explicit limits still fit. Omitted
+        # limits use the context remaining after catalog restoration.
         history = [dict(role="user", content="Hello.")]
         summary = history + [dict(role="assistant", content="Hi."), dict(role="user", content="Summarize.")]
-        for kind, limit, expected in (("turn", 1, 37), ("compaction", 20, 25), ("compaction", 19, 45)):
+        for kind, limit, expected in (("turn", 1, 37), ("compaction", 20, 25),
+                                      ("compaction", 19, 45), ("compaction", None, 45)):
             scope = dict(installation_id="app", session_id="s", thread_id="t", context_window_id="w",
                          request_kind=kind)
             tools = [dict(type="function", name="lookup")] if kind == "turn" else []
-            body = response(history if tools else summary, tools=tools, max_output_tokens=limit, temperature=0,
+            body = response(history if tools else summary, tools=tools, temperature=0,
                             client_metadata={"x-codex-turn-metadata": json.dumps(scope)})
+            if limit is not None:
+                body["max_output_tokens"] = limit
             status, _, data = request(port, RESPONSES, body, timeout=300)
             assert status == 200 and json.loads(data)["usage"]["input_tokens"] == expected, data[:512]
 
@@ -372,7 +400,12 @@ def run_model(args, draft):
     with ThreadPoolExecutor(max_workers=1) as pool, os.fdopen(writer, "w") as log:
         capture_task = pool.submit(capture, reader)
         with server(args, draft, stderr=log) as port:
-            status, _, data = request(port, RESPONSES, response(" red" * 1048576), timeout=60)
+            status, _, data = request(port, "/v1/codex/models")
+            info = json.loads(data)["models"][0]
+            limit = info["max_context_window"]
+            assert status == 200 and 65536 < limit < 1048576, limit
+            assert info["context_window"] == min(262144, limit), info
+            status, _, data = request(port, RESPONSES, response(" red" * limit), timeout=60)
             assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
             answers = exercise(port, draft)
             cold_siblings(port)
@@ -383,6 +416,8 @@ def run_model(args, draft):
             assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
     capture_task.result()
     output = "".join(lines)
+    memory = re.search(r"Memory: budget=(\d+) .* kv_positions=(\d+)", output)
+    assert memory and int(memory[1]) == 48 << 30 and int(memory[2]) == limit, memory
     # Count processed tokens so this check is independent of GPU speed.
     cancelled = re.search(r"cancelled prefill=(\d+)/(\d+)", output)
     assert cancelled and 0 < int(cancelled[1]) < int(cancelled[2]), "prefill ran to completion"

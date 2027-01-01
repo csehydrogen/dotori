@@ -1,5 +1,6 @@
 // Scalar references for the fixed NemoChonk Nano graph. No GGUF file needed.
 #include "dotori/gpu.hpp"
+#include "dotori/memory.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -579,6 +580,23 @@ void resize_buffer(GPU& g) {
         throw std::runtime_error("Metal retained the released slot");
 }
 
+void memory_claims() {
+    // Two 400-page requests may each need 600 pages. Allow both starts,
+    // then protect the last 100 pages needed for one request to finish.
+    auto fits = [](KvClaim a, KvClaim b, KvClaim c = {}) {
+        return can_finish(std::array{a, b, c}, 1000);
+    };
+    if (!fits({400, 600}, {400, 600}) || !fits({500, 600}, {400, 600}) ||
+        fits({500, 600}, {401, 600}) || fits({500, 600}, {500, 600}) ||
+        !fits({600, 600}, {400, 600}) || !fits({0, 0}, {600, 600}))
+        throw std::runtime_error("unsafe KV growth or unnecessary eviction");
+    // Finishing the smallest job first must unlock a real completion order.
+    if (!fits({200, 1000}, {400, 750}, {200, 350}) ||
+        fits({200, 1000}, {400, 850}, {200, 350}) ||
+        fits({1001, 1001}, {}) || fits({1, 1001}, {}))
+        throw std::runtime_error("incorrect KV admission under contention");
+}
+
 void sampling(GPU& g) {
     constexpr U vocab = 262144, seed = 1205;
     Array logits(g, vocab);
@@ -646,6 +664,7 @@ int main(int argc, char** argv) try {
     failed_batch(gpu);
     failed_parallel_batch(gpu);
     resize_buffer(gpu);
+    memory_claims();
     batched_attention(gpu);
     long_selection(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";

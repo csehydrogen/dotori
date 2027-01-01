@@ -43,7 +43,9 @@ Each trial issued 17 requests with 191,400 cumulative input tokens and 1,737 gen
 
 The longest prompt is 51,468 tokens. The final turn adds only 18 tokens, but the previous prompt exceeds the 1 GiB shared checkpoint budget. This case exercises the cache boundary and leaves full-window stress testing for a separate run.
 
-The weights are initial priorities for a personal assistant. Each trial keeps the cache enabled throughout the five scenarios. The first request in each starts with a distinct prompt. Follow-up turns replay the entire history. Each response must finish naturally within a 2,048-token ceiling. The benchmark checks expected results and tool arguments.
+The weights are initial priorities for a personal assistant. Each trial keeps the cache enabled throughout the five scenarios. The first request in each starts with a distinct prompt. Follow-up turns replay visible messages, calls and results. Each response must finish naturally within a 2,048-token ceiling. The benchmark checks expected results and tool arguments.
+
+For comparison with the original baseline, the benchmark omits encrypted reasoning items from histories and fingerprints. It still counts generated reasoning tokens. The real-model tests separately verify [reasoning replay](../README.md#reasoning-across-turns).
 
 A recording stores token lengths and a fingerprint for each group. The fingerprint covers the requests, normalized output items, launch pattern and reasoning token counts. Subsequent trials regenerate answers greedily and must match these records. Only volatile response item and call IDs are normalized. The cache hit count can change with engine improvements. Early stops, changed replies, missing tool calls and missing decode overlap invalidate the comparison.
 

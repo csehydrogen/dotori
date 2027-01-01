@@ -2,6 +2,7 @@
 
 #include <functional>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,6 +26,8 @@ struct Message {
     std::string role, content;
     std::vector<ToolCall> tool_calls = {};
     std::string tool_call_id = {};
+    // Authenticated inner token IDs from an earlier assistant turn.
+    std::vector<int> reasoning = {};
 };
 // Local cache identity only. Tool permissions always come from the current request.
 struct ToolScope {
@@ -43,6 +46,7 @@ struct Request {
     bool compaction = false; // A summary that omitted the catalog and can request its recovery.
     bool disable_tools = false;
     bool parallel_tool_calls = true;
+    bool default_compaction_limit = false; // Derive the available output after restoring omitted tools.
 };
 struct Stats {
     int prompt_tokens = 0, completion_tokens = 0;
@@ -53,10 +57,12 @@ struct Stats {
 enum class ToolMarker { call, arguments };
 struct Sink {
     // Empty pieces poll for cancellation during prefill and hidden reasoning.
-    // Returning false from either callback stops generation.
+    // Returning false from any callback stops generation.
     std::function<bool(std::string_view)> text;
     // Only real control token IDs reach this callback. Literal marker text stays text.
     std::function<bool(ToolMarker)> marker = {};
+    // One completed leading THINK block, separate from visible output.
+    std::function<bool(std::span<const int>)> reasoning = {};
 
     Sink() = default;
     template <class F>

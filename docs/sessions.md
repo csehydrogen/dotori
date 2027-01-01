@@ -64,7 +64,13 @@ After editing the template, rebuild with `make`, restart Dotori and start a fres
 
 ### Context and compaction
 
-Dotori advertises `context_window = 262144` and `max_context_window = 1048576` at `/v1/codex/models`. Leave `model_context_window` unset for the default. To use the maximum, set `model_context_window = 1048576` at the top level of the Dotori profile's `config.toml`.
+Dotori advertises a default `context_window` of up to 262,144 tokens. The server computes `max_context_window` from its [48 GiB memory budget](../README.md#memory-budget) and `--ctx`. Both values reflect the server's actual limit. Leave `model_context_window` unset for the default. To increase it, check the running server first.
+
+```sh
+curl -fsS http://127.0.0.1:8080/v1/codex/models | jq '.models[0] | {context_window, max_context_window}'
+```
+
+Set `model_context_window` at the top level of the Dotori profile's `config.toml` to a value within that limit. Check it again after changing the server configuration.
 
 The maximum covers both input and output in the [engine window](../README.md#token-limits). Generation can use up to 262,144 tokens or the remaining space, whichever is smaller. A smaller server `--ctx` caps both advertised values.
 
@@ -72,10 +78,13 @@ Dotori omits `effective_context_window_percent`. Codex 0.180.0 applies its own 9
 
 | Codex window | Normal compaction threshold (90%) | Usable window (95%) |
 | --- | ---: | ---: |
-| 262,144 (default) | 235,929 | 249,036 |
-| 1,048,576 (maximum) | 943,718 | 996,147 |
+| 262,144 (default without draft) | 235,929 | 249,036 |
+| 417,024 (example maximum without draft) | 375,321 | 396,172 |
+| 224,000 (example with draft) | 201,600 | 212,800 |
 
 [Codex 0.180.0 computes both percentages](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630) from its selected window. By default, both checks count the entire active context, so the 90% threshold wins. The [95% check](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/context_window.rs#L93-L146) still includes the initial prefix when the compaction scope excludes it. Neither check interrupts a running generation.
+
+Codex replays encrypted reasoning items with conversation history. Dotori [retains them across turns](../README.md#reasoning-across-turns) by default. The `x-reasoning-included: true` response header tells Codex the reported context usage already accounts for this history. Compaction can replace the history with a summary.
 
 Codex 0.180.0 omits the tool list when requesting a summary. Nano’s template places the list before the first user message. Removing it changes the prompt early, even when the conversation history is identical.
 
@@ -83,7 +92,7 @@ Dotori reads the JSON string in `client_metadata["x-codex-turn-metadata"]` on th
 
 - The installation, session, thread and context window IDs all match. A shared `prompt_cache_key` alone never selects a catalog.
 - The earlier tokenized prompt matches in full after accounting for the omitted catalog, including the final batch beyond the checkpoint.
-- The draft mode matches and the restored tokens fit without reducing the output budget.
+- The draft mode matches and the restored tokens leave room for the explicit output budget. Without an explicit limit, generation uses the space remaining after restoration, up to 262,144 tokens.
 
 Dotori checks the exact reconstructed token prefix before restoring model state. The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the checkpoint was evicted or the checks fail, Dotori uses the request as supplied.
 

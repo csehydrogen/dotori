@@ -1,5 +1,6 @@
 #include "dotori/http.hpp"
 #include "codex_models.hpp"
+#include "reasoning.hpp"
 #include "responses.hpp"
 
 #include <httplib.h>
@@ -78,14 +79,22 @@ Chat parse_chat(const std::string& body) {
             "Expected a nonempty messages array.");
     Chat chat;
     auto& request = chat.request;
+    size_t replayed = 0;
     for (const auto& msg : j["messages"]) {
-        check_fields(msg, {"role", "content"});
+        check_fields(msg, {"role", "content", "reasoning_encrypted_content"});
         require(msg.contains("role") && msg.contains("content") && msg["content"].is_string(),
                 "Each message requires a role and text content.");
         const auto& role = msg["role"];
         require(role == "system" || role == "user" || role == "assistant",
                 "Supported roles are system, user and assistant.");
         request.messages.push_back({role.get<std::string>(), msg["content"].get<std::string>()});
+        if (msg.contains("reasoning_encrypted_content")) {
+            require(role == "assistant", "Only assistant messages can contain reasoning.");
+            auto& tokens = request.messages.back().reasoning;
+            tokens = open_reasoning(msg.at("reasoning_encrypted_content").get_ref<const std::string&>());
+            replayed += tokens.size() + 2;
+            if (replayed >= max_context_tokens) throw ContextWindowExceeded("Reasoning exceeds context.");
+        }
     }
     require(!(j.contains("max_tokens") && j.contains("max_completion_tokens")),
             "Specify only one token limit.");
@@ -177,13 +186,19 @@ Json envelope(bool stream) {
 void complete(const HttpRequest& req, Response& res, const Chat& chat, const Generate& generate) {
     auto result = envelope(false);
     std::string text;
-    auto sink = [&](std::string_view piece) {
+    std::string reasoning;
+    Sink sink = [&](std::string_view piece) {
         if (req.is_connection_closed()) return false;
         text.append(piece);
         return true;
     };
+    sink.reasoning = [&](std::span<const int> tokens) {
+        reasoning = seal_reasoning(tokens);
+        return !req.is_connection_closed();
+    };
     auto stats = generate(chat.request, sink);
     Json message = {{"role", "assistant"}, {"content", std::move(text)}};
+    if (!reasoning.empty()) message["reasoning_encrypted_content"] = std::move(reasoning);
     result["choices"] = Json::array({{{"index", 0},
                                       {"message", std::move(message)},
                                       {"finish_reason", stats.stopped ? "stop" : "length"}}});
@@ -208,7 +223,7 @@ bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate, 
     if (!chunk({{"role", "assistant"}, {"content", ""}})) return false;
     std::string pending;
     try {
-        auto sink = [&](std::string_view piece) {
+        Sink sink = [&](std::string_view piece) {
             if (!out.is_writable()) return false;
             pending.append(piece);
             auto count = complete_prefix(pending);
@@ -216,6 +231,9 @@ bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate, 
             bool ok = chunk({{"content", pending.substr(0, count)}});
             pending.erase(0, count);
             return ok;
+        };
+        sink.reasoning = [&](std::span<const int> tokens) {
+            return out.is_writable() && chunk({{"reasoning_encrypted_content", seal_reasoning(tokens)}});
         };
         auto stats = generate(chat.request, sink);
         if (!out.is_writable()) return false;
@@ -311,6 +329,11 @@ void serve(int port, Generate generate, unsigned slots, unsigned context,
                     return;
                 }
                 if (!ticket->wait(req)) return;
+                if constexpr (std::is_same_v<decltype(input), ResponseRequest>) {
+                    // Codex otherwise adds prior reasoning to reported usage a second time.
+                    if (input.echo["reasoning"]["context"] == "all_turns")
+                        res.set_header("x-reasoning-included", "true");
+                }
                 if (!input.stream) {
                     complete(req, res, input, generate);
                     return;

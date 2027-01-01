@@ -1,4 +1,5 @@
 #include "responses.hpp"
+#include "reasoning.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -56,18 +57,40 @@ std::string qualified(const Json& item) {
                : name(item);
 }
 
-void input_messages(const Json& input, Request& request, const auto& load_tools) {
+void input_messages(const Json& input, Request& request, bool current_turn, const auto& load_tools) {
     auto& messages = request.messages;
     if (input.is_string()) {
         messages.push_back({"user", input.get<std::string>()});
         return;
     }
     require(input.is_array() && !input.empty(), "Expected text or a nonempty input array.");
+    // Tool results continue the current turn. Only a user message starts a new one.
+    auto replay_from = input.begin();
+    if (current_turn) {
+        replay_from = std::find_if(input.rbegin(), input.rend(), [](const Json& item) {
+            return item.value("type", "message") == "message" && item.value("role", "") == "user";
+        }).base();
+    }
+    const std::string* reasoning = nullptr;
+    std::size_t reasoning_tokens = 0;
     // A parallel batch may return results in any order. The tokenizer restores call order.
     std::set<std::string> seen;
     std::map<std::string, std::string> pending;
-    for (const auto& item : input) {
+    for (auto pos = input.begin(); pos != input.end(); ++pos) {
+        const auto& item = *pos;
         const auto type = item.value("type", "message");
+        if (type == "reasoning") {
+            fields(item, {"type", "id", "summary", "status", "content", "encrypted_content"});
+            require(!reasoning && pending.empty(), "Reasoning must start an assistant turn.");
+            if (item.contains("status") && !item.at("status").is_null())
+                require(item.at("status") == "completed", "Expected completed reasoning.");
+            for (const auto* field : {"summary", "content"})
+                require(!item.contains(field) || item.at(field).is_null() ||
+                            (item.at(field).is_array() && item.at(field).empty()),
+                        "Only encrypted reasoning is supported.");
+            reasoning = &item.at("encrypted_content").get_ref<const std::string&>();
+            continue;
+        }
         if (type == "message") {
             fields(item, {"type", "role", "content", "id", "status", "phase"});
             require(pending.empty(), "Missing tool output before next message.");
@@ -96,7 +119,9 @@ void input_messages(const Json& input, Request& request, const auto& load_tools)
                 require(valid_arguments(call.arguments), "Function arguments must encode a JSON object.");
                 pending.emplace(id, "function_call_output");
             }
-            if (messages.empty() || messages.back().role != "assistant")
+            // A leading reasoning item starts a distinct response, even if the
+            // preceding response also ended with an assistant message.
+            if (reasoning || messages.empty() || messages.back().role != "assistant")
                 messages.push_back({"assistant", ""});
             messages.back().tool_calls.push_back(std::move(call));
         } else if (type == "function_call_output" || type == "tool_search_output") {
@@ -116,7 +141,20 @@ void input_messages(const Json& input, Request& request, const auto& load_tools)
         } else {
             throw std::invalid_argument("Unsupported input item: " + type.substr(0, 80));
         }
+        if (reasoning) {
+            require(messages.back().role == "assistant",
+                    "Expected an assistant message or call after reasoning.");
+            auto tokens = open_reasoning(*reasoning);
+            if (pos >= replay_from) {
+                reasoning_tokens += tokens.size() + 2; // Include both native control tokens.
+                if (reasoning_tokens >= max_context_tokens)
+                    throw ContextWindowExceeded("Reasoning history exceeds context.");
+                messages.back().reasoning = std::move(tokens);
+            }
+            reasoning = nullptr;
+        }
     }
+    require(!reasoning, "Expected an assistant message or call after reasoning.");
     require(pending.empty(), "Missing tool output for a call.");
 }
 
@@ -161,7 +199,7 @@ void parse_tool_scope(const Json& body, Request& request) {
                                    turn.at("context_window_id")};
 }
 
-void parse_tools_and_input(const Json& body, ResponseRequest& result) {
+void parse_tools_and_input(const Json& body, ResponseRequest& result, bool current_turn) {
     auto& request = result.request;
     parse_tool_scope(body, request);
     const auto choice = body.contains("tool_choice") ? body.at("tool_choice") : Json("auto");
@@ -241,7 +279,7 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
     if (body.contains("tools")) add_tools(body.at("tools"), nullptr);
     auto& messages = request.messages;
     const auto prefix = messages.size();
-    input_messages(body.at("input"), request, [&](const Json& tools) {
+    input_messages(body.at("input"), request, current_turn, [&](const Json& tools) {
         // Put schemas in the checkpoint's normal tool catalog only once. The call result
         // tells the model which qualified names this particular search made available.
         Json loaded = Json::array();
@@ -319,11 +357,16 @@ ResponseRequest parse_response_request(const std::string& body) {
         request.max_tokens = n.get<int>();
     }
     parse_sampling(j, request);
+    bool current_turn = false;
     if (j.contains("reasoning")) {
         const auto& r = j.at("reasoning");
-        fields(r, {"effort", "summary"});
+        fields(r, {"effort", "summary", "context"});
+        const auto context = r.value("context", "auto");
+        require(context == "auto" || context == "all_turns" || context == "current_turn",
+                "Unknown reasoning context.");
+        current_turn = context == "current_turn";
         auto summary = r.value("summary", "auto");
-        // Desktop requests summaries by default. Dotori never emits hidden reasoning.
+        // Desktop requests summaries by default. Dotori emits only opaque reasoning.
         require(summary == "auto" || summary == "none" || summary == "concise" || summary == "detailed",
                 "Unknown reasoning summary preference.");
         request.reasoning_effort = r.value("effort", "low");
@@ -341,7 +384,7 @@ ResponseRequest parse_response_request(const std::string& body) {
             require(text.at("format").at("type") == "text", "Only plain text output is supported.");
         }
     }
-    // Codex sends these hints even for stateless requests. There are no cached or exported reasoning items.
+    // Stateless responses include encrypted reasoning by default.
     for (const auto* key : {"metadata", "client_metadata"})
         require(!j.contains(key) || j.at(key).is_object(), "Expected a metadata object.");
     require(!j.contains("prompt_cache_key") || j.at("prompt_cache_key").is_string(),
@@ -353,7 +396,8 @@ ResponseRequest parse_response_request(const std::string& body) {
     }
     if (j.contains("instructions") && !j.at("instructions").is_null())
         request.messages.push_back({"system", j.at("instructions").get<std::string>()});
-    parse_tools_and_input(j, result);
+    parse_tools_and_input(j, result, current_turn);
+    request.default_compaction_limit = request.compaction && !j.contains("max_output_tokens");
     if (!request.tools_json.empty()) {
         // The checkpoint inserts the tool catalog before the first user turn.
         require(std::any_of(request.messages.begin(), request.messages.end(),
@@ -372,6 +416,7 @@ ResponseRequest parse_response_request(const std::string& body) {
                    {"parallel_tool_calls", request.parallel_tool_calls}};
     for (const char* key : {"tools", "tool_choice", "instructions", "metadata", "reasoning", "text"})
         if (j.contains(key)) result.echo[key] = std::move(j.at(key));
+    result.echo["reasoning"]["context"] = current_turn ? "current_turn" : "all_turns";
     return result;
 }
 } // namespace dotori

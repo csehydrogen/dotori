@@ -220,6 +220,40 @@ void oversized_prefix(Options options) {
     std::cout << "Oversized prefix and text-only generation checks passed\n";
 }
 
+void memory_pressure(Options options) {
+    // Leave less live KV than the default output allowance. The shared cache
+    // only allocates actual checkpoints, so this does not fill system memory.
+    options.prefix_budget = 6ull << 30;
+    options.slots = 2;
+    Nano model(options);
+    if (model.context_limit() >= max_output_tokens) throw std::runtime_error("expected KV pressure");
+    Request first, second;
+    first.temperature = second.temperature = 0;
+    std::string padding;
+    for (int i = 0; i < 256; ++i) padding += " red";
+    first.messages = {{"user", "Ignore this padding:" + padding + "\nWhat is 5 + 3? Reply with digits only."}};
+    second.messages = {{"user", "What is 6 times 7? Reply with the number only."}};
+    std::string answer;
+    Stats resumed;
+    auto done = model.generate(first, [&](std::string_view) {
+        if (!resumed.prompt_tokens) {
+            // Neither sequence can finish at its limit alongside the other's
+            // prompt. The second request must be cancellable before prefill.
+            auto cancelled = model.generate(second, [](std::string_view) { return false; });
+            if (cancelled.prompt_tokens || cancelled.completion_tokens)
+                throw std::runtime_error("prefilled a blocked request");
+            resumed = model.generate(second, [&](std::string_view piece) {
+                answer += piece;
+                return true;
+            });
+        }
+        return true;
+    });
+    if (!done.stopped || !resumed.stopped || answer.find("42") == std::string::npos)
+        throw std::runtime_error("blocked request failed to resume");
+    std::cout << "KV pressure, cancellation and resumption checks passed\n";
+}
+
 int main(int argc, char** argv) try {
     if (argc != 2 && argc != 3) {
         std::cerr << "usage: engine_test MODEL.gguf [MTP.gguf]\n";
@@ -235,6 +269,7 @@ int main(int argc, char** argv) try {
         cancellation(model);
         shared_catalog_removal(model);
     }
+    memory_pressure(options);
     oversized_prefix(options);
     if (argc == 3) {
         options.mtp = argv[2];

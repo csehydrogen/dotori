@@ -88,6 +88,14 @@ std::string GPU::name() const {
 size_t GPU::allocated_bytes() const {
     return impl->device.currentAllocatedSize;
 }
+size_t GPU::buffer_bytes() const {
+    // Include the full mapped weights even if only part of the file is resident.
+    size_t bytes = 0;
+    const size_t page = getpagesize();
+    for (auto buffer : impl->buffers)
+        bytes += (buffer.length + page - 1) / page * page;
+    return bytes;
+}
 Buffer GPU::allocate(size_t n) {
     return impl->keep([impl->device newBufferWithLength:n options:MTLResourceStorageModeShared], n);
 }

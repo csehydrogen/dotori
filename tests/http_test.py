@@ -1,5 +1,6 @@
 """Run with python3 tests/http_test.py /path/to/http_fixture."""
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
 from http.client import HTTPConnection
 import json
 import select
@@ -33,6 +34,11 @@ def response(prompt="hello", **options):
 def search_output(call, tools):
     return {"type": "tool_search_output", "execution": "client", "status": "completed",
             "call_id": call["call_id"], "tools": tools}
+
+
+def tamper(blob):
+    i = len(blob) // 2
+    return blob[:i] + ("A" if blob[i] != "A" else "B") + blob[i + 1:]
 
 
 def request(port, path, body=None, content_type="application/json", timeout=4):
@@ -176,6 +182,25 @@ class HttpTest(Fixture):
         self.assertNotIn("usage", limited[-1])
         self.assertEqual(limited[-2]["choices"][0]["delta"]["content"], "\ufffd")
 
+    def test_chat_reasoning_replay(self):
+        prompt = "reasoning:text"
+        message = self.call(chat(prompt))["choices"][0]["message"]
+        field = "reasoning_encrypted_content"
+        self.assertEqual(set(message), {"role", "content", field})
+        self.assertEqual(message["content"], "answer")
+        deltas = [p["choices"][0]["delta"] for p in self.stream(prompt=prompt)]
+        streamed, = [d[field] for d in deltas if field in d]
+        self.assertEqual("".join(d.get("content", "") for d in deltas), "answer")
+        self.assertNotEqual(streamed, message[field])
+        user = {"role": "user", "content": "reasoning:history"}
+        for blob in (message[field], streamed):
+            self.assertTrue(blob)
+            history = chat(prompt)["messages"] + [{**message, field: blob}, user]
+            reply = self.call(chat(messages=history))
+            self.assertEqual(reply["choices"][0]["message"]["content"], "text")
+        self.call(chat(messages=[{**message, field: tamper(streamed)}, user]), 400)
+        self.call(chat(messages=[{**user, field: streamed}]), 400)
+
     def test_output_limits(self):
         expected = "user:options low 1.000000 0.005000 262144"
         for key in ("max_tokens", "max_completion_tokens"):
@@ -276,6 +301,91 @@ class HttpTest(Fixture):
         self.assertEqual(events[-3]["part"], item["content"][0])
         partial = self.events(response(max_output_tokens=4), "incomplete")
         self.assertEqual(partial[-1]["response"]["output"][0]["content"][0]["text"], "도\ufffd")
+
+    def test_responses_reasoning_header(self):
+        # Codex checks for the header's presence, so "false" must also be absent.
+        for context in (None, "auto", "all_turns", "current_turn"):
+            options = {"reasoning": {"context": context}} if context else {}
+            expected = None if context == "current_turn" else "true"
+            for stream in (False, True):
+                conn = HTTPConnection(HOST, self.port, timeout=4)
+                with self.subTest(context=context, stream=stream), closing(conn):
+                    body = response("reasoning:text", stream=stream, **options)
+                    conn.request("POST", RESPONSES, json.dumps(body), {"Content-Type": "application/json"})
+                    with conn.getresponse() as reply:
+                        self.assertEqual(reply.status, 200)
+                        self.assertEqual(reply.getheader("x-reasoning-included"), expected)
+                        self.assertIn(b'"encrypted_content"', reply.read())
+
+    def test_responses_reasoning_replay(self):
+        def generate(prompt, kind):
+            body = response(prompt, tools=[LOOKUP])
+            plain = self.call(body, path=RESPONSES)
+            events = self.events(body)
+            streamed = events[-1]["response"]
+            for result in (plain, streamed):
+                self.assertEqual(result["reasoning"]["context"], "all_turns")
+                self.assertEqual(result["usage"]["output_tokens_details"]["reasoning_tokens"], 3)
+                hidden, visible = result["output"]
+                self.assertEqual(hidden["type"], "reasoning")
+                self.assertTrue(hidden["id"].startswith("rs_"))
+                self.assertEqual(hidden["summary"], [])
+                self.assertNotIn("content", hidden)
+                self.assertTrue(hidden["encrypted_content"])
+                self.assertEqual(visible["type"], kind)
+                if kind == "message":
+                    self.assertEqual(visible["content"][0]["text"], "answer")
+                else:
+                    self.assertEqual((visible["name"], json.loads(visible["arguments"])),
+                                     ("lookup", {"q": "test"}))
+            self.assertNotEqual(plain["output"][0]["encrypted_content"], hidden["encrypted_content"])
+            done = [e for e in events if e["type"] == "response.output_item.done"]
+            self.assertEqual([e["item"] for e in done], streamed["output"])
+            self.assertEqual([e["output_index"] for e in done], [0, 1])
+            for event in events:
+                if "item_id" in event:
+                    self.assertEqual(event["item_id"], streamed["output"][event["output_index"]]["id"])
+            return plain["output"], streamed["output"]
+
+        def replay(history, **options):
+            result = self.call(response(history, tools=[LOOKUP], **options), path=RESPONSES)
+            message, = result["output"]
+            return message["content"][0]["text"]
+
+        def tool_result(call):
+            return {"type": "function_call_output", "call_id": call["call_id"],
+                    "output": "reasoning:history"}
+
+        user = {"role": "user", "content": "reasoning:history"}
+        messages = generate("reasoning:text", "message")
+        calls = generate("reasoning:call", "function_call")
+        for text, tool in zip(messages, calls):
+            result = tool_result(tool[1])
+            history = [{"role": "user", "content": "First"}, *text, {"role": "user", "content": "Next"},
+                       *tool, result]
+            # The active turn includes tool continuations up to the next user message.
+            self.assertEqual(replay(history), "textcall")
+            self.assertEqual(replay(history, reasoning={"context": "auto"}), "textcall")
+            self.assertEqual(replay(history, reasoning={"context": "current_turn"}), "call")
+            self.assertEqual(replay(history + [user], reasoning={"context": "current_turn"}), "none")
+            self.assertEqual(replay(history + [user], reasoning={"context": "all_turns"}), "textcall")
+            self.assertEqual(replay([user, *text, *tool, result]), "textcall")
+
+        # A rejected call cannot leave an orphaned reasoning item.
+        rejected = self.events(response("reasoning:call"), "incomplete")
+        self.assertEqual(rejected[-1]["response"]["output"], [])
+        self.assertFalse(any("item" in event for event in rejected))
+
+        hidden, visible = messages[0]
+        call = calls[0][1]
+        blob = hidden["encrypted_content"]
+        minimal = {"type": "reasoning", "encrypted_content": blob}
+        self.assertEqual(replay([user, minimal, visible, user]), "text")
+        for invalid in ([{**minimal, "encrypted_content": tamper(blob)}, visible],
+                        [{"type": "reasoning", "summary": []}, visible],
+                        [hidden], [hidden, user], [hidden, hidden, visible],
+                        [call, hidden, tool_result(call)]):
+            self.call(response([user, *invalid]), 400, RESPONSES)
 
     def test_responses_silent_prefill(self):
         events = self.events(response("silent"))
@@ -606,6 +716,7 @@ class HttpTest(Fixture):
                      response(stream="true"), response(temperature=True), response(max_output_tokens=0),
                      response(store=True), response(previous_response_id="missing"),
                      response(reasoning={"summary": "invalid"}), response(reasoning={"effort": "invalid"}),
+                     response(reasoning={"context": "invalid"}),
                      response(tools=[{**LOOKUP, "strict": True}]),
                      response([{"role": "developer", "content": "Only instructions"}], tools=[LOOKUP]),
                      response(tools=[LOOKUP, LOOKUP]), response(tools=[{"type": "web_search"}]),

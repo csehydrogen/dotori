@@ -19,9 +19,10 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def normalize(output, group):
-    # Volatile IDs must not change later prompts or their replay checksums.
+    # The checked baseline replays visible items only. Opaque reasoning has
+    # fresh encryption randomness and would change subsequent prompt lengths.
     items = []
-    for i, original in enumerate(output):
+    for i, original in enumerate(item for item in output if item["type"] != "reasoning"):
         item = original.copy()
         item.pop("id", None)
         if "call_id" in item:
