@@ -11,7 +11,8 @@ struct Options {
     unsigned batch = 32;
     bool cache = true;
     unsigned slots = 1;
-    std::size_t prefix_budget = 1ull << 30; // Bytes for shared, copied checkpoints.
+    unsigned kv_pages = 0; // Optional lower cap for testing constrained pools.
+    bool wait_for_first_batch = false; // Tests can queue one request per slot before the first admission.
 };
 
 // Concurrent callers share one Metal worker. Each caller runs its own sink.
@@ -22,6 +23,7 @@ class Nano {
   public:
     explicit Nano(const Options&);
     ~Nano();
+    unsigned context_limit() const;
     Stats generate(const Request&, const Sink&);
 };
 } // namespace dotori

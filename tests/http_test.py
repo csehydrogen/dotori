@@ -1,5 +1,5 @@
 """Run with python3 tests/http_test.py /path/to/http_fixture."""
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import closing
 from http.client import HTTPConnection
 import json
 import select
@@ -12,6 +12,7 @@ import unittest
 CHAT = "/v1/chat/completions"
 RESPONSES = "/v1/responses"
 TEXT = '도토리🌰\n"'
+REASONING = "Synthetic 🌰\n[/THINK][TOOL_CALLS]"
 HOST = "127.0.0.1"
 LOOKUP = {"type": "function", "name": "lookup", "description": "Look up a term.", "strict": False,
           "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "required": ["q"]}}
@@ -73,6 +74,10 @@ class Fixture(unittest.TestCase):
         cls.process.terminate()
         cls.process.wait(timeout=4)
         cls.process.stdout.close()
+
+    def expect_engine_event(self, name):
+        self.assertTrue(select.select([self.process.stdout], [], [], 3)[0], name)
+        self.assertEqual(self.process.stdout.readline(), name + b"\n")
 
     def call(self, body=None, status=200, path=CHAT, **options):
         actual, mime, output = request(self.port, path, body, **options)
@@ -176,6 +181,24 @@ class HttpTest(Fixture):
         self.assertNotIn("usage", limited[-1])
         self.assertEqual(limited[-2]["choices"][0]["delta"]["content"], "\ufffd")
 
+    def test_chat_reasoning_replay(self):
+        prompt = "reasoning:text"
+        message = self.call(chat(prompt))["choices"][0]["message"]
+        self.assertEqual(message, {"role": "assistant", "content": "answer", "reasoning_content": REASONING})
+        deltas = [p["choices"][0]["delta"] for p in self.stream(prompt=prompt)]
+        streamed = {"role": deltas[0]["role"],
+                    "content": "".join(d.get("content", "") for d in deltas),
+                    "reasoning_content": "".join(d.get("reasoning_content", "") for d in deltas)}
+        self.assertEqual(streamed, message)
+        user = {"role": "user", "content": "reasoning:history"}
+        history = chat(prompt)["messages"] + [streamed, user]
+        reply = self.call(chat(messages=history))
+        self.assertEqual(reply["choices"][0]["message"]["content"], "text")
+        for invalid in ({**message, "reasoning_content": 12}, {**message, "reasoning_content": ""},
+                        {**user, "reasoning_content": REASONING},
+                        {**message, "reasoning_encrypted_content": "unsupported"}):
+            self.call(chat(messages=[invalid, user]), 400)
+
     def test_output_limits(self):
         expected = "user:options low 1.000000 0.005000 262144"
         for key in ("max_tokens", "max_completion_tokens"):
@@ -277,6 +300,133 @@ class HttpTest(Fixture):
         partial = self.events(response(max_output_tokens=4), "incomplete")
         self.assertEqual(partial[-1]["response"]["output"][0]["content"][0]["text"], "도\ufffd")
 
+    def test_responses_reasoning_header(self):
+        # Codex checks for the header's presence, so "false" must also be absent.
+        for context in (None, "auto", "all_turns", "current_turn"):
+            options = {"reasoning": {"context": context}} if context else {}
+            expected = None if context == "current_turn" else "true"
+            for stream in (False, True):
+                conn = HTTPConnection(HOST, self.port, timeout=4)
+                with self.subTest(context=context, stream=stream), closing(conn):
+                    body = response("reasoning:text", stream=stream, **options)
+                    conn.request("POST", RESPONSES, json.dumps(body), {"Content-Type": "application/json"})
+                    with conn.getresponse() as reply:
+                        self.assertEqual(reply.status, 200)
+                        self.assertEqual(reply.getheader("x-reasoning-included"), expected)
+                        self.assertIn(b'"reasoning_text"', reply.read())
+
+    def test_responses_reasoning_replay(self):
+        def generate(prompt, kind):
+            body = response(prompt, tools=[LOOKUP])
+            plain = self.call(body, path=RESPONSES)
+            events = self.events(body)
+            streamed = events[-1]["response"]
+            for result in (plain, streamed):
+                self.assertEqual(result["reasoning"]["context"], "all_turns")
+                self.assertEqual(result["usage"]["output_tokens_details"]["reasoning_tokens"], 3)
+                reasoning, visible = result["output"]
+                self.assertEqual(reasoning["type"], "reasoning")
+                self.assertTrue(reasoning["id"].startswith("rs_"))
+                self.assertEqual(reasoning["status"], "completed")
+                self.assertEqual(reasoning["summary"], [])
+                self.assertEqual(reasoning["content"], [{"type": "reasoning_text", "text": REASONING}])
+                self.assertNotIn("encrypted_content", reasoning)
+                self.assertEqual(visible["type"], kind)
+                if kind == "message":
+                    self.assertEqual(visible["content"][0]["text"], "answer")
+                else:
+                    self.assertEqual((visible["name"], json.loads(visible["arguments"])),
+                                     ("lookup", {"q": "test"}))
+            done = [e for e in events if e["type"] == "response.output_item.done"]
+            self.assertEqual([e["item"] for e in done], streamed["output"])
+            self.assertEqual([e["output_index"] for e in done], [0, 1])
+            first = next(e for e in events if e["type"] == "response.output_item.added")
+            self.assertEqual(first["output_index"], 0)
+            self.assertEqual(first["item"], {**done[0]["item"], "status": "in_progress", "content": []})
+            for event in events:
+                if "item_id" in event:
+                    self.assertEqual(event["item_id"], streamed["output"][event["output_index"]]["id"])
+            return plain["output"], streamed["output"]
+
+        def replay(history, **options):
+            result = self.call(response(history, tools=[LOOKUP], **options), path=RESPONSES)
+            message, = result["output"]
+            return message["content"][0]["text"]
+
+        def tool_result(call):
+            return {"type": "function_call_output", "call_id": call["call_id"],
+                    "output": "reasoning:history"}
+
+        user = {"role": "user", "content": "reasoning:history"}
+        messages = generate("reasoning:text", "message")
+        calls = generate("reasoning:call", "function_call")
+        for text, tool in zip(messages, calls):
+            result = tool_result(tool[1])
+            history = [{"role": "user", "content": "First"}, *text, {"role": "user", "content": "Next"},
+                       *tool, result]
+            # The active turn includes tool continuations up to the next user message.
+            self.assertEqual(replay(history), "textcall")
+            self.assertEqual(replay(history, reasoning={"context": "auto"}), "textcall")
+            self.assertEqual(replay(history, reasoning={"context": "current_turn"}), "call")
+            self.assertEqual(replay(history + [user], reasoning={"context": "current_turn"}), "none")
+            self.assertEqual(replay(history + [user], reasoning={"context": "all_turns"}), "textcall")
+            self.assertEqual(replay([user, *text, *tool, result]), "textcall")
+
+        # A rejected call cannot leave an orphaned reasoning item.
+        rejected = self.events(response("reasoning:call"), "incomplete")
+        self.assertEqual(rejected[-1]["response"]["output"], [])
+        self.assertFalse(any("item" in event for event in rejected))
+
+        reasoning, visible = messages[0]
+        call = calls[0][1]
+        minimal = {"type": "reasoning", "content": reasoning["content"]}
+        self.assertEqual(replay([user, minimal, visible, user]), "text")
+        # Codex drops status and adds an explicit null on replay, even when
+        # it requests encrypted content via the include hint.
+        codex = {**minimal, "id": reasoning["id"], "summary": [], "encrypted_content": None}
+        self.assertEqual(replay([user, codex, visible, user], include=["reasoning.encrypted_content"]), "text")
+        parts = [{"type": "reasoning_text", "text": text} for text in (REASONING[:4], REASONING[4:])]
+        self.assertEqual(replay([user, {**minimal, "content": parts}, visible, user]), "text")
+        for content in (None, REASONING, [], [{"type": "output_text", "text": REASONING}],
+                        [{"type": "reasoning_text"}], [{"type": "reasoning_text", "text": ""}],
+                        [{"type": "reasoning_text", "text": 42}]):
+            self.call(response([user, {**minimal, "content": content}, visible]), 400, RESPONSES)
+        for invalid in ([{**minimal, "encrypted_content": "unsupported"}, visible],
+                        [{**minimal, "status": "in_progress"}, visible],
+                        [{"type": "reasoning", "summary": []}, visible],
+                        [reasoning, reasoning, visible],
+                        [call, reasoning, tool_result(call)]):
+            self.call(response([user, *invalid]), 400, RESPONSES)
+
+    def test_interrupted_reasoning_replay(self):
+        # Codex persists completed items. Interrupt the stream after the
+        # first text delta, before the assistant message is complete.
+        events = self.events(response("reasoning:text"))
+        first = next(i for i, e in enumerate(events) if e["type"] == "response.output_text.delta")
+        orphan, = [e["item"] for e in events[:first] if e["type"] == "response.output_item.done"]
+        self.assertEqual(orphan["type"], "reasoning")
+        user = {"role": "user", "content": "reasoning:history"}
+        assistant = {"role": "assistant", "content": "Another response"}
+
+        def replay(history, expected="none", **options):
+            message, = self.call(response(history, **options), path=RESPONSES)["output"]
+            self.assertEqual(message["content"][0]["text"], expected)
+
+        replay([user, orphan])
+        replay([user, orphan, user])
+        replay([user, orphan, user], reasoning={"context": "current_turn"})
+        for role in ("user", "developer", "system"):
+            replay([user, orphan, {"role": role, "content": "Next"}, assistant, user])
+
+        # Preserve earlier complete turns while dropping the orphan on compaction.
+        turn = dict(installation_id="app", session_id="session", thread_id="thread",
+                    context_window_id="window", request_kind="compaction")
+        replay([user, *events[-1]["response"]["output"], user, orphan, user], "text",
+               client_metadata={"x-codex-turn-metadata": json.dumps(turn)})
+
+        self.call(response([orphan]), 400, RESPONSES)
+        self.call(response([user, {**orphan, "status": "in_progress"}, user]), 400, RESPONSES)
+
     def test_responses_silent_prefill(self):
         events = self.events(response("silent"))
         start = next(i for i, e in enumerate(events) if e["type"] == "response.output_item.added")
@@ -304,7 +454,7 @@ class HttpTest(Fixture):
                     self.fail("Missing progress event")
         finally:
             conn.close()
-        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "1")
+        self.expect_engine_event(b"cancelled")
 
     def test_codex_optional_cached_search(self):
         cached = {"type": "web_search", "external_web_access": False}
@@ -606,6 +756,7 @@ class HttpTest(Fixture):
                      response(stream="true"), response(temperature=True), response(max_output_tokens=0),
                      response(store=True), response(previous_response_id="missing"),
                      response(reasoning={"summary": "invalid"}), response(reasoning={"effort": "invalid"}),
+                     response(reasoning={"context": "invalid"}),
                      response(tools=[{**LOOKUP, "strict": True}]),
                      response([{"role": "developer", "content": "Only instructions"}], tools=[LOOKUP]),
                      response(tools=[LOOKUP, LOOKUP]), response(tools=[{"type": "web_search"}]),
@@ -625,8 +776,7 @@ class QueueTest(Fixture):
             body = chat if path == CHAT else response
             conn.request("POST", path, json.dumps(body("hold", stream=stream)),
                          {"Content-Type": "application/json"})
-            self.assertTrue(select.select([self.process.stdout], [], [], 3)[0])
-            self.assertEqual(self.process.stdout.readline(), b"generating\n")
+            self.expect_engine_event(b"generating")
             return conn
 
         active = start(True)
@@ -636,25 +786,25 @@ class QueueTest(Fixture):
         self.assertIn(b'"role":"assistant"', reply.readline())
         self.assertEqual(reply.readline(), b"\n")
         self.assertIn(b'"content":"ready"', reply.readline())
-        # Fill all other slots. Each call must reach the engine while the first
-        # stream is still live. Disconnecting that stream must unblock waiters
-        # without waiting for the other calls to finish.
+        # Both waiters must reach the engine while all compute slots are busy.
+        # Only the engine knows which request can reuse the available pages.
         for _ in range(self.slots - 1):
             start(False, RESPONSES)
-        # Both endpoints must share the same generation queue and cancellation logic.
-        with ThreadPoolExecutor(max_workers=3) as pool:
-            futures = [pool.submit(request, self.port, CHAT, chat()),
-                       pool.submit(request, self.port, RESPONSES, response()),
-                       pool.submit(request, self.port, RESPONSES, response())]
-            done, pending = wait(futures, timeout=3, return_when=FIRST_COMPLETED)
-            self.assertEqual(len(done), 1)
-            self.assertEqual(done.pop().result()[0], 429)
-            self.assertEqual(self.call(path="/health")["status"], "ok")
-            reply.close()
-            active.close()
-            self.assertEqual([f.result()[0] for f in pending], [200, 200])
-        start(False).close()
-        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "2")
+        waiter = start(False)
+        start(False, RESPONSES)
+        for path, body in ((CHAT, chat()), (RESPONSES, response(stream=True))):
+            error = self.call(body, 429, path)["error"]
+            self.assertEqual(error["type"], "rate_limit_error")
+        self.assertEqual(self.call(path="/health")["status"], "ok")
+        self.call(chat(model="unknown"), 400)
+        waiter.close()
+        self.expect_engine_event(b"cancelled")
+        reply.close()
+        active.close()
+        self.expect_engine_event(b"cancelled")
+        # Freed tickets are usable while other requests are still pending.
+        self.call(chat())
+        self.call(response(), path=RESPONSES)
         active = start(True, RESPONSES)
         with active.getresponse() as reply:
             for line in reply:
@@ -663,7 +813,7 @@ class QueueTest(Fixture):
             else:
                 self.fail("Expected an incremental Responses text delta")
         active.close()
-        self.assertEqual(self.call(chat("cancelled"))["choices"][0]["message"]["content"], "3")
+        self.expect_engine_event(b"cancelled")
 
 
 class ConcurrentQueueTest(QueueTest):

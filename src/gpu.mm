@@ -1,8 +1,10 @@
 #include "dotori/gpu.hpp"
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+#include <algorithm>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 #include <unistd.h>
 #include <unordered_map>
 #include <vector>
@@ -28,13 +30,25 @@ struct GPU::Impl {
     // Index zero denotes a default-constructed Buffer. Vacant slots retain
     // their index across requests without retaining the old Metal allocation.
     std::vector<id<MTLBuffer>> buffers = {nil};
-    std::unordered_map<std::string, id<MTLComputePipelineState>> pipelines;
+    std::vector<id<MTLResource>> segments;
+    bool declared = false;
+    struct Pipeline {
+        id<MTLComputePipelineState> state;
+        bool paged;
+    };
+    std::unordered_map<std::string, Pipeline> pipelines;
+    const id<MTLBuffer>& checked(Buffer b) const {
+        if (!b.bytes || b.index >= buffers.size() || b.offset > buffers[b.index].length ||
+            b.bytes > buffers[b.index].length - b.offset)
+            throw std::out_of_range("invalid Metal buffer view");
+        return buffers[b.index];
+    }
     Buffer keep(id<MTLBuffer> b, size_t n) {
         if (!b) throw std::runtime_error("Metal allocation failed for " + std::to_string(n) + " bytes");
         buffers.push_back(b);
         return {buffers.size() - 1, 0, n};
     }
-    id<MTLComputePipelineState> pipeline(const char* op) {
+    const Pipeline& pipeline(const char* op) {
         auto found = pipelines.find(op);
         if (found != pipelines.end()) return found->second;
         NSError* error = nil;
@@ -42,8 +56,11 @@ struct GPU::Impl {
         if (!f) throw std::runtime_error(std::string("unknown Metal kernel ") + op);
         auto p = [device newComputePipelineStateWithFunction:f error:&error];
         if (!p) throw failure(op, error);
-        pipelines.emplace(op, p);
-        return p;
+        const std::string_view name(op);
+        const bool paged = name == "store_kv" || name == "index_scores" || name == "decode_scores" ||
+                           name == "decode_values" || name == "causal_mqa" || name == "prefill_mqa" ||
+                           name == "batched_mqa";
+        return pipelines.emplace(op, Pipeline{p, paged}).first->second;
     }
 };
 
@@ -72,6 +89,7 @@ void GPU::begin_encoder(bool concurrent) {
         auto type = concurrent ? MTLDispatchTypeConcurrent : MTLDispatchTypeSerial;
         g.encoder = [g.commands computeCommandEncoderWithDispatchType:type];
         if (!g.encoder) throw failure("create compute encoder", nil);
+        g.declared = false;
     }
 }
 void GPU::end_encoder() noexcept {
@@ -88,6 +106,17 @@ std::string GPU::name() const {
 size_t GPU::allocated_bytes() const {
     return impl->device.currentAllocatedSize;
 }
+size_t GPU::allocation_size(size_t bytes) {
+    const size_t page = getpagesize();
+    return (bytes + page - 1) / page * page;
+}
+size_t GPU::buffer_bytes() const {
+    // Include the full mapped weights even if only part of the file is resident.
+    size_t bytes = 0;
+    for (auto buffer : impl->buffers)
+        bytes += allocation_size(buffer.length);
+    return bytes;
+}
 Buffer GPU::allocate(size_t n) {
     return impl->keep([impl->device newBufferWithLength:n options:MTLResourceStorageModeShared], n);
 }
@@ -97,6 +126,9 @@ void GPU::resize(Buffer& b, size_t n, size_t preserve) {
         preserve > b.bytes || preserve > n)
         throw std::invalid_argument("invalid Metal buffer resize");
     if (n == b.bytes) return;
+    const auto& bound = impl->segments;
+    if (b.bytes && std::find(bound.begin(), bound.end(), impl->buffers[b.index]) != bound.end())
+        throw std::logic_error("cannot resize a bound KV segment");
     // The inference worker has no run loop. Drain Metal's temporary references
     // per buffer so earlier allocations can be reclaimed during the same growth.
     @autoreleasepool {
@@ -135,13 +167,33 @@ void* GPU::host(Buffer b) {
         return static_cast<std::byte*>([impl->buffers[b.index] contents]) + b.offset;
     }
 }
+uint64_t GPU::address(Buffer b) const {
+    return impl->checked(b).gpuAddress + b.offset;
+}
+void GPU::use_segments(std::span<const Buffer> buffers) {
+    if (impl->commands) throw std::logic_error("cannot remap KV during Metal encoding");
+    auto& segments = impl->segments;
+    segments.clear();
+    segments.reserve(buffers.size());
+    for (auto b : buffers)
+        segments.push_back(impl->checked(b));
+}
 void GPU::launch(const char* op, Grid grid, uint32_t width, std::initializer_list<Arg> args) try {
     auto& g = *impl;
     if (!g.encoder) begin_encoder(false);
-    auto p = g.pipeline(op);
-    if (width > p.maxTotalThreadsPerThreadgroup || !width || !grid.x || !grid.y || !grid.z)
+    const auto& pipeline = g.pipeline(op);
+    if (width > pipeline.state.maxTotalThreadsPerThreadgroup || !width || !grid.x || !grid.y || !grid.z)
         throw std::invalid_argument(std::string("invalid Metal grid for ") + op);
-    [g.encoder setComputePipelineState:p];
+    [g.encoder setComputePipelineState:pipeline.state];
+    // Metal sees the page table binding but cannot infer the resources
+    // reached by following its addresses. Declare those once per encoder.
+    if (pipeline.paged && !g.declared) {
+        if (g.segments.empty()) throw std::logic_error("missing KV segments");
+        [g.encoder useResources:g.segments.data()
+                          count:g.segments.size()
+                          usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+        g.declared = true;
+    }
     NSUInteger i = 0;
     for (const auto& a : args) {
         if (a.n)

@@ -83,6 +83,9 @@ class BenchmarkTest(unittest.TestCase):
     def test_normalize_calls(self):
         calls = [{"type": "function_call", "call_id": "abc", "id": "fc_1", "arguments": "{}"}]
         normalized = normalize(calls, 0)
+        reasoning = {"id": "rs_1", "type": "reasoning", "summary": [],
+                     "content": [{"type": "reasoning_text", "text": "Synthetic reasoning"}]}
+        self.assertEqual(normalized, normalize([reasoning, *calls], 0))
         self.assertEqual(normalized, normalize([{**calls[0], "call_id": "xyz", "id": "fc_2"}], 0))
         self.assertNotEqual(normalized, normalize(calls, 1))
         self.assertEqual(calls[0]["call_id"], "abc")

@@ -25,6 +25,8 @@ struct Message {
     std::string role, content;
     std::vector<ToolCall> tool_calls = {};
     std::string tool_call_id = {};
+    // Replay as ordinary text between native delimiters.
+    std::string reasoning = {};
 };
 // Local cache identity only. Tool permissions always come from the current request.
 struct ToolScope {
@@ -43,20 +45,25 @@ struct Request {
     bool compaction = false; // A summary that omitted the catalog and can request its recovery.
     bool disable_tools = false;
     bool parallel_tool_calls = true;
+    bool default_compaction_limit = false; // Derive the available output after restoring omitted tools.
 };
 struct Stats {
     int prompt_tokens = 0, completion_tokens = 0;
     bool stopped = false;
     int reasoning_tokens = 0;
     int cached_tokens = 0;
+    unsigned peak_batch = 1;
+    unsigned kv_stalls = 0;
 };
 enum class ToolMarker { call, arguments };
 struct Sink {
     // Empty pieces poll for cancellation during prefill and hidden reasoning.
-    // Returning false from either callback stops generation.
+    // Returning false from any callback stops generation.
     std::function<bool(std::string_view)> text;
     // Only real control token IDs reach this callback. Literal marker text stays text.
     std::function<bool(ToolMarker)> marker = {};
+    // One completed leading THINK block, separate from visible output.
+    std::function<bool(std::string_view)> reasoning = {};
 
     Sink() = default;
     template <class F>

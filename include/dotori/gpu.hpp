@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <memory>
+#include <span>
 #include <string>
 
 namespace dotori {
@@ -42,6 +43,10 @@ class GPU {
     void resize(Buffer& buffer, size_t bytes, size_t preserve = 0);
     Buffer bind(const void* page_aligned_base, size_t size);
     void* host(Buffer);
+    // Addresses include the view's byte offset. Keep all buffers reached
+    // through active KV tables resident until their last dispatch completes.
+    uint64_t address(Buffer) const;
+    void use_segments(std::span<const Buffer> buffers);
     // A failed launch discards all pending dispatches. Call discard() on failures between launches.
     void launch(const char* op, Grid groups, uint32_t width, std::initializer_list<Arg> args);
     // Only group independent launches. They may read common inputs, but no
@@ -62,5 +67,7 @@ class GPU {
     void finish();
     std::string name() const;
     size_t allocated_bytes() const;
+    static size_t allocation_size(size_t bytes);
+    size_t buffer_bytes() const;
 };
 } // namespace dotori

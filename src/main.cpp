@@ -86,7 +86,7 @@ int main(int argc, char** argv) try {
         std::cerr << "Starting dotori on http://127.0.0.1:" << port << "\n";
         dotori::serve(
             int(port), [&](const auto& r, const auto& sink) { return model.generate(r, sink); }, opt.slots,
-            opt.context);
+            model.context_limit());
     } else {
         dotori::Sink sink{[](auto part) {
             std::cout << part << std::flush;

@@ -239,6 +239,11 @@ std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const 
             first_user = false;
         }
         if (role == "user") control("[INST]");
+        if (role == "assistant" && !messages[i].reasoning.empty()) {
+            control("[THINK]");
+            impl_->append(messages[i].reasoning, ids);
+            control("[/THINK]");
+        }
         const auto start = i;
         std::string content;
         do {
@@ -246,7 +251,7 @@ std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const 
             if (part.empty()) continue;
             if (!content.empty()) content += "\n\n";
             content += part;
-        } while (i < messages.size() && messages[i].role == role);
+        } while (i < messages.size() && messages[i].role == role && messages[i].reasoning.empty());
         impl_->append(content, ids);
         if (role == "user") {
             control("[/INST]");

@@ -67,7 +67,7 @@ struct Output {
     Json response;
     int sequence = 0;
     bool connected = true;
-    std::string message_id, text;
+    std::string reasoning, message_id, text;
     std::size_t sent = 0;
     Calls calls;
 
@@ -94,6 +94,19 @@ struct Output {
         last_event = Clock::now();
     }
 
+    // Never emit an orphaned reasoning item on a length cutoff or malformed
+    // tool call. Wait until a message or validated call can follow it.
+    void finish_reasoning() {
+        if (reasoning.empty()) return;
+        Json item = {{"id", id("rs_")}, {"type", "reasoning"}, {"status", "in_progress"},
+                     {"summary", Json::array()}, {"content", Json::array()}};
+        if (send) emit("response.output_item.added", {{"output_index", 0}, {"item", item}});
+        item["status"] = "completed";
+        item["content"].push_back({{"type", "reasoning_text"}, {"text", std::exchange(reasoning, {})}});
+        if (send) emit("response.output_item.done", {{"output_index", 0}, {"item", item}});
+        response["output"].push_back(std::move(item));
+    }
+
     void delta(std::string_view piece, bool flush = false) {
         text.append(piece);
         if (!send) return;
@@ -106,6 +119,8 @@ struct Output {
         const auto pending = std::string_view(text).substr(sent);
         const auto n = flush ? pending.size() : complete_prefix(pending);
         if (!n) return;
+        finish_reasoning();
+        const auto index = response["output"].size();
         if (message_id.empty()) {
             message_id = id("msg_");
             Json item = {{"id", message_id},
@@ -113,13 +128,13 @@ struct Output {
                          {"role", "assistant"},
                          {"status", "in_progress"},
                          {"content", Json::array()}};
-            emit("response.output_item.added", {{"output_index", 0}, {"item", item}});
+            emit("response.output_item.added", {{"output_index", index}, {"item", item}});
             Json part = {{"type", "output_text"}, {"text", ""}, {"annotations", Json::array()}};
             emit("response.content_part.added",
-                 {{"item_id", message_id}, {"output_index", 0}, {"content_index", 0}, {"part", part}});
+                 {{"item_id", message_id}, {"output_index", index}, {"content_index", 0}, {"part", part}});
         }
         emit("response.output_text.delta", {{"item_id", message_id},
-                                            {"output_index", 0},
+                                            {"output_index", index},
                                             {"content_index", 0},
                                             {"delta", text.substr(sent, n)}});
         sent += n;
@@ -140,6 +155,7 @@ struct Output {
     void finish_message(bool stopped) {
         delta({}, true);
         if (text.empty()) return;
+        finish_reasoning();
         if (message_id.empty()) message_id = id("msg_");
         Json part = {{"type", "output_text"}, {"text", text}, {"annotations", Json::array()}};
         Json item = {{"id", message_id},
@@ -148,16 +164,18 @@ struct Output {
                      {"status", stopped ? "completed" : "incomplete"},
                      {"content", Json::array({part})}};
         if (send) {
+            const auto index = response["output"].size();
             emit("response.output_text.done",
-                 {{"item_id", message_id}, {"output_index", 0}, {"content_index", 0}, {"text", text}});
+                 {{"item_id", message_id}, {"output_index", index}, {"content_index", 0}, {"text", text}});
             emit("response.content_part.done",
-                 {{"item_id", message_id}, {"output_index", 0}, {"content_index", 0}, {"part", part}});
-            emit("response.output_item.done", {{"output_index", 0}, {"item", item}});
+                 {{"item_id", message_id}, {"output_index", index}, {"content_index", 0}, {"part", part}});
+            emit("response.output_item.done", {{"output_index", index}, {"item", item}});
         }
         response["output"].push_back(std::move(item));
     }
 
     void finish_call(const Calls::Call& call) {
+        finish_reasoning();
         const auto& [ns, name, search] = input.tools.at(call.name);
         const auto index = response["output"].size();
         if (search) {
@@ -217,6 +235,13 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
             return out.connected;
         };
         Sink sink;
+        sink.reasoning = [&](std::string_view block) {
+            if (!poll()) return false;
+            if (!out.reasoning.empty() || !out.text.empty() || !out.calls.list.empty())
+                throw std::logic_error("Expected a single leading reasoning block.");
+            out.reasoning = block;
+            return true;
+        };
         sink.text = [&](std::string_view piece) {
             if (!poll()) return false;
             if (!piece.empty()) {

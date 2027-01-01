@@ -8,10 +8,8 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <ctime>
-#include <deque>
 #include <initializer_list>
 #include <memory>
 #include <mutex>
@@ -79,13 +77,19 @@ Chat parse_chat(const std::string& body) {
     Chat chat;
     auto& request = chat.request;
     for (const auto& msg : j["messages"]) {
-        check_fields(msg, {"role", "content"});
+        check_fields(msg, {"role", "content", "reasoning_content"});
         require(msg.contains("role") && msg.contains("content") && msg["content"].is_string(),
                 "Each message requires a role and text content.");
         const auto& role = msg["role"];
         require(role == "system" || role == "user" || role == "assistant",
                 "Supported roles are system, user and assistant.");
         request.messages.push_back({role.get<std::string>(), msg["content"].get<std::string>()});
+        if (msg.contains("reasoning_content")) {
+            require(role == "assistant", "Only assistant messages can contain reasoning.");
+            const auto& text = msg.at("reasoning_content").get_ref<const std::string&>();
+            require(!text.empty(), "Expected nonempty reasoning text.");
+            request.messages.back().reasoning = text;
+        }
     }
     require(!(j.contains("max_tokens") && j.contains("max_completion_tokens")),
             "Specify only one token limit.");
@@ -113,16 +117,13 @@ Chat parse_chat(const std::string& body) {
     return chat;
 }
 
-// Admit tickets in FIFO order up to the engine's slot count. A streaming response
-// holds its ticket until the body finishes or the peer leaves.
+// The scheduler needs to see both waiters to compare KV reuse and capacity.
+// Bound outstanding requests here, including streams until their bodies finish.
 struct Queue {
-    struct Ticket;
-    const unsigned slots;
     std::mutex mutex;
-    std::condition_variable changed;
-    std::deque<Ticket*> tickets;
+    size_t available;
 
-    explicit Queue(unsigned slots) : slots(slots) {}
+    explicit Queue(unsigned slots) : available(size_t(slots) + 2) {}
 
     struct Ticket {
         Queue& queue;
@@ -130,27 +131,16 @@ struct Queue {
 
         explicit Ticket(Queue& q) : queue(q) {
             std::lock_guard lock(q.mutex);
-            admitted = q.tickets.size() < size_t(q.slots) + 2;
-            if (admitted) q.tickets.push_back(this);
+            admitted = q.available != 0;
+            if (admitted) --q.available;
         }
         Ticket(const Ticket&) = delete;
         Ticket& operator=(const Ticket&) = delete;
 
-        bool wait(const HttpRequest& req) {
-            std::unique_lock lock(queue.mutex);
-            while (!req.is_connection_closed()) {
-                auto first = queue.tickets.begin();
-                if (std::find(first, queue.tickets.end(), this) - first < queue.slots) return true;
-                queue.changed.wait_for(lock, std::chrono::milliseconds(50));
-            }
-            return false;
-        }
-
         ~Ticket() {
             if (!admitted) return;
             std::lock_guard lock(queue.mutex);
-            std::erase(queue.tickets, this);
-            queue.changed.notify_all();
+            ++queue.available;
         }
     };
 };
@@ -177,13 +167,19 @@ Json envelope(bool stream) {
 void complete(const HttpRequest& req, Response& res, const Chat& chat, const Generate& generate) {
     auto result = envelope(false);
     std::string text;
-    auto sink = [&](std::string_view piece) {
+    std::string reasoning;
+    Sink sink = [&](std::string_view piece) {
         if (req.is_connection_closed()) return false;
         text.append(piece);
         return true;
     };
+    sink.reasoning = [&](std::string_view block) {
+        reasoning = block;
+        return !req.is_connection_closed();
+    };
     auto stats = generate(chat.request, sink);
     Json message = {{"role", "assistant"}, {"content", std::move(text)}};
+    if (!reasoning.empty()) message["reasoning_content"] = std::move(reasoning);
     result["choices"] = Json::array({{{"index", 0},
                                       {"message", std::move(message)},
                                       {"finish_reason", stats.stopped ? "stop" : "length"}}});
@@ -208,7 +204,7 @@ bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate, 
     if (!chunk({{"role", "assistant"}, {"content", ""}})) return false;
     std::string pending;
     try {
-        auto sink = [&](std::string_view piece) {
+        Sink sink = [&](std::string_view piece) {
             if (!out.is_writable()) return false;
             pending.append(piece);
             auto count = complete_prefix(pending);
@@ -216,6 +212,9 @@ bool stream(httplib::DataSink& out, const Chat& chat, const Generate& generate, 
             bool ok = chunk({{"content", pending.substr(0, count)}});
             pending.erase(0, count);
             return ok;
+        };
+        sink.reasoning = [&](std::string_view block) {
+            return out.is_writable() && chunk({{"reasoning_content", block}});
         };
         auto stats = generate(chat.request, sink);
         if (!out.is_writable()) return false;
@@ -310,7 +309,12 @@ void serve(int port, Generate generate, unsigned slots, unsigned context,
                     reply(res, 429, error("Generation queue is full.", "rate_limit_error"));
                     return;
                 }
-                if (!ticket->wait(req)) return;
+                if (req.is_connection_closed()) return;
+                if constexpr (std::is_same_v<decltype(input), ResponseRequest>) {
+                    // Codex otherwise adds prior reasoning to reported usage a second time.
+                    if (input.echo["reasoning"]["context"] == "all_turns")
+                        res.set_header("x-reasoning-included", "true");
+                }
                 if (!input.stream) {
                     complete(req, res, input, generate);
                     return;
