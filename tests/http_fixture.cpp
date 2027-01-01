@@ -55,6 +55,14 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         sink(n > 1 ? request.messages[n - 2].role : "none");
         return {3, 1, true};
     }
+    if (prompt == "scope") {
+        std::string text = request.disable_tools ? "disabled" : "auto";
+        if (request.compaction) text += " compact";
+        if (const auto& s = request.tool_scope)
+            text += " " + s->installation + "/" + s->session + "/" + s->thread + "/" + s->window;
+        sink(text);
+        return {3, 1, true};
+    }
     if (request.messages.back().role == "tool") {
         // Echo the actual history passed to the engine, including the call/result pairing.
         for (const auto& message : request.messages) {

@@ -77,7 +77,17 @@ Dotori omits `effective_context_window_percent`. Codex 0.180.0 applies its own 9
 
 [Codex 0.180.0 computes both percentages](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/protocol/src/openai_models.rs#L606-L630) from its selected window. By default, both checks count the entire active context, so the 90% threshold wins. The [95% check](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/core/src/session/context_window.rs#L93-L146) still includes the initial prefix when the compaction scope excludes it. Neither check interrupts a running generation.
 
-Compaction can miss the [prompt cache](../README.md#prompt-cache) even when Codex replays the same messages. Codex sends the summary request without tools. Nano’s template places tool definitions before the first user message, so omitting them changes the prompt early. Dotori can only restore a checkpoint if every token through that checkpoint matches.
+Codex 0.180.0 omits the tool list when requesting a summary. Nano’s template places the list before the first user message. Removing it changes the prompt early, even when the conversation history is identical.
+
+Dotori reads the JSON string in `client_metadata["x-codex-turn-metadata"]` on the Responses route. For `request_kind: "turn"`, it records the tool catalog’s token range in the [prompt checkpoint](../README.md#prompt-cache). For `request_kind: "compaction"`, an omitted or empty tool list can reuse that catalog under the following conditions.
+
+- The installation, session, thread and context window IDs all match. A shared `prompt_cache_key` alone never selects a catalog.
+- The earlier tokenized prompt matches in full after accounting for the omitted catalog, including the final batch beyond the checkpoint.
+- The draft mode matches and the restored tokens fit without reducing the output budget.
+
+Dotori checks the exact reconstructed token prefix before restoring model state. The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the checkpoint was evicted or the checks fail, Dotori uses the request as supplied.
+
+These client-provided identifiers distinguish conversations on a trusted local server. They do not authenticate clients. Isolate the server and its cache per trusted user. Other clients can send the original tools with `tool_choice: "none"` for a text-only summary that preserves the prefix.
 
 ### Verify in the desktop app
 

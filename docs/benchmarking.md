@@ -66,6 +66,26 @@ Three more trials on the same M5 Max used [in-place KV reuse](../README.md#promp
 
 The final turn was 21.2× faster. The initial 44,450-token read still took about 139 seconds, so the whole session took 12.2% less time. In this workload the idle slot kept 66,816 KV positions plus a recurrent snapshot and token IDs, about 1.30 GiB beyond the shared cache.
 
+### Reusing the tool catalog during compaction
+
+We replayed a single reconstructed Codex summary request on the M5 Max using IQ3_S, 32-token prefill batches, greedy decoding and no MTP. The request omitted tools. Before [catalog restoration](sessions.md#context-and-compaction), the summary shared just 261 initial tokens with the preceding request.
+
+To recreate the checkpoint, we replayed the 234,509-token preceding prompt with a one-token output limit. This setup took 486.2 seconds. The timings below cover only the subsequent summary request. During a live session, the previous turn already creates that checkpoint.
+
+| Metric | Without restoration | With restoration |
+| --- | ---: | ---: |
+| Prompt tokens | 239,417 | 243,655 |
+| Cached tokens | 0 | 234,496 |
+| Tokens to prefill | 239,417 | 9,159 |
+| Prefill | 499.83 s | 23.35 s |
+| Output tokens including reasoning | 17,000 | 15,657 |
+| Generation | 293.69 s | 271.26 s |
+| Total wall time | 793.53 s | 294.62 s |
+
+The restored catalog accounted for 4,238 input tokens. Prefill ran 21.4× faster, saving 476.48 seconds. The full request ran 2.69× faster. Both runs produced a text handoff without tool calls. The different prompts also changed the generated content and length. Decode throughput stayed near 58 tokens per second.
+
+For a reproducible isolation check, `make test-model` interleaves three sessions with matching history, tool names and cache hints. Their different catalog lengths identify the recovered definitions. Separate live checks used equal-length catalogs with distinct code words in the descriptions. All three concurrent summaries returned the word for their own thread.
+
 ### Cold prefill
 
 The first long-session turn reads 44,450 uncached tokens and generates 28 tokens. A fresh run of the previous build took 139.20 seconds. The server spent 138.57 seconds on prefill and 0.63 seconds on decoding. The weights were already warm.

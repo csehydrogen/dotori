@@ -120,7 +120,50 @@ void input_messages(const Json& input, Request& request, const auto& load_tools)
     require(pending.empty(), "Missing tool output for a call.");
 }
 
+// Only Codex's explicit compaction marker can request an omitted catalog.
+// Other clients may share prompt_cache_key across unrelated conversations.
+void parse_tool_scope(const Json& body, Request& request) {
+    if (!body.contains("client_metadata")) return;
+    const auto& metadata = body.at("client_metadata");
+    auto field = metadata.find("x-codex-turn-metadata");
+    if (field == metadata.end() || !field->is_string()) return;
+    const auto& text = field->get_ref<const std::string&>();
+    if (text.size() > 16384) return;
+    Json turn;
+    try {
+        turn = parse(text);
+    } catch (const Json::exception&) {
+        return;
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    if (!turn.contains("request_kind")) return;
+    const auto& kind = turn.at("request_kind");
+    if (kind != "turn" && kind != "compaction") return;
+    for (const auto* key : {"installation_id", "session_id", "thread_id", "context_window_id"}) {
+        auto it = turn.find(key);
+        if (it == turn.end() || !it->is_string()) return;
+        const auto& id = it->get_ref<const std::string&>();
+        if (id.empty() || id.size() > 128 ||
+            !std::all_of(id.begin(), id.end(), [](unsigned char c) { return c > 32 && c < 127; }))
+            return;
+        if (metadata.contains(key) && metadata.at(key) != id) return;
+    }
+    if (metadata.contains("x-codex-installation-id") &&
+        metadata.at("x-codex-installation-id") != turn.at("installation_id"))
+        return;
+    if (kind == "compaction") {
+        request.disable_tools = true;
+        // Explicit definitions replace any previous catalog for this window.
+        request.compaction = !body.contains("tools") || body.at("tools").empty();
+    }
+    request.tool_scope = ToolScope{turn.at("installation_id"), turn.at("session_id"), turn.at("thread_id"),
+                                   turn.at("context_window_id")};
+}
+
 void parse_tools_and_input(const Json& body, ResponseRequest& result) {
+    auto& request = result.request;
+    parse_tool_scope(body, request);
     const auto choice = body.contains("tool_choice") ? body.at("tool_choice") : Json("auto");
     if (choice.is_object()) {
         fields(choice, {"type", "name", "namespace"});
@@ -131,6 +174,8 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
     } else {
         require(choice == "auto" || choice == "none", "Unsupported tool_choice.");
     }
+    require(!request.disable_tools || result.required.empty(), "Compaction cannot require a tool.");
+    if (choice == "none") request.disable_tools = true;
 
     Json specs = Json::array();
     std::map<std::string, const Json*> seen;
@@ -166,8 +211,9 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
             require(loaded && *prior->second == tool, "Duplicate or conflicting function name.");
             return;
         }
-        if (choice == "none" || (choice.is_object() && (search || key != result.required))) return;
-        result.tools.emplace(key, ResponseRequest::Tool{ns, fn, search});
+        if (choice.is_object() && (search || key != result.required)) return;
+        // Preserve the declared prompt prefix even when this turn has no callable tools.
+        if (!request.disable_tools) result.tools.emplace(key, ResponseRequest::Tool{ns, fn, search});
         Json spec = {{"name", key}, {"description", description}, {"parameters", std::move(parameters)}};
         specs.push_back({{"type", "function"}, {"function", std::move(spec)}});
     };
@@ -193,17 +239,18 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
         }
     };
     if (body.contains("tools")) add_tools(body.at("tools"), nullptr);
-    auto& messages = result.request.messages;
+    auto& messages = request.messages;
     const auto prefix = messages.size();
-    input_messages(body.at("input"), result.request, [&](const Json& tools) {
+    input_messages(body.at("input"), request, [&](const Json& tools) {
         // Put schemas in the checkpoint's normal tool catalog only once. The call result
         // tells the model which qualified names this particular search made available.
         Json loaded = Json::array();
         add_tools(tools, &loaded);
         return Json{{"loaded_tools", std::move(loaded)}}.dump();
     });
-    require(result.required.empty() || !specs.empty(), "tool_choice requires an available function.");
-    if (specs.empty()) {
+    require(result.required.empty() || !result.tools.empty(), "tool_choice requires an available function.");
+    if (!specs.empty()) request.tools_json = specs.dump();
+    if (result.tools.empty()) {
         // A long history of tool use can elicit a progress update followed by
         // another call, even when the latest task is a text-only handoff.
         auto turn = messages.end();
@@ -217,7 +264,6 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
                                                     "to have made new tool calls."});
         return;
     }
-    result.request.tools_json = specs.dump();
     std::string guidance;
     if (!result.required.empty()) guidance = "Call an available function on this turn.";
     if (!result.parallel) guidance += " Make at most one function call on this turn.";
@@ -310,7 +356,7 @@ ResponseRequest parse_response_request(const std::string& body) {
     if (j.contains("instructions") && !j.at("instructions").is_null())
         request.messages.push_back({"system", j.at("instructions").get<std::string>()});
     parse_tools_and_input(j, result);
-    if (!request.tools_json.empty()) {
+    if (!result.tools.empty()) {
         // The checkpoint inserts the tool catalog before the first user turn.
         require(std::any_of(request.messages.begin(), request.messages.end(),
                             [](const Message& m) { return m.role == "user"; }),

@@ -318,6 +318,48 @@ class HttpTest(Fixture):
                         response(tools=[{**cached, "filters": {}}])):
             self.call(invalid, 400, RESPONSES)
 
+    def test_codex_compaction_scope(self):
+        turn = dict(installation_id="app", session_id="root", thread_id="child",
+                    context_window_id="window", request_kind="compaction")
+        key = "x-codex-turn-metadata"
+        metadata = {key: json.dumps(turn), "x-codex-installation-id": "app",
+                    "session_id": "root", "thread_id": "child"}
+
+        def scope(meta, **options):
+            body = response("scope", client_metadata=meta, prompt_cache_key="shared", **options)
+            message, = self.call(body, path=RESPONSES)["output"]
+            return message["content"][0]["text"]
+
+        ordinary = {**metadata, key: json.dumps({**turn, "request_kind": "turn"})}
+        self.assertEqual(scope(ordinary, tools=[LOOKUP]), "auto app/root/child/window")
+        for options in ({}, {"tools": []}, {"tools": [], "tool_choice": "none"}):
+            self.assertEqual(scope(metadata, **options), "disabled compact app/root/child/window")
+        # Explicit tools take precedence. Neither a compaction nor tool_choice=none grants calls.
+        for options in ({"client_metadata": metadata}, {"tool_choice": "none"}):
+            specs = self.call(response("specs", tools=[LOOKUP], **options), path=RESPONSES)
+            catalog = json.loads(specs["output"][0]["content"][0]["text"])
+            self.assertEqual(catalog[0]["function"]["name"], "lookup")
+            denied = self.call(response("call:one", tools=[LOOKUP], **options), path=RESPONSES)
+            self.assertEqual(denied["incomplete_details"]["reason"], "invalid_tool_call")
+            self.assertEqual(denied["output"], [])
+        self.assertEqual(scope(metadata, tools=[LOOKUP]), "disabled app/root/child/window")
+        self.assertEqual(scope({}, tools=[LOOKUP], tool_choice="none"), "disabled")
+        for choice in ("required", {"type": "function", "name": "lookup"}):
+            self.call(response(tools=[LOOKUP], client_metadata=metadata, tool_choice=choice), 400, RESPONSES)
+
+        # Incomplete, malformed or conflicting hints must never trigger catalog recovery.
+        bad = [{}, {key: turn}, {key: "{"}, {key: " " * 16384 + json.dumps(turn)},
+               {key: "[" * 100 + "]" * 100}, {key: json.dumps({**turn, "request_kind": "summary"})}]
+        for field in turn:
+            bad.append({key: json.dumps({k: v for k, v in turn.items() if k != field})})
+        for field in ("session_id", "thread_id", "x-codex-installation-id", "context_window_id"):
+            bad.append({**metadata, field: "wrong"})
+        for value in ("", " ", "x" * 129, None, 1):
+            bad.append({key: json.dumps({**turn, "context_window_id": value})})
+        for meta in bad:
+            with self.subTest(metadata=repr(meta)[:150]):
+                self.assertEqual(scope(meta), "auto")
+
     def test_client_tool_search(self):
         history = [{"role": "user", "content": "call:search"}]
         body = response(history, tools=[SEARCH])
@@ -389,6 +431,12 @@ class HttpTest(Fixture):
                            (response("preceding-role"), "none")):
             message, = self.call(body, path=RESPONSES)["output"]
             self.assertEqual(message["content"][0]["text"], role)
+
+        # Preserve the same ordered catalog including loaded schemas when search is declared.
+        def catalog(**options):
+            result = self.call(replay("specs", tools=[SEARCH], **options), path=RESPONSES)
+            return json.loads(result["output"][0]["content"][0]["text"])
+        self.assertEqual(catalog(tool_choice="none"), catalog())
 
         ordinary = {"type": "function", "name": "tool_search"}
         for options in ({}, {"tools": []}, {"tools": [ordinary]}, {"tools": [SEARCH], "tool_choice": "none"}):

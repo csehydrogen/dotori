@@ -1,6 +1,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -25,14 +26,22 @@ struct Message {
     std::vector<ToolCall> tool_calls = {};
     std::string tool_call_id = {};
 };
+// Local cache identity only. Tool permissions always come from the current request.
+struct ToolScope {
+    std::string installation, session, thread, window;
+    bool operator==(const ToolScope&) const = default;
+};
 struct Request {
     std::vector<Message> messages;
     int max_tokens = max_output_tokens;
     float temperature = 1;
     std::string reasoning_effort = "low";
-    // Serialized Mistral function definitions, or empty for text-only generation.
+    // Prompt-visible Mistral definitions. A text-only request can still present them.
     std::string tools_json = {};
     double min_p = 0.005;
+    std::optional<ToolScope> tool_scope = {};
+    bool compaction = false; // A summary that omitted the catalog and can request its recovery.
+    bool disable_tools = false;
 };
 struct Stats {
     int prompt_tokens = 0, completion_tokens = 0;

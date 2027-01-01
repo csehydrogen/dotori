@@ -41,7 +41,17 @@ static void check_tools(const Tokenizer& tokenizer) {
     append("Second", {8});
     append("Done.", {2, 3});
     append("Again.", {4});
-    check(tokenizer.chat(request) == expected, "tool chat token mismatch");
+    ToolSpan catalog;
+    check(tokenizer.chat(request, &catalog) == expected, "tool chat token mismatch");
+    check(expected.at(catalog.begin) == 5 && expected.at(catalog.end - 1) == 6,
+          "catalog range must include both native controls");
+    request.tools_json.clear();
+    ToolSpan empty;
+    auto plain = tokenizer.chat(request, &empty);
+    check(empty.begin == catalog.begin && empty.end == empty.begin, "wrong tool insertion point");
+    plain.insert(plain.begin() + empty.begin, expected.begin() + catalog.begin,
+                 expected.begin() + catalog.end);
+    check(plain == expected, "restored catalog must reproduce the exact prompt");
     check(tokenizer.tool_marker(9) == ToolMarker::call && tokenizer.tool_marker(32) == ToolMarker::arguments,
           "wrong tool output markers");
     check(tokenizer.tool_marker_id(ToolMarker::call) == 9 &&

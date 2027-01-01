@@ -176,7 +176,8 @@ std::vector<int> Tokenizer::encode(std::string_view text) const {
     return ids;
 }
 
-std::vector<int> Tokenizer::chat(const Request& request) const {
+std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const {
+    if (tools) *tools = {};
     const auto& messages = request.messages;
     const auto& effort = request.reasoning_effort;
     if (effort != "low" && effort != "high" && effort != "max")
@@ -218,11 +219,13 @@ std::vector<int> Tokenizer::chat(const Request& request) const {
         if (role != "user" && role != "assistant")
             throw std::invalid_argument("unsupported message role: " + role);
         if (role == "user" && first_user) {
+            const auto start = ids.size();
             if (!request.tools_json.empty()) {
                 control("[AVAILABLE_TOOLS]");
                 impl_->append(request.tools_json, ids);
                 control("[/AVAILABLE_TOOLS]");
             }
+            if (tools) *tools = {start, ids.size()};
             control("[MODEL_SETTINGS]");
             impl_->append("{\"reasoning_effort\": \"" + effort + "\"}", ids);
             control("[/MODEL_SETTINGS]");

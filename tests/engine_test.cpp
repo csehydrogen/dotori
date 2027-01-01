@@ -24,6 +24,25 @@ static void text_only_after_tools(Nano& model) {
         request.temperature = temperature;
         model.generate(request, {[](std::string_view) { return true; }, reject_marker});
     }
+
+    // A scoped turn and its summary must use the same checkpoint, including
+    // the draft's extra token when speculation is enabled.
+    request.temperature = 0;
+    request.max_tokens = 4;
+    request.tool_scope = ToolScope{"app", "session", "thread", "window"};
+    request.tools_json = R"([{"type":"function","function":{"name":"lookup","parameters":{}}}])";
+    auto turn = model.generate(request, [](std::string_view) { return true; });
+    request.messages.push_back({"user", "Call lookup again."});
+    request.disable_tools = true;
+    auto summary = request;
+    summary.compaction = true;
+    summary.tools_json.clear();
+    Sink text_only{[](std::string_view) { return true; }, reject_marker};
+    auto restored = model.generate(summary, text_only);
+    auto explicit_none = model.generate(request, text_only);
+    if (restored.cached_tokens != (turn.prompt_tokens - 1) / 32 * 32 ||
+        restored.prompt_tokens != explicit_none.prompt_tokens)
+        throw std::runtime_error("compaction failed to restore the scoped tool prefix");
 }
 
 void cancellation(Options options) {

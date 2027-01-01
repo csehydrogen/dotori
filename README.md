@@ -99,7 +99,8 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 - `tools` accepts functions and namespaces of functions. `tool_choice` accepts `auto`, `none`, `required` or a named function. `parallel_tool_calls` defaults to true.
 - For [client-executed tool search](https://developers.openai.com/api/docs/guides/tools-tool-search/), declare `tool_search` with `execution: "client"`. When Dotori emits a `tool_search_call`, look up its argument object and return a matching `tool_search_output`. Include the call ID and the functions or namespaces that the client authorizes for this request.
 - You can replay past tool searches without enabling search on the current request, including during context compaction. Dotori preserves the returned names in history. Only tools declared on the current request remain callable when client search is absent.
-- When no tools are available, Dotori excludes the native `[TOOL_CALLS]` and `[ARGS]` tokens from generation. This includes summaries and requests with `tool_choice: "none"`. Ordinary text can still mention tools or quote these markers.
+- When no tools are available, Dotori excludes the native `[TOOL_CALLS]` and `[ARGS]` tokens from generation. This includes Codex compaction and requests with `tool_choice: "none"`. Ordinary text can still mention tools or quote these markers.
+- For a text-only summary, send the same ordered `tools` with `tool_choice: "none"`. The definitions stay in the prompt for prefix reuse, but Dotori authorizes no calls. Omit the definitions if the model should no longer see them.
 - For a text-only user follow-up after earlier tool calls, Dotori adds a system reminder to deliver the requested result using the existing conversation.
 - Dotori validates declared names and JSON object syntax before emitting any calls from a group. It buffers arguments until generation stops. Truncated calls are discarded. Strict schema enforcement, hosted tools and image inputs are unsupported.
 - The model sometimes omits the first `[TOOL_CALLS]` marker. Dotori accepts that form only when the entire text before the native `[ARGS]` token exactly matches an allowed tool name. Typing either marker as ordinary text cannot trigger a call.
@@ -111,6 +112,8 @@ The client owns tool execution. When Dotori returns a `function_call`, check the
 ### Prompt cache
 
 `serve` reuses exact token prefixes across both API routes. Keep sending the full history, including tool definitions and results. Each request still has to fit the context window. Use `--no-cache` to disable reuse.
+
+During [Codex compaction](docs/sessions.md#context-and-compaction), Dotori can restore omitted definitions from a matching checkpoint. This preserves the prompt prefix while keeping the summary text-only. Restored tokens count toward input usage. Ordinary requests without tools never inherit a catalog.
 
 Dotori saves the state just before the final prompt batch. A matching turn restores the longest available checkpoint and processes the remaining tokens to produce fresh logits. Prompts of one batch or less leave no checkpoint. Changing earlier tokens can cause a miss. Speculative decoding uses separate checkpoints and matches one extra input token consumed by the draft.
 
