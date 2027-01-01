@@ -123,11 +123,13 @@ kernel void merge10(device const float* x [[buffer(0)]], device const float* w [
 }
 
 // Each thread owns one depthwise channel and carries its 3-token history
-// through the whole microbatch. Save the state after row 0 for draft rollback.
+// through the whole microbatch. During verification, a rejection at proposal
+// t restores the state after row t. The final state stays in the live buffer.
 kernel void causal_conv(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
                         device const float* v [[buffer(2)]], device const float* w [[buffer(3)]],
                         device float* history [[buffer(4)]], device float* features [[buffer(5)]],
-                        constant uint4& cfg [[buffer(6)]], device float* saved [[buffer(7)]],
+                        constant uint4& cfg [[buffer(6)]], device float* saved0 [[buffer(7)]],
+                        device float* saved1 [[buffer(8)]], device float* saved2 [[buffer(9)]],
                         uint j [[thread_position_in_grid]]) {
     float3 h = cfg.y ? float3(history[3 * j], history[3 * j + 1], history[3 * j + 2]) : float3(0);
     const float4 filter = float4(w[4 * j], w[4 * j + 1], w[4 * j + 2], w[4 * j + 3]);
@@ -136,7 +138,8 @@ kernel void causal_conv(device const float* q [[buffer(0)]], device const float*
         float u = dot(float4(h, x), filter);
         features[t * 16896 + j] = u / (1.f + exp(-u));
         h = float3(h.yz, x);
-        if (cfg.z && t == 0) {
+        if (cfg.z && t + 1 < cfg.x) {
+            device float* saved = t == 0 ? saved0 : t == 1 ? saved1 : saved2;
             saved[3 * j] = h.x;
             saved[3 * j + 1] = h.y;
             saved[3 * j + 2] = h.z;
@@ -162,7 +165,8 @@ kernel void delta_product(device const float* features [[buffer(0)]], device con
                           device const float* beta [[buffer(2)]], device const float* a [[buffer(3)]],
                           device const float* dt [[buffer(4)]], device float4* state [[buffer(5)]],
                           device const float* gate [[buffer(6)]], device float* out [[buffer(7)]],
-                          constant uint4& cfg [[buffer(8)]], device float4* saved [[buffer(9)]],
+                          constant uint4& cfg [[buffer(8)]], device float4* saved0 [[buffer(9)]],
+                          device float4* saved1 [[buffer(10)]], device float4* saved2 [[buffer(11)]],
                           uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint r = i / 32, h = r / 64;
     float4 s = cfg.y ? state[i] : float4(0.f);
@@ -177,7 +181,10 @@ kernel void delta_product(device const float* features [[buffer(0)]], device con
             float b = 1.f / (1.f + exp(-beta[t * 72 + head]));
             s += k * (b * (v - simd_sum(dot(k, s))));
         }
-        if (cfg.z && t == 0) saved[i] = s;
+        if (cfg.z && t + 1 < cfg.x) {
+            device float4* saved = t == 0 ? saved0 : t == 1 ? saved1 : saved2;
+            saved[i] = s;
+        }
         float4 q = ((device const float4*)features)[p / 4 + h * 32 + lane];
         float y = simd_sum(dot(q, s)) * rsqrt(128.f);
         if (!lane) {

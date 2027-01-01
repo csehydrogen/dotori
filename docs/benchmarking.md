@@ -8,7 +8,7 @@ make bench
 make bench BENCH_ARGS="--repeat 3"
 ```
 
-Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Adding `MTP=/path/to/draft.gguf` runs the same suite a second time with speculative decoding.
+Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Both suites start with the main model alone, even with an adjacent draft. Adding `MTP=/path/to/draft.gguf` repeats the suite with speculative decoding.
 
 The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
 
@@ -26,6 +26,48 @@ These prompts deliberately reach their token limit. Hidden reasoning counts towa
 | 3 | 512 | 128 | 5.93 s | 160.6 | 46.4 |
 
 The earlier 512/256 benchmark used an 8,192-token context on the same hardware. It measured 457 prefill and 69.6 decode tokens/s without MTP. With the MXFP4 draft it measured 454 prefill and 82.8 decode tokens/s.
+
+## Multi-token prediction
+
+Run the [MTP comparison](../tests/bench_mtp.py) with both weight files available.
+
+```sh
+python3 tests/bench_mtp.py build/dotori "$MODEL" --mtp "$MTP" --repeat 3
+```
+
+We measured IQ3_S and the MXFP4 draft on the 64 GB Apple M5 Max. Each trial used a fresh server with three slots, 32-token prefill chunks and no prompt cache. The launch order rotated across trials.
+
+Each server warmed up with an arithmetic question. The short case repeated that question and stopped naturally after 24 output tokens. All other cases used 512 input tokens and generated 256 tokens per request, including reasoning. Default requests omitted both sampling controls. Greedy replies and token counts matched across all modes.
+
+Wall time covers the whole group, including prefill. Decode rates are per request. Output rates count the whole group's generated tokens per wall second. Times and rates are medians. Counts sum all three trials. A rejection ends verification early, so some generated proposals never reach comparison.
+
+| Sampling | Requests | Draft depth | Wall time | Decode tokens/s | Output tokens/s | Accepted / tested | Proposed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Default | 1 | Off | 3.05 s | 103.0 | 84.0 | — | 0 |
+| Default | 1 | 1 | 3.33 s | 93.0 | 77.0 | 296 / 467 (63.4%) | 467 |
+| Default | 1 | 3 | 3.89 s | 77.0 | 65.8 | 406 / 705 (57.6%) | 1,064 |
+| Greedy | 1 | Off | 3.04 s | 103.3 | 84.2 | — | 0 |
+| Greedy | 1 | 1 | 3.43 s | 89.8 | 74.6 | 285 / 477 (59.7%) | 477 |
+| Greedy | 1 | 3 | 3.96 s | 75.7 | 64.7 | 399 / 702 (56.8%) | 1,080 |
+| Default | 3 | Off | 6.63 s | 51.0 | 115.8 | — | 0 |
+| Default | 3 | 1 | 6.74 s | 51.1 | 113.9 | 1 / 1 | 1 |
+| Default | 3 | 3 | 6.74 s | 50.8 | 113.9 | 1 / 2 | 3 |
+| Greedy | 3 | Off | 6.59 s | 51.4 | 116.6 | — | 0 |
+| Greedy | 3 | 1 | 6.62 s | 51.5 | 116.0 | 2 / 2 | 2 |
+| Greedy | 3 | 3 | 6.62 s | 51.6 | 116.0 | — | 0 |
+| Short greedy | 1 | Off | 0.28 s | 104.2 | 85.1 | — | 0 |
+| Short greedy | 1 | 1 | 0.25 s | 121.4 | 94.6 | 36 / 36 (100.0%) | 36 |
+| Short greedy | 1 | 3 | 0.27 s | 111.4 | 89.0 | 48 / 60 (80.0%) | 72 |
+
+The main model alone was fastest on the 512/256 single-request workload. One draft token outperformed three, so Dotori defaults to one when draft weights are present. Shared decoding switches to the target for the rest of each request. Too few proposals were checked before peers joined to estimate a concurrent acceptance rate.
+
+| Draft depth | Weights and fixed buffers | KV allocated during these runs | Raw KV capacity |
+| --- | ---: | ---: | ---: |
+| Off | 37.41 GiB | 80 MiB | 910,592 tokens |
+| 1 | 40.73 GiB | 90 MiB | 657,664 tokens |
+| 3 | 40.79 GiB | 90 MiB | 654,848 tokens |
+
+The [engine budget](../README.md#memory-budget) counts mapped weights and Metal allocations. The KV column shows the largest committed pool reported at request completion. These prompts fit in one segment. The JSON also records the server's peak RSS, which excludes much of the mapped Metal workload on this machine.
 
 ## Session score
 

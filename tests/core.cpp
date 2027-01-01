@@ -39,7 +39,10 @@ template <typename T = float> struct Array {
     }
     T& operator[](U i) const { return data[i]; }
     operator Arg() const { return buf; }
-    Arg row(U t) const { return buf.slice(t * buf.bytes / rows, buf.bytes / rows); }
+    Arg row(U t, U count = rows, U length = 1) const {
+        const auto stride = buf.bytes / count;
+        return buf.slice(t * stride, length * stride);
+    }
 };
 
 double worst = 0;
@@ -162,19 +165,24 @@ void moe(GPU& g) {
 
 constexpr U width = 16896, heads = 24, channels = heads * 64, state_size = channels * 128;
 
-void conv(GPU& g) {
-    Array q(g, rows * 3072), k(g, rows * 9216), v(g, rows * 4608), filter(g, 4 * width);
-    Array state(g, 3 * width), saved(g, 3 * width), outputs(g, rows * width), split(g, rows * width);
-    Array step(g, 3 * width);
-    g.launch("causal_conv", {width / 256}, 256, {q, k, v, filter, state, outputs, Arg(rows, 0, 1, 0), saved});
-    for (U t = 0; t < rows; ++t) {
+void conv(GPU& g, U n) {
+    constexpr U history = 3 * width;
+    Array q(g, n * 3072), k(g, n * 9216), v(g, n * 4608), filter(g, 4 * width);
+    Array state(g, history), step(g, history), outputs(g, n * width), split(g, n * width);
+    Array<> saved[] = {{g, history}, {g, history}, {g, history}};
+    for (U t = n - 1; t < 3; ++t)
+        std::fill_n(saved[t].data, history, -123.f);
+    g.launch("causal_conv", {width / 256}, 256,
+             {q, k, v, filter, state, outputs, Arg(n, 0, 1, 0), saved[0], saved[1], saved[2]});
+    for (U t = 0; t < n; ++t) {
         g.launch("causal_conv", {width / 256}, 256,
-                 {q.row(t), k.row(t), v.row(t), filter, step, split.row(t), Arg(1, t != 0, 0, 0), saved});
+                 {q.row(t, n), k.row(t, n), v.row(t, n), filter, step, split.row(t, n), Arg(1, t, 0, 0),
+                  saved[0], saved[1], saved[2]});
     }
     g.finish();
     for (U i = 0; i < width; ++i) {
         double hist[4] = {};
-        for (U t = 0; t < rows; ++t) {
+        for (U t = 0; t < n; ++t) {
             hist[3] = i < 3072    ? q[t * 3072 + i]
                       : i < 12288 ? k[t * 9216 + i - 3072]
                                   : v[t * 4608 + i - 12288];
@@ -184,7 +192,7 @@ void conv(GPU& g) {
             check("causal_conv.step", p, split[p], outputs[p]);
             for (U j = 0; j < 3; ++j) {
                 hist[j] = hist[j + 1];
-                if (!t) check("conv.saved", i * 3 + j, saved[i * 3 + j], hist[j], 0);
+                if (t + 1 < n) check("conv.saved", i * 3 + j, saved[t][i * 3 + j], hist[j], 0);
             }
         }
         for (U j = 0; j < 3; ++j) {
@@ -192,12 +200,27 @@ void conv(GPU& g) {
             check("conv.step.state", i * 3 + j, step[i * 3 + j], hist[j], 0);
         }
     }
-    // Include a low-norm query where the stabilizer changes the scale.
-    for (U j = 0; j < 128; ++j) outputs[j] = split[j] = 1.e-4f;
-    // Only the Q and K heads get normalized. V must not be touched.
-    g.launch("head_l2", {rows * 96 * 32 / 256}, 256, {outputs});
+    // Replay the suffix from every possible rollback point without taking
+    // any further checkpoints.
+    for (U t = 1; t < n; ++t) {
+        std::swap(step, saved[t - 1]);
+        g.launch("causal_conv", {width / 256}, 256,
+                 {q.row(t, n, n - t), k.row(t, n, n - t), v.row(t, n, n - t), filter, step,
+                  split.row(t, n, n - t), Arg(n - t, t, 0, 0), saved[0], saved[1], saved[2]});
+    }
     g.finish();
-    for (U t = 0; t < rows; ++t)
+    for (U i = 0; i < history; ++i) {
+        check("conv.replay", i, step[i], state[i], 0);
+        for (U t = 0; t < 3; ++t)
+            check("conv.rollback", i, saved[t][i], t + 1 < n ? state[i] : -123.f, 0);
+    }
+    // Include a low-norm query where the stabilizer changes the scale.
+    for (U j = 0; j < 128; ++j)
+        outputs[j] = split[j] = 1.e-4f;
+    // Only the Q and K heads get normalized. V must not be touched.
+    g.launch("head_l2", {n * 96 * 32 / 256}, 256, {outputs});
+    g.finish();
+    for (U t = 0; t < n; ++t)
         for (U h = 0; h < width / 128; ++h) {
             U p = t * width + h * 128;
             double ss = 0;
@@ -209,14 +232,15 @@ void conv(GPU& g) {
         }
 }
 
-void delta(GPU& g) {
-    Array f(g, rows * width), alpha(g, rows * heads), beta(g, rows * 3 * heads), a(g, heads), dt(g, heads);
-    Array gate(g, rows * channels), state(g, state_size), step(g, state_size), saved(g, state_size);
-    Array out(g, rows * channels), split(g, rows * channels);
+void delta(GPU& g, U n) {
+    Array f(g, n * width), alpha(g, n * heads), beta(g, n * 3 * heads), a(g, heads), dt(g, heads);
+    Array gate(g, n * channels), state(g, state_size), step(g, state_size);
+    Array<> saved[] = {{g, state_size}, {g, state_size}, {g, state_size}};
+    Array out(g, n * channels), split(g, n * channels);
     for (U h = 0; h < heads; ++h)
         a[h] = -std::abs(a[h]);
     // Normalize the synthetic keys and queries independently of head_l2.
-    for (U t = 0; t < rows; ++t)
+    for (U t = 0; t < n; ++t)
         for (U h = 0; h < 96; ++h) {
             auto p = f.data + t * width + h * 128;
             double norm = std::sqrt(std::inner_product(p, p + 128, p, 0.));
@@ -226,12 +250,14 @@ void delta(GPU& g) {
     constexpr Grid grid{state_size / (4 * 256)};
     std::vector<double> ref(state.data, state.data + state_size);
     std::copy_n(state.data, state_size, step.data);
+    for (U t = n - 1; t < 3; ++t)
+        std::fill_n(saved[t].data, state_size, -123.f);
     g.launch("delta_product", grid, 256,
-             {f, alpha, beta, a, dt, state, gate, out, Arg(rows, 1, 1, 0), saved});
-    for (U t = 0; t < rows; ++t) {
+             {f, alpha, beta, a, dt, state, gate, out, Arg(n, 1, 1, 0), saved[0], saved[1], saved[2]});
+    for (U t = 0; t < n; ++t) {
         g.launch("delta_product", grid, 256,
-                 {f.row(t), alpha.row(t), beta.row(t), a, dt, step, gate.row(t), split.row(t),
-                  Arg(1, 1, 0, 0), saved});
+                 {f.row(t, n), alpha.row(t, n), beta.row(t, n), a, dt, step, gate.row(t, n), split.row(t, n),
+                  Arg(1, 1, 0, 0), saved[0], saved[1], saved[2]});
     }
     g.finish();
     auto advance = [&](U t, const float* output, const float* snapshot) {
@@ -255,31 +281,37 @@ void delta(GPU& g) {
             double zgate = gate[t * channels + r];
             check("delta_product.out", t * channels + r, output[r],
                   read * zgate * sigmoid(zgate) / std::sqrt(128.));
-            if (snapshot)
-                for (U j = 0; j < 128; ++j)
-                    check("delta_product.state", r * 128 + j, snapshot[r * 128 + j], s[j]);
+            for (U j = 0; j < 128; ++j)
+                check("delta_product.state", r * 128 + j, snapshot[r * 128 + j], s[j]);
         }
     };
-    for (U t = 0; t < rows; ++t) {
-        advance(t, out.data + t * channels, t == 0 ? saved.data : t + 1 == rows ? state.data : nullptr);
+    for (U t = 0; t < n; ++t) {
+        advance(t, out.data + t * channels, t + 1 == n ? state.data : saved[t].data);
         for (U j = t * channels; j < (t + 1) * channels; ++j)
             check("delta_product.step", j, split[j], out[j]);
     }
     for (U i = 0; i < state_size; ++i)
         check("delta_product.step.state", i, step[i], state[i]);
 
-    // Replay from the accepted prefix after discarding two speculative rows.
-    for (U t = 1; t < rows; ++t)
+    // The same accepted prefix must yield the same state after replay.
+    for (U t = 1; t < n; ++t) {
+        std::swap(step, saved[t - 1]);
         g.launch("delta_product", grid, 256,
-                 {f.row(t), alpha.row(t), beta.row(t), a, dt, saved, gate.row(t), split.row(t),
-                  Arg(1, 1, 0, 0), step});
+                 {f.row(t, n, n - t), alpha.row(t, n, n - t), beta.row(t, n, n - t), a, dt, step,
+                  gate.row(t, n, n - t), split.row(t, n, n - t), Arg(n - t, 1, 0, 0), saved[0], saved[1],
+                  saved[2]});
+    }
     g.finish();
-    for (U i = 0; i < state_size; ++i)
-        check("delta_product.replay", i, saved[i], state[i]);
+    for (U i = 0; i < state_size; ++i) {
+        check("delta_product.replay", i, step[i], state[i]);
+        for (U t = 0; t < 3; ++t)
+            check("delta_product.rollback", i, saved[t][i], t + 1 < n ? state[i] : -123.f);
+    }
 
     // Fresh context with poisoned state, exactly one update.
     std::fill(ref.begin(), ref.end(), 0.);
-    g.launch("delta_product", grid, 256, {f, alpha, beta, a, dt, state, gate, out, Arg(1, 0, 0, 0), saved});
+    g.launch("delta_product", grid, 256,
+             {f, alpha, beta, a, dt, state, gate, out, Arg(1, 0, 0, 0), saved[0], saved[1], saved[2]});
     g.finish();
     advance(0, out.data, state.data);
 }
@@ -774,8 +806,10 @@ int main(int argc, char** argv) try {
     residual(gpu);
     norm(gpu);
     moe(gpu);
-    conv(gpu);
-    delta(gpu);
+    for (U n : {2u, 3u, 4u}) {
+        conv(gpu, n);
+        delta(gpu, n);
+    }
     attention(gpu, 0);
     attention(gpu, 510);
     attention(gpu, 2047);

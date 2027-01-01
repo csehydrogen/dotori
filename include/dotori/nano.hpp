@@ -2,6 +2,7 @@
 #include "dotori/engine.hpp"
 #include <cstddef>
 #include <memory>
+#include <optional>
 
 namespace dotori {
 struct Options {
@@ -13,6 +14,8 @@ struct Options {
     unsigned slots = 1;
     unsigned kv_pages = 0; // Optional lower cap for testing constrained pools.
     bool wait_for_first_batch = false; // Tests can queue one request per slot before the first admission.
+    unsigned mtp_tokens = 1;           // Zero disables discovery and speculation.
+    std::optional<unsigned> seed;      // Repeatable sampling for engine comparisons.
 };
 
 // Concurrent callers share one Metal worker. Each caller runs its own sink.

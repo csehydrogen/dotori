@@ -33,7 +33,7 @@ Omit `--mtp` for the 39.97 GB main file alone. Use `--mtp-only` to fetch the 3.5
 
 ## Run
 
-With the files under `models/`, use `make serve` for the main model or `make serve-mtp` to enable greedy speculation. Set `PORT=8081` to change the port. For a single prompt or more control, call the binary directly.
+With the files under `models/`, use `make serve`. Dotori automatically enables [multi-token prediction](#multi-token-prediction) when the adjacent draft is available. Set `PORT=8081` to change the port. For a single prompt or more control, call the binary directly.
 
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
@@ -59,7 +59,7 @@ Both API routes and `dotori run` use [Mistral’s recommended settings](https://
 
 | API field | Default | Behavior |
 | --- | ---: | --- |
-| `temperature` | 1 | Accepts 0–2. Set 0 for greedy decoding, including speculative decoding with `--mtp`. |
+| `temperature` | 1 | Accepts 0–2. Set 0 for greedy decoding, with or without MTP. |
 | `top_p` | 1 | Only 1 is supported. This leaves nucleus filtering off. |
 | `min_p` | 0.005 | Accepts 0–1. Set 0 to disable this filter. |
 
@@ -128,13 +128,25 @@ During [Codex compaction](docs/sessions.md#context-and-compaction), Dotori can r
 
 Dotori saves the recurrent state and convolution history before the final prompt chunk. A matching request restores the longest available checkpoint and processes the remaining tokens for fresh logits. Speculative decoding matches one extra input token already consumed by the draft.
 
-Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. Repeating the same continuation refreshes its existing checkpoint. A speculative draft that trails the target cannot supply that checkpoint.
+Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. Repeating the same continuation refreshes its existing checkpoint. Before saving a speculative continuation, Dotori updates draft KV using the verified target states. A shared decode produces a target-only continuation.
 
 All sessions share one pool of FP32 attention pages. A checkpoint references those pages and stores its token IDs and about 30 MiB of recurrent state in additional pool pages. Appending to a shared partial page copies that page first. A complete page stays shared across matching live requests and checkpoints.
 
 When space runs out, Dotori removes the least recently used checkpoints. Active requests keep their pages. Checkpoints are optional and disappear on restart. With `--no-cache`, live generations still use the pool and release their pages on completion.
 
 Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. Chat Completions includes `usage.prompt_tokens_details.cached_tokens` on hits. Input and total counts include cached tokens. The server logs `cached` per request and computes `prefill_tps` from newly processed tokens.
+
+### Multi-token prediction
+
+Both `run` and `serve` look for `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` beside the supplied main model path. With no adjacent draft, the main model runs alone. Use `--mtp FILE` to require a specific draft. An explicitly missing file or invalid draft fails startup. The Metal startup line reports the selected file and depth, or `MTP off`.
+
+- Use `--no-mtp` or `make serve MTP=off` to maximize [KV capacity](#memory-budget) for long sessions.
+- The default is one proposal per verification. Select one, two or three with `--mtp-tokens N` or `make serve MTP_TOKENS=N`. The [M5 Max measurements](docs/benchmarking.md#multi-token-prediction) compare one and three against the main model alone.
+- Both greedy and sampled requests can speculate when the output budget permits at least three tokens. After the first shared decode step, that request uses the target alone.
+
+For sampling, both models use the same random draw at each position, after applying their own tool mask and min-p filter. Dotori emits only the target's choice. A matching draft lets verification continue to the next row. The first mismatch discards the remaining rows and restores the recurrent state and convolution history at that point. Discarded rows consume no sampling draws.
+
+Logs report the number of draft tokens generated (`proposals`), matches over proposals actually compared (`accepted`), and target verification passes (`verified_steps`). A full match can produce one extra target token.
 
 ### Continuous batching
 
@@ -148,7 +160,7 @@ Server logs show `queue_s` through admission, `batched_steps` for shared decode 
 
 ### Memory budget
 
-Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the larger of the prefill chunk size, slot count and two speculative verification rows. A long prompt reuses the same buffers for each chunk. The attention index uses additional temporary scores proportional to the largest live capacity and chunk size.
+Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the larger of the prefill chunk size, slot count and verification width (up to four rows). A long prompt reuses the same buffers for each chunk. The attention index uses additional temporary scores proportional to the largest live capacity and chunk size.
 
 Dotori reserves 1 GiB for the host and allows both old and new index score buffers during resizing. The remaining space sets the shared pool limit. The host allowance estimates runtime, tokenizer and request memory. Actual process memory can vary, so 8 GiB of free memory is not guaranteed.
 
@@ -158,10 +170,11 @@ Measured with IQ3_S, three slots and a 32-token prefill chunk on the development
 
 | Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Default | 37.41 GiB | 20 KiB | 17.37 GiB | 3,557 | 910,592 |
-| With MTP | 40.79 GiB | 22.5 KiB | 14.05 GiB | 2,558 | 654,848 |
+| Main only | 37.41 GiB | 20 KiB | 17.37 GiB | 3,557 | 910,592 |
+| MTP, one proposal | 40.73 GiB | 22.5 KiB | 14.11 GiB | 2,569 | 657,664 |
+| MTP, three proposals | 40.79 GiB | 22.5 KiB | 14.05 GiB | 2,558 | 654,848 |
 
-These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even when sampling disables speculation. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
+These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even during shared decoding. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
 
 Each request reserves its prompt before prefill. The scheduler counts shared full pages once and reserves private space for writable tails. It permits growth only when every active request can finish in some order at its output limit. Otherwise, a request waits with its KV intact. A generation releases its reservation when it stops, including for a tool call or cancellation. Large output limits can serialize requests.
 
@@ -169,16 +182,15 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers. During prefill, independent projections can run concurrently in one compute encoder. Dependent operations resume in a serial encoder on the same command buffer.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
-- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. At eight or more tokens, dense projections use 32×32 TensorOps tiles and share unpacked weights across up to 32 tokens. Full tiles can stage two half-precision panels together and write results directly to the output. Smaller batches use SIMD matrix-vector products that can share one weight unpack across three dense inputs.
+- [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. At eight or more tokens, dense projections use 32×32 TensorOps tiles and share unpacked weights across up to 32 tokens. Full tiles can stage two half-precision panels together and write results directly to the output. Smaller batches use SIMD matrix-vector products that can share one weight unpack across four dense inputs.
 - Single-token decode groups the independent inputs of each attention or DeltaProduct layer into one dispatch. The router and latent projection join that dispatch because both read the pre-mixer shortcut. Dotori packs an FP32 router into BF16 only when every weight is exactly representable. These extra copies use 84 MiB for the IQ3_S model. Larger batches retain the mapped weights.
 - At 32 or more tokens, routed projections group assignments by expert and reuse their route map for up and down projections. The IQ2 and IQ3 kernels specialize Nano's 768×4096 and 4096×768 projections. Full tiles stage 64 input columns at a time and accumulate two consecutive 16×32 products. Single assignments and shorter chunks use vector products. An expert with 17 assignments uses the same tiled arithmetic for all 17, including the last row.
 - [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. During prefill, pairs of query heads share key and value loads for chunks of eight or more tokens. For a single token, each SIMD group scores one key against all 16 heads. A second kernel accumulates values in the same order as prefill. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
 - `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
-- Pass `--mtp "$MTP"` to enable experimental one-token speculative decoding for greedy requests. The target checks every proposal. A rejected proposal restores the convolution and recurrent checkpoint after the first row of the pair. Once a sequence shares a decode step, it uses the target alone for the rest of that request. Nonzero temperature uses target-only categorical sampling.
 
 ## Benchmarks
 
-Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both use a temporary server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
+Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both start a temporary target-only server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
 
 The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the reference machine. Higher scores mean faster sessions with matching outputs.
 
@@ -188,6 +200,6 @@ See [benchmarking](docs/benchmarking.md) for the measurements, score calculation
 
 `make test` runs synthetic GGUF, GPU numerical, local HTTP and benchmark tests without requiring the weights. The GPU tests require an Apple GPU. The API fixture uses a deterministic callback.
 
-`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. Small pools force two decoders to pause and resume, share pages and survive eviction. Tests also cover branching prompts, committed output replay, a Responses tool round trip and cancellation during prefill. Add `MTP="$MTP"` to compare greedy replies with and without speculative decoding and verify that the target accepts some proposals and rejects others.
+`make test-model MODEL="$MODEL"` checks the tokenizer against reference vectors, launches a temporary server and checks real English and Korean answers over JSON and SSE. It compares serial and batched answers across both routes, including sparse attention and a request joining an active stream. Small pools force two decoders to pause and resume, share pages and survive eviction. Tests also cover branching prompts, committed output replay, a Responses tool round trip and cancellation during prefill. With an adjacent draft or `MTP="$MTP"`, tests compare greedy replies and seeded samples, check acceptance and rejection, and exercise transitions into shared decoding.
 
 The numerical IQ codebooks carry their upstream notice in [iq_tables.metal](kernels/iq_tables.metal). The model weights are distributed separately by their publishers. References include the [Nano configuration](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview/blob/main/params.json), the [GGUF specification](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) and the [NemoChonk graph in llama.cpp](https://github.com/ggml-org/llama.cpp/blob/b13815/src/models/nemochonk.cpp).

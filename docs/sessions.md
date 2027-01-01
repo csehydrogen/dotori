@@ -91,9 +91,9 @@ Dotori reads the JSON string in `client_metadata["x-codex-turn-metadata"]` on th
 
 - The installation, session, thread and context window IDs all match. A shared `prompt_cache_key` alone never selects a catalog.
 - The earlier tokenized prompt matches in full after accounting for the omitted catalog, including the final batch beyond the checkpoint.
-- The draft mode matches and the restored tokens leave room for the explicit output budget. Without an explicit limit, generation uses the space remaining after restoration, up to 262,144 tokens.
+- The restored tokens leave room for the explicit output budget. Without an explicit limit, generation uses the space remaining after restoration, up to 262,144 tokens.
 
-Dotori checks the exact reconstructed token prefix before restoring model state. The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the checkpoint was evicted or the checks fail, Dotori uses the request as supplied.
+Dotori checks draft compatibility and the exact reconstructed token prefix before restoring model state. A short summary can recover the catalog even when its decoding mode prevents KV reuse. The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the checkpoint was evicted or the checks fail, Dotori uses the request as supplied.
 
 These client-provided identifiers distinguish conversations on a trusted local server. They do not authenticate clients. Isolate the server and its cache per trusted user. Other clients can send the original tools with `tool_choice: "none"` for a text-only summary that preserves the prefix.
 

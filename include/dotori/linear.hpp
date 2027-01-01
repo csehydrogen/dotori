@@ -9,7 +9,7 @@ struct Dispatch {
 };
 
 // Each 128-thread group has four SIMD groups. A group of lanes can
-// reuse one input vector across R output rows. Up to three dense tokens
+// reuse one input vector across R output rows. Up to four dense tokens
 // can share one unpack of each weight row.
 constexpr bool decode_format(uint32_t type) {
     switch (type) {
@@ -57,10 +57,15 @@ constexpr Dispatch vector_projection(uint32_t cols, uint32_t rows, uint32_t toke
         }
     }
     uint32_t experts = routes ? routes : 1;
-    if (tokens >= 1 && (routes || tokens <= 3) && decode_format(type) && cols % 256 == 0 && rows % 4 == 0 &&
-        (tokens > 1 || routes || rows >= 3072)) {
-        constexpr const char* two[] = {"dotori_decode21", "dotori_decode22", "dotori_decode23"};
-        constexpr const char* four[] = {"dotori_decode41", "dotori_decode42", "dotori_decode43"};
+    // The four-token verification kernels also share loads of Q8 and
+    // floating-point matrices. Keep the existing one-to-three-token paths.
+    const bool plain4 = !routes && tokens == 4 && (type == 0 || type == 1 || type == 8 || type == 30);
+    if (tokens >= 1 && (routes || tokens <= 4) && (decode_format(type) || plain4) && cols % 256 == 0 &&
+        rows % 4 == 0 && (tokens > 1 || routes || rows >= 3072)) {
+        constexpr const char* two[] = {"dotori_decode21", "dotori_decode22", "dotori_decode23",
+                                       "dotori_decode24"};
+        constexpr const char* four[] = {"dotori_decode41", "dotori_decode42", "dotori_decode43",
+                                        "dotori_decode44"};
         // Routed vectors have independent expert IDs, so each needs its own grid slice.
         const uint32_t vectors = routes ? 1 : tokens;
         const uint32_t slices = routes ? tokens : 1;

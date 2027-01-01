@@ -5,10 +5,12 @@ from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from threading import Event
 import time
 
@@ -17,10 +19,11 @@ from http_test import HOST, CHAT, RESPONSES, chat, request, response
 DEFAULT_BATCH = 32
 LONG_LIMIT = 288  # Commit over a full page of decode state.
 COUNT_PROMPT = "Count from 1 to 300. One integer per line."
+DRAFT_NAME = "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf"
 
 
 @contextmanager
-def server(args, draft, stderr=None, *, cache=True, context=None, batch=None):
+def server(args, draft, stderr=None, *, cache=True, context=None, batch=None, mtp_tokens=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
@@ -31,8 +34,12 @@ def server(args, draft, stderr=None, *, cache=True, context=None, batch=None):
         command.extend(["--batch", str(batch)])
     if not cache:
         command.append("--no-cache")
-    if draft:
+    if draft is False:
+        command.append("--no-mtp")
+    elif draft and args.mtp:
         command.extend(["--mtp", args.mtp])
+    if mtp_tokens is not None:
+        command.extend(["--mtp-tokens", str(mtp_tokens)])
     with subprocess.Popen(command, stderr=stderr) as process:
         try:
             deadline = time.monotonic() + 300
@@ -186,13 +193,24 @@ def long_response(port):
     # sequences join and leave its decode batch.
     reference = greedy_response(port, COUNT_PROMPT, LONG_LIMIT)
     assert reference["usage"]["output_tokens"] == LONG_LIMIT, reference
+    continuation = greedy_response(port, continuation_history(reference), 4)["usage"]
+    assert continuation["input_tokens_details"]["cached_tokens"] == reference["usage"]["total_tokens"] - 1
     body = response(COUNT_PROMPT, temperature=0, max_output_tokens=LONG_LIMIT, stream=True)
     with closing(HTTPConnection(HOST, port, timeout=300)) as conn:
         conn.request("POST", RESPONSES, json.dumps(body), {"Content-Type": "application/json"})
         with conn.getresponse() as stream:
             assert stream.status == 200 and stream.readline() == b"event: response.created\n"
+            # Wait for real decode work before a peer can switch this
+            # sequence from speculative verification to shared decoding.
+            start = bytearray()
+            for line in stream:
+                start.extend(line)
+                if line == b"event: response.output_text.delta\n":
+                    break
+            else:
+                raise AssertionError("no visible tokens in the counting stream")
             yield
-            events = sse_packets(stream.read())
+            events = sse_packets(start + stream.read())
     assert events[-1]["type"] == "response.incomplete", events[-1]
     result = events[-1]["response"]
     assert result["usage"] == reference["usage"], result["usage"]
@@ -267,12 +285,12 @@ def concurrent_compaction(port):
     catalogs = [[dict(type="function", name="lookup", description=" description" * length)]
                 for length in (1, 65, 129)]
 
-    def run(messages, scope=None, kind="compaction", **options):
+    def run(messages, scope=None, kind="compaction", limit=1, **options):
         if scope:
             metadata = json.dumps(dict(scope, request_kind=kind))
             options["client_metadata"] = {"x-codex-turn-metadata": metadata}
         # Exercise concurrent prefill without changing the decode batching checks.
-        body = response(messages, temperature=0, max_output_tokens=1, prompt_cache_key="shared", **options)
+        body = response(messages, temperature=0, max_output_tokens=limit, prompt_cache_key="shared", **options)
         status, _, data = request(port, RESPONSES, body, timeout=300)
         assert status == 200, data[:512]
         result = json.loads(data)
@@ -313,6 +331,11 @@ def concurrent_compaction(port):
     edited = [history[0], history[1], dict(history[2], output="43"), summary[-1]]
     assert run(edited, other)[0] == run(edited)[0]
     assert run(summary, other)[0] == compacted[0][0]
+    # Alternate between speculative and short turns in the same scope.
+    # Even a full KV hit must rebind the catalog when the mode changes.
+    for limit in (4, 1):
+        run(history, other, "turn", limit=limit, tools=catalogs[0])
+        assert run(summary, other)[0] == compacted[0][0]
     # Explicit replacement or removal supersedes any earlier definitions.
     assert run(summary, other, tools=catalogs[1])[0] == compacted[1][0]
     assert run(summary, other)[0] == compacted[1][0]
@@ -410,16 +433,22 @@ def check_batching(output):
 
 def check_mtp(output):
     counts = []
+    transitioned = False
     for line in output.splitlines():
         generated = re.search(r"\bgenerated=(\d+)\b", line)
         # Shared steps switch to target-only decoding.
-        if not generated or int(generated[1]) < 3 or "batched_steps=0 " not in line:
+        if not generated or int(generated[1]) < 3:
             continue
-        counters = re.search(r"\baccepted=(\d+)/(\d+)\b", line)
+        counters = re.search(r"\baccepted=(\d+)/(\d+) proposals=(\d+) verified_steps=(\d+)\b", line)
+        if "batched_steps=0 " not in line:
+            if int(generated[1]) == LONG_LIMIT and counters:
+                transitioned = True
+            continue
         assert counters, f"missing MTP counters for {line}"
-        accepted, tested = map(int, counters.groups())
-        assert tested > 0 and 0 <= accepted <= tested, f"invalid MTP counters {accepted}/{tested}"
+        accepted, tested, proposals, steps = map(int, counters.groups())
+        assert 0 < steps == tested == proposals and 0 <= accepted <= tested, line
         counts.append((accepted, tested))
+    assert transitioned, "no transition from speculation to shared decoding"
     assert any(accepted for accepted, _ in counts), "no MTP proposals accepted"
     assert any(accepted < tested for accepted, tested in counts), "no MTP proposals rejected"
 
@@ -453,6 +482,9 @@ def run_model(args, draft):
             error = json.loads(data)["error"]
             assert status == 400 and error["code"] == "context_length_exceeded" and "KV" in error["message"]
             answers = exercise(port, draft)
+            # Omit both sampling controls so this exercises server defaults.
+            status, _, data = request(port, RESPONSES, response(COUNT_PROMPT, max_output_tokens=97), timeout=300)
+            assert status == 200 and json.loads(data)["usage"]["output_tokens"] == 97, data
             cold_siblings(port)
             concurrent_compaction(port)
             aligned_prefix(port)
@@ -478,20 +510,41 @@ def run_model(args, draft):
     assert re.search(r"prompt=769 cached=768 .*kv_capacity=1024\b", output), output
     check_batching(output)
     if draft:
+        assert "MTP draft_tokens=1" in output
         check_mtp(output)
+    else:
+        assert "MTP off" in output and "accepted=" not in output
     return answers
+
+
+def draft_options(args):
+    with TemporaryDirectory() as directory:
+        main = Path(directory) / "main.gguf"
+        main.symlink_to(Path(args.model).resolve())
+        cmd = [args.binary, "run", "--model", str(main), "--prompt", "Hi", "--max-tokens", "1"]
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=True)
+        assert "MTP off" in result.stderr, result.stderr
+        missing = str(main.with_name(DRAFT_NAME))
+        for flags, message in ((["--mtp", missing], missing), (["--mtp-tokens", "4"], "--mtp-tokens"),
+                               (["--no-mtp", "--mtp", missing], "cannot be combined"),
+                               (["--mtp-tokens", "1", "--no-mtp"], "cannot be combined")):
+            result = subprocess.run(cmd + flags, capture_output=True, text=True, timeout=300)
+            assert result.returncode == 1 and message in result.stderr, result
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("binary")
     parser.add_argument("model")
-    parser.add_argument("--mtp")
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--mtp")
+    choice.add_argument("--no-mtp", action="store_true")
     args = parser.parse_args()
+    draft_options(args)
     expected = run_model(args, False)
     context_limits(args)
     continuation_replay(args)
-    if args.mtp:
+    if args.mtp or (not args.no_mtp and Path(args.model).with_name(DRAFT_NAME).is_file()):
         actual = run_model(args, True)
         assert actual == expected, "greedy output or token counts changed with MTP"
     print("Model API checks passed")

@@ -5,6 +5,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from bench_client import read_stream
+from bench_mtp import check_decode, workloads
 from bench_sessions import background, long_session, subagents
 from benchmark import Replay, normalize, score, validate
 
@@ -19,6 +20,24 @@ def reply(text):
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_draft_workloads(self):
+        cases = dict(workloads())
+        self.assertEqual(list(cases), ["greedy-1", "default-1", "greedy-3", "default-3"])
+        for name, bodies in cases.items():
+            self.assertEqual(len(bodies), int(name[-1]))
+            for body in bodies:
+                self.assertNotIn("min_p", body)
+                self.assertEqual(body.get("temperature"), 0 if name.startswith("greedy") else None)
+        one = dict(peak_batch=1, batched_steps=0)
+        three = dict(one, accepted=2, tested=4, proposals=6, verified_steps=2)
+        check_decode([one], 0)
+        check_decode([three], 3)
+        check_decode([dict(three, peak_batch=2, batched_steps=1), dict(peak_batch=2, batched_steps=1)], 3)
+        for rows, depth in (([one], 1), ([three], 0), ([three], 1), ([one, one], 0),
+                            ([dict(three, accepted=1)], 3), ([dict(three, proposals=4)], 3)):
+            with self.subTest(rows=rows, depth=depth), self.assertRaises(ValueError):
+                check_decode(rows, depth)
+
     def test_digits_only_answer(self):
         def run(text):
             background(Mock(return_value=[reply("Review of clamp"), reply(text)]))

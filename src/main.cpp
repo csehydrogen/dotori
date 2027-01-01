@@ -24,7 +24,9 @@ void usage() {
     std::cout << "dotori serve --model FILE [--port 8080] [--slots 3] [--no-cache]\n"
                  "dotori run --model FILE --prompt TEXT [--max-tokens 262144] [--effort low|high|max]\n"
                  "           [--temperature 1] [--min-p 0.005]\n"
-                 "Options: --mtp FILE --ctx 1048576 --batch 32 --kernels kernels\n";
+                 "Options: --ctx 1048576 --batch 32 --kernels kernels\n"
+                 "         [--no-mtp | [--mtp FILE] [--mtp-tokens 1|2|3]]\n"
+                 "MTP uses the adjacent draft when available and proposes one token by default.\n";
 }
 } // namespace
 int main(int argc, char** argv) try {
@@ -39,19 +41,31 @@ int main(int argc, char** argv) try {
     if (cmd == "serve") opt.slots = 3;
     dotori::Request req;
     unsigned port = 8080;
+    bool no_mtp = false, explicit_depth = false;
     for (int i = 2; i < argc;) {
         std::string_view key = argv[i++];
         if (key == "--no-cache" && cmd == "serve") {
             opt.cache = false;
             continue;
         }
+        if (key == "--no-mtp") {
+            no_mtp = true;
+            continue;
+        }
         if (i >= argc) throw std::invalid_argument("missing option value");
         const char* v = argv[i++];
         if (key == "--model")
             opt.model = v;
-        else if (key == "--mtp")
+        else if (key == "--mtp") {
+            if (!*v || std::string_view(v).starts_with("--"))
+                throw std::invalid_argument("--mtp requires a nonempty draft path");
             opt.mtp = v;
-        else if (key == "--kernels")
+        } else if (key == "--mtp-tokens") {
+            if (std::string_view(v).size() != 1 || *v < '1' || *v > '3')
+                throw std::invalid_argument("--mtp-tokens must be 1, 2 or 3");
+            opt.mtp_tokens = *v - '0';
+            explicit_depth = true;
+        } else if (key == "--kernels")
             opt.kernels = v;
         else if (key == "--ctx")
             opt.context = number(v);
@@ -76,6 +90,11 @@ int main(int argc, char** argv) try {
             req.min_p = sampling_value(key, v, 1);
         else
             throw std::invalid_argument("unknown option " + std::string(key));
+    }
+    if (no_mtp) {
+        if (!opt.mtp.empty() || explicit_depth)
+            throw std::invalid_argument("--no-mtp cannot be combined with --mtp or --mtp-tokens");
+        opt.mtp_tokens = 0;
     }
     if (port > 65535 || opt.model.empty() || (cmd == "run" && req.messages.empty())) {
         usage();

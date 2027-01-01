@@ -129,6 +129,6 @@ if __name__ == "__main__":
     else:
         if not args.binary or not args.model:
             parser.error("Supply both binary and model paths or use --port.")
-        endpoint = server(args, draft=False)
+        endpoint = server(args, draft=None)
     with tempfile.TemporaryDirectory() as tmp, endpoint as port:
         exercise(args.codex, port, Path(tmp), args.subagents_only, args.repeat)

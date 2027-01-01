@@ -187,7 +187,7 @@ static void check(GPU& gpu, Format f) {
         for (U mode = 0; mode <= 2; ++mode) {
             const U nr = mode ? routes : 1;
             for (U n : {1u, 2u, 3u, 4u, 31u}) {
-                if (!mode && (n == 1 || n > 3)) continue;
+                if (!mode && (n == 1 || n > 4)) continue;
                 const U d = n == 4 ? 24 : 32;
                 const Arg p(width, d, n, f.type), e(mode ? routes : 0, mode == 2);
                 gpu.launch("dotori_gemv", {d / 4, nr, n}, 128, {w, x, y, p, ids, e});
@@ -199,7 +199,7 @@ static void check(GPU& gpu, Format f) {
                     auto op = vector_projection(width, r == 4 ? 4096u : d, n, f.type, mode ? routes : 0);
                     const auto name = "dotori_decode" + std::to_string(r) + std::to_string(mode ? 1 : n);
                     if (op.kernel != name) throw std::runtime_error("expected " + name);
-                    if (r == 4) op.groups.x = d / (4 * r);
+                    if (r == 4) op.groups.x = (d + 4 * r - 1) / (4 * r);
                     std::fill_n(b, expected.size() + 1, std::numeric_limits<float>::quiet_NaN());
                     gpu.launch(op.kernel, op.groups, 128, {w, x, y, p, ids, e});
                     gpu.finish();
@@ -266,6 +266,34 @@ static void check_single(GPU& gpu, Format f) {
         if (std::memcmp(gpu.host(ref), b, ref.bytes) || !std::isnan(b[channels]))
             throw std::runtime_error(std::string(op.kernel) + " differs from GEMV or exceeded output");
     }
+}
+
+// Compare a speculative verification block with four independent decode
+// dispatches. Inputs in steps of 1/127 expose changes in reduction order.
+static void check_verify(GPU& gpu, Format f, U k, U channels) {
+    constexpr U n = 4;
+    auto one = vector_projection(k, channels, 1, f.type, 0);
+    auto all = vector_projection(k, channels, n, f.type, 0);
+    if (std::string_view(all.kernel) != (channels >= 4096 ? "dotori_decode44" : "dotori_decode24"))
+        throw std::runtime_error("missing four-token verification specialization");
+    const U input = k * sizeof(float), output = channels * sizeof(float);
+    auto w = gpu.allocate(k * channels / f.span * f.bytes);
+    auto x = gpu.allocate(n * input), ref = gpu.allocate(n * output), y = gpu.allocate(n * output + 4);
+    make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, k * channels);
+    auto* a = static_cast<float*>(gpu.host(x));
+    auto* b = static_cast<float*>(gpu.host(y));
+    for (U i = 0; i < k * n; ++i)
+        a[i] = (int(randbyte(i)) - 128) / 127.f;
+    std::fill_n(b, channels * n + 1, std::numeric_limits<float>::quiet_NaN());
+    for (U i = 0; i < n; ++i)
+        gpu.launch(one.kernel, one.groups, 128,
+                   {w, x.slice(i * input, input), ref.slice(i * output, output), Arg(k, channels, 1, f.type),
+                    x, Arg(0, 0)});
+    gpu.launch(all.kernel, all.groups, 128, {w, x, y, Arg(k, channels, n, f.type), x, Arg(0, 0)});
+    gpu.finish();
+    if (std::memcmp(gpu.host(ref), b, ref.bytes) || !std::isnan(b[channels * n]))
+        throw std::runtime_error(std::string(all.kernel) +
+                                 " differs from single-token decode or exceeded output");
 }
 
 static void check_mixer(GPU& gpu) {
@@ -392,6 +420,9 @@ int main(int argc, char** argv) try {
     for (auto f : formats) {
         check(gpu, f);
         check_single(gpu, f);
+        check_verify(gpu, f, 3072, 24);
+        // Use a narrower fixture for large outputs, including the Q4_K vocabulary grid.
+        check_verify(gpu, f, 256, f.type == 12 ? 262144 : 4096);
         if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
             check_expert_shape(gpu, f, false);
             check_expert_shape(gpu, f, true);

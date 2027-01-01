@@ -239,7 +239,7 @@ kernel void dotori_gemv(device const uchar *w [[buffer(0)]], device const float 
     dotlinear::project_row(w, x, y, p, e, flat, e.x ? ids[flat] : 0, row, lane);
 }
 
-// Specialized GEMV for quantized rows with K divisible by 256 and rows divisible by R.
+// Specialized GEMV for K divisible by 256 and rows divisible by R.
 // Dispatch ceil(rows/(4*R)) x max(routes,1) x tokens/T, 128 threads.
 // R consecutive rows share each activation load. For T>1, dense
 // input vectors also share the same decoded coefficients. Routed calls
@@ -284,6 +284,14 @@ kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4
     uint flat = g.z * max(e.x, 1u) + g.y;
     uint token = e.y ? flat : g.z;
     uint id = e.x ? ids[flat] : 0;
+    if constexpr (T == 4) {
+        switch (p.w) {
+            case F32: return decode_rows<F32,R,T>(w,x,y,p,token,flat,id,row,lane);
+            case F16: return decode_rows<F16,R,T>(w,x,y,p,token,flat,id,row,lane);
+            case BF16: return decode_rows<BF16,R,T>(w,x,y,p,token,flat,id,row,lane);
+            case Q8: return decode_rows<Q8,R,T>(w,x,y,p,token,flat,id,row,lane);
+        }
+    }
     switch (p.w) {
         case IQ2XXS: decode_rows<IQ2XXS,R,T>(w,x,y,p,token,flat,id,row,lane); break;
         case IQ2S: decode_rows<IQ2S,R,T>(w,x,y,p,token,flat,id,row,lane); break;
@@ -297,9 +305,11 @@ kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4
 template [[host_name("dotori_decode21")]] kernel decltype(proj_decode<2,1>) proj_decode<2,1>;
 template [[host_name("dotori_decode22")]] kernel decltype(proj_decode<2,2>) proj_decode<2,2>;
 template [[host_name("dotori_decode23")]] kernel decltype(proj_decode<2,3>) proj_decode<2,3>;
+template [[host_name("dotori_decode24")]] kernel decltype(proj_decode<2,4>) proj_decode<2,4>;
 template [[host_name("dotori_decode41")]] kernel decltype(proj_decode<4,1>) proj_decode<4,1>;
 template [[host_name("dotori_decode42")]] kernel decltype(proj_decode<4,2>) proj_decode<4,2>;
 template [[host_name("dotori_decode43")]] kernel decltype(proj_decode<4,3>) proj_decode<4,3>;
+template [[host_name("dotori_decode44")]] kernel decltype(proj_decode<4,4>) proj_decode<4,4>;
 template [[host_name("dotori_decode81")]] kernel decltype(proj_decode<8,1>) proj_decode<8,1>;
 
 // One dense token. Fixed widths let Metal issue independent loads across

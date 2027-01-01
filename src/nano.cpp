@@ -13,6 +13,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -30,6 +31,8 @@ namespace {
 using U = uint32_t;
 using Clock = std::chrono::steady_clock;
 constexpr U max_slots = 3;
+constexpr U max_drafts = 3;
+constexpr auto draft_filename = "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
 constexpr U checkpoint_interval = 16384;
 constexpr size_t memory_budget = 56ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
@@ -126,7 +129,10 @@ struct LayerState {
     Buffer table;
     uint64_t* addresses = nullptr;
     U page_layer = 0;
-    Buffer memory, history, saved_memory, saved_history;
+    Buffer memory, history;
+};
+struct Rollback {
+    std::array<Buffer, max_drafts> memory, history;
 };
 struct State {
     LayerState cache[layers + 1];
@@ -151,13 +157,16 @@ struct Sequence {
     bool default_compaction_limit = false;
     State* state = nullptr;
     float temperature, min_p_offset;
-    U pos = 0, remaining, last = 0, accepted = 0, tested = 0;
+    U pos = 0, remaining, accepted = 0, tested = 0, proposals = 0, verified_steps = 0;
     U batched_steps = 0;
     U bypasses = 0, copies = 0, branch = 0;
     bool blocked = false;
     double queue_s = 0;
     std::vector<int> decoded;
-    int current = -1, previous = -1;
+    int current = -1;
+    // Rebuild the draft's speculative rows using the verified target hidden states.
+    std::array<int, max_drafts + 1> feedback;
+    U feedback_rows = 0, hidden_row = 0;
     bool speculate;
     bool tools_enabled;
     Stats stats;
@@ -222,6 +231,9 @@ struct Nano::Impl {
     std::unique_ptr<Weights> auxiliary;
     std::array<Matrix, layers> decode_routers{};
     std::array<State, max_slots> states;
+    // Only one sequence verifies at a time. Swapping a saved buffer into
+    // that sequence leaves its old buffer available for the next verification.
+    std::array<Rollback, layers> rollback;
     // Keep submissions from one tool window ordered through tokenization.
     std::array<std::mutex, 32> scope_locks;
     std::mutex mutex;
@@ -237,7 +249,8 @@ struct Nano::Impl {
     Buffer index_q, index_gate, index_norm, index_scores, selected, decode_scores;
     U index_stride = 0;
     U kv_limit = 0;
-    Buffer logits, blocks, winners, draft_hidden;
+    Buffer logits, blocks, winners, draft_hidden, draft_next;
+    U verify_rows = 1;
     std::mt19937 rng{std::random_device{}()};
 
     explicit Impl(const Options& o)
@@ -245,6 +258,9 @@ struct Nano::Impl {
         if (!opt.batch || opt.batch > 256 || opt.context < 2 || opt.context > max_context_tokens)
             throw std::invalid_argument("context must be 2..1048576 and batch 1..256");
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
+        if (o.mtp_tokens > max_drafts || (!o.mtp_tokens && !o.mtp.empty()))
+            throw std::invalid_argument("invalid MTP depth or conflicting draft options");
+        if (o.seed) rng.seed(*o.seed);
         check_metadata(file, false, o.context);
         if (file.size() >= memory_budget) throw std::invalid_argument("model exceeds 56 GiB budget");
         target.mapping = gpu.bind(file.base(), file.size());
@@ -257,16 +273,29 @@ struct Nano::Impl {
                 if (packed.bytes) m = {packed, D, banks, 30, 0};
             }
         }
-        if (!o.mtp.empty()) {
-            draft = std::make_unique<GGUF>(o.mtp);
+        if (opt.mtp_tokens && opt.mtp.empty()) {
+            auto path = std::filesystem::path(opt.model).parent_path() / draft_filename;
+            if (std::filesystem::is_regular_file(path)) opt.mtp = path.string();
+        }
+        if (!opt.mtp.empty()) {
+            draft = std::make_unique<GGUF>(opt.mtp);
             check_metadata(*draft, true, o.context);
             if (draft->size() >= memory_budget - file.size())
                 throw std::invalid_argument("model and draft exceed 56 GiB budget");
             auxiliary =
                 std::make_unique<Weights>(Weights{*draft, gpu.bind(draft->base(), draft->size()), {}});
+            verify_rows = opt.mtp_tokens + 1;
+            draft_next = floats(D);
         }
-        const U outputs = std::max(o.slots, 2u);
+        const U outputs = std::max(o.slots, verify_rows);
         const U b = std::max(o.batch, outputs);
+        for (U i = 0; i < layers; ++i) {
+            if (mqa(i)) continue;
+            for (U j = 0; j + 1 < verify_rows; ++j) {
+                rollback[i].memory[j] = floats(state_size);
+                rollback[i].history[j] = floats(conv_size);
+            }
+        }
         for (auto& state : std::span(states).first(o.slots)) {
             state.hidden = floats(b * D);
             U page_layer = 0;
@@ -282,9 +311,6 @@ struct Nano::Impl {
                 auto& s = state.cache[i];
                 s.memory = floats(state_size);
                 s.history = floats(conv_size);
-                // Unused checkpoint arguments still need a valid binding.
-                s.saved_memory = draft ? floats(state_size) : s.memory;
-                s.saved_history = draft ? floats(conv_size) : s.history;
             }
         }
         tokens = floats(b);
@@ -322,7 +348,8 @@ struct Nano::Impl {
         configure_memory();
         std::cerr << "Metal: " << gpu.name() << " | " << file.tensors().size() << " tensors | context "
                   << opt.context << " | batch " << opt.batch << " | slots " << opt.slots << " | MTP "
-                  << (draft ? "greedy" : "off") << "\n";
+                  << (draft ? "draft_tokens=" + std::to_string(opt.mtp_tokens) + " | " + opt.mtp : "off")
+                  << "\n";
         worker = std::thread([this] { schedule(); });
     }
     ~Impl() {
@@ -346,7 +373,7 @@ struct Nano::Impl {
         auto scratch = [&](U pages) -> size_t {
             const U tokens = std::min(pages, pages_for(opt.context)) * KvPool::tokens;
             if (tokens <= 2048) return 0;
-            return 2 * GPU::allocation_size(tokens * sizeof(float) * std::max(opt.batch, 2u));
+            return 2 * GPU::allocation_size(tokens * sizeof(float) * std::max(opt.batch, verify_rows));
         };
         if (fixed + host_reserve >= memory_budget)
             throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
@@ -449,8 +476,9 @@ struct Nano::Impl {
         pool.bind();
         const U capacity = U(slot.pages.size()) * KvPool::tokens;
         if (capacity > 2048 && capacity > index_stride) {
-            allocate_live(
-                [&] { gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, 2u)); });
+            allocate_live([&] {
+                gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, verify_rows));
+            });
             index_stride = capacity;
         }
         return true;
@@ -533,10 +561,15 @@ struct Nano::Impl {
                w.matrix("attn_v", D, 4608).mixer(v), w.matrix("attn_gate", D, 1536).mixer(gate),
                w.matrix("ssm_alpha", D, 24).mixer(alpha), w.matrix("ssm_beta", D, 72).mixer(beta)});
         auto filter = w.floats("ssm_conv1d.weight", 4, 16896);
+        // Metal requires a binding even for unused rollback depths.
+        auto save = [](Buffer b, Buffer live) { return b.bytes ? b : live; };
+        const auto& saved = rollback[layer];
         segments(batch, layer, n, [&](LayerState& s, U pos, U row, U count) {
             map("causal_conv", 16896,
                 {rows(q, row, count, 3072), rows(k, row, count, 9216), rows(v, row, count, 4608), filter,
-                 s.history, rows(conv, row, count, 16896), Arg(count, pos, checkpoint, 0), s.saved_history});
+                 s.history, rows(conv, row, count, 16896), Arg(count, pos, checkpoint, 0),
+                 save(saved.history[0], s.history), save(saved.history[1], s.history),
+                 save(saved.history[2], s.history)});
         });
         map("head_l2", n * 96 * 32, {conv});
         auto a = w.floats("ssm_a.weight", 24), dt = w.floats("ssm_dt.bias", 24);
@@ -544,7 +577,8 @@ struct Nano::Impl {
             map("delta_product", 24 * 64 * 32,
                 {rows(conv, row, count, 16896), rows(alpha, row, count, 24), rows(beta, row, count, 72), a,
                  dt, s.memory, rows(gate, row, count, 1536), rows(attn, row, count, 1536),
-                 Arg(count, pos, checkpoint, 0), s.saved_memory});
+                 Arg(count, pos, checkpoint, 0), save(saved.memory[0], s.memory),
+                 save(saved.memory[1], s.memory), save(saved.memory[2], s.memory)});
         });
         map("gdp_rms", n * 24 * 32, {attn, w.floats("ssm_norm.weight", 1536)});
         linear(w.matrix("attn_output", 1536, D), attn, update, n);
@@ -588,11 +622,9 @@ struct Nano::Impl {
             gpu.launch("select_keys", {n}, 256, {index_scores, rows(selected, row, n, 2048), shape});
         }
     }
-    void attention(const Weights& w, Batch batch, U layer, U n) {
+    void attention(const Weights& w, Batch batch, U layer, U n, U pos) {
         auto& first = batch.front()->state->cache[layer];
         if (batch.size() == 1) {
-            // Draft prediction uses hidden rows immediately preceding the target position.
-            const U pos = batch.front()->pos - (layer == layers ? n : 0);
             prepare_attention(w, layer, *batch.front()->state, pos, 0, n, q);
             if (n == 1) {
                 gpu.launch("decode_scores", {div_up(std::min(pos + 1, 2048u), 8)}, 256,
@@ -640,10 +672,10 @@ struct Nano::Impl {
         linear(w.matrix("ffn_latent_up", 768, D), merged, update, n);
         map("sum_rows2", n * D, {shared, update, update});
     }
-    void project(const Weights& w, Buffer h, U n, Batch batch) {
+    void project(const Weights& w, Buffer h, U n, Batch batch, std::span<const U> seeds = {}) {
         linear(w.matrix("output", D, vocab), h, logits, n);
         for (U i = 0; i < n; ++i) {
-            // Both verification rows belong to one sequence. Ordinary decode
+            // All verification rows belong to one sequence. Ordinary decode
             // batches may mix tool-enabled requests and text-only summaries.
             const auto& seq = *batch[batch.size() == 1 ? 0 : i];
             auto row = rows(logits, i, 1, vocab);
@@ -655,7 +687,7 @@ struct Nano::Impl {
                 // Reuse the argmax scratch space until selection begins.
                 if (std::isfinite(seq.min_p_offset)) gpu.launch("sample_peaks", {256}, 256, {row, blocks});
                 map("sample_logits", vocab,
-                    {row, Arg(rng(), std::bit_cast<U>(seq.temperature)), blocks,
+                    {row, Arg(seeds.empty() ? U(rng()) : seeds[i], std::bit_cast<U>(seq.temperature)), blocks,
                      Arg(std::bit_cast<U>(seq.min_p_offset))});
             }
         }
@@ -669,11 +701,12 @@ struct Nano::Impl {
     }
 
     // A prompt and generated tokens both advance the same target state. Only
-    // the last row normally needs logits. A speculative pair needs both rows.
-    void advance(Batch batch, std::span<const int> ids, U outputs) {
+    // the last row normally needs logits. Verification needs every row.
+    void advance(Batch batch, std::span<const int> ids, U outputs, std::span<const U> seeds = {}) {
         const U n = U(ids.size());
-        const bool verify = batch.size() == 1 && outputs == 2;
-        if (n == 0 || batch.empty() || n > std::max({opt.batch, 2u, opt.slots}) || outputs > n ||
+        const bool verify = batch.size() == 1 && outputs > 1;
+        if (n == 0 || batch.empty() || n > std::max({opt.batch, verify_rows, opt.slots}) || outputs > n ||
+            (verify && (n != outputs || n > verify_rows)) ||
             (batch.size() > 1 && (batch.size() != n || outputs != n)))
             throw std::logic_error("invalid target batch");
         for (auto* seq : batch)
@@ -686,7 +719,7 @@ struct Nano::Impl {
             read(w, "attn", "attn_norm", normed, n);
             if (routed) read(w, "moe", "ffn_pre_exp_norm", shortcut, n);
             if (mqa(l))
-                attention(w, batch, l, n);
+                attention(w, batch, l, n, batch.front()->pos);
             else
                 gdp(w, batch, l, n, verify);
             write(w, "attn", n);
@@ -703,14 +736,13 @@ struct Nano::Impl {
         }
         auto hidden = batch.front()->state->hidden;
         read(target, "head", "output_norm", hidden, n);
-        if (outputs) project(target, rows(hidden, n - outputs, outputs), outputs, batch);
+        if (outputs) project(target, rows(hidden, n - outputs, outputs), outputs, batch, seeds);
         gpu.finish();
     }
     // Each draft row consumes (hidden[i], token[i+1]). Its attention cache
     // is independent from the target. Warm the prefix before predicting.
-    void predict(Sequence& seq, std::span<const int> next, Buffer prev, bool need_logits) {
+    void predict(Sequence& seq, std::span<const int> next, Buffer prev, U pos, std::optional<U> seed = {}) {
         const U n = U(next.size());
-        const U pos = need_logits ? seq.pos - n : seq.pos;
         if (!n || pos + n > opt.context || prev.bytes < 4ull * n * D)
             throw std::logic_error("invalid draft batch");
         const auto& aux = *auxiliary;
@@ -721,28 +753,28 @@ struct Nano::Impl {
         map("concat_pair", n * D, {normed, draft_hidden, wide});
         linear(w.matrix("nextn.eh_proj", D * 2, D), wide, draft_hidden, n);
         norm(draft_hidden, w.floats("attn_norm.weight", D), normed, n);
-        if (!need_logits) {
+        if (!seed) {
             // The only draft block has no downstream layer. Prefill needs just its KV cache.
             fill_kv(w, layers, *seq.state, n, pos, normed);
             gpu.finish();
             return;
         }
-        attention(w, std::array{&seq}, layers, n);
+        attention(w, std::array{&seq}, layers, n, pos);
         norm(draft_hidden, w.floats("ffn_pre_exp_norm.weight", D), shortcut, n);
         map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
         norm(draft_hidden, w.floats("ffn_norm.weight", D), normed, n);
         moe(w, n);
         map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
-        norm(rows(draft_hidden, n - 1, 1), w.floats("nextn.shared_head_norm.weight", D), normed, 1);
-        project(aux, normed, 1, std::array{&seq});
+        norm(rows(draft_hidden, n - 1, 1), w.floats("nextn.shared_head_norm.weight", D), draft_next, 1);
+        project(aux, draft_next, 1, std::array{&seq}, std::span(&*seed, 1));
         gpu.finish();
     }
-    void reject(State& state) {
+    void reject(State& state, U accepted) {
         auto& cache = state.cache;
         for (U i = 0; i < layers; i++)
             if (!mqa(i)) {
-                std::swap(cache[i].memory, cache[i].saved_memory);
-                std::swap(cache[i].history, cache[i].saved_history);
+                std::swap(cache[i].memory, rollback[i].memory[accepted]);
+                std::swap(cache[i].history, rollback[i].history[accepted]);
             }
         // KV entries for the rejected position are overwritten on the next step.
     }
@@ -788,8 +820,11 @@ struct Nano::Impl {
     const Prefix* matching_catalog(const Sequence& seq) const {
         if (!seq.scope) return nullptr;
         for (auto& p : prefixes) {
-            if (p.scope != seq.scope || p.speculate != seq.speculate) continue;
-            if (!seq.compaction) return p.identical(seq.prompt) ? &p : nullptr;
+            // A short summary may not speculate. Tool definitions depend on
+            // the exact scoped history, independently of KV compatibility.
+            if (p.scope != seq.scope) continue;
+            if (!seq.compaction)
+                return p.speculate == seq.speculate && p.identical(seq.prompt) ? &p : nullptr;
             if (!p.extends_history(seq.prompt, seq.tools.begin)) return nullptr;
             // Explicit output budgets take precedence. Implicit limits use
             // the space left by the reconstructed prompt.
@@ -907,7 +942,7 @@ struct Nano::Impl {
         }
         if (wait_for_branch(prompt, seq.speculate, p.rank.reusable)) return false;
         p.claim.held = pages_for(U(prompt.size()));
-        // Prefill produces the first sample. Even two-row verification never
+        // Prefill produces the first sample. Even multi-row verification never
         // feeds the last permitted sample back into the target.
         p.claim.limit = pages_for(std::min(generation_limit(), U(prompt.size()) + seq.remaining) - 1);
         if (p.hit != prefixes.end())
@@ -946,12 +981,13 @@ struct Nano::Impl {
     void emit(Sequence& s, int token) {
         ++s.stats.completion_tokens;
         --s.remaining;
+        // A speculative continuation also keys on the final sample (even EOS).
+        if (opt.cache) s.decoded.push_back(token);
         if (tokenizer.is_stop(token)) {
             s.stats.stopped = true;
             s.remaining = 0;
             return;
         }
-        if (opt.cache) s.decoded.push_back(token);
         s.current = token;
         s.send(token);
     }
@@ -963,13 +999,15 @@ struct Nano::Impl {
         if (!reserve_kv(s, s.pos + n)) throw std::logic_error("missing KV reservation for prefill");
         advance(std::array{&s}, prompt.subspan(s.pos, n), unsigned(final));
         if (s.speculate && n > unsigned(final))
-            predict(s, prompt.subspan(s.pos + 1, n - unsigned(final)), s.state->hidden, false);
+            predict(s, prompt.subspan(s.pos + 1, n - unsigned(final)), s.state->hidden, s.pos);
         s.pos += n;
         s.stats.prompt_tokens = int(s.pos);
         if (final) {
             s.first = Clock::now();
-            s.last = n - 1;
             emit(s, winner());
+            s.feedback[0] = s.current;
+            s.feedback_rows = 1;
+            s.hidden_row = n - 1;
         } else {
             const bool boundary = prompt.size() - s.pos <= opt.batch;
             if (opt.cache && (boundary || s.pos == s.branch || s.pos % checkpoint_interval < n))
@@ -979,35 +1017,67 @@ struct Nano::Impl {
         }
     }
 
-    void speculate(Sequence& s) {
-        int pair[2] = {s.previous, s.current};
-        U count = s.previous < 0 ? 1 : 2;
-        predict(s, {pair + 2 - count, count}, rows(s.state->hidden, s.last + 1 - count, count), true);
-        int proposed = winner();
-        int verify[2] = {s.current, proposed};
-        advance(std::array{&s}, verify, 2);
-        ++s.tested;
-        ++s.pos;
-        if (proposed != winner(0)) {
-            reject(*s.state);
-            s.previous = -1;
-            s.last = 0;
-            emit(s, winner(0));
-        } else {
-            ++s.accepted;
+    void refresh_draft(Sequence& s, std::optional<U> seed = {}) {
+        // Replace provisional draft rows with verified tokens and actual
+        // target hidden states before predicting or saving a continuation.
+        predict(s, std::span(s.feedback).first(s.feedback_rows),
+                rows(s.state->hidden, s.hidden_row, s.feedback_rows), s.pos - s.feedback_rows, seed);
+    }
+    void speculate(Sequence& s, U n) {
+        // Couple the two Gumbel-max samples with the same noise at each
+        // position. Always emit the target winner. A match only licenses
+        // using the next target row, which has its own independent noise.
+        std::array<U, max_drafts + 1> seeds{};
+        if (s.temperature > 0) {
+            auto lookahead = rng;
+            for (U i = 0; i < n; ++i)
+                seeds[i] = lookahead();
+        }
+        std::array<int, max_drafts + 1> ids{s.current};
+        refresh_draft(s, seeds[0]);
+        ids[1] = winner();
+        for (U i = 1; i + 1 < n; ++i) {
+            predict(s, std::span(ids).subspan(i, 1), draft_next, s.pos + i - 1, seeds[i]);
+            ids[i + 1] = winner();
+        }
+        s.proposals += n - 1;
+        ++s.verified_steps;
+        advance(std::array{&s}, std::span(ids).first(n), n, std::span(seeds).first(n));
+        s.hidden_row = 0;
+        for (U i = 0; i < n; ++i) {
+            const int token = winner(i);
+            const bool match = i + 1 < n && token == ids[i + 1];
+            if (i + 1 < n) ++s.tested;
+            if (match) ++s.accepted;
+            s.feedback[i] = token;
+            s.feedback_rows = i + 1;
             ++s.pos;
-            s.previous = proposed;
-            s.last = 1;
-            emit(s, proposed);
-            if (s.remaining) emit(s, winner(1));
+            if (s.temperature > 0) rng.discard(1);
+            emit(s, token);
+            if (!match || !s.remaining) {
+                if (i + 1 < n) reject(*s.state, i);
+                break;
+            }
         }
     }
 
     void decode(Batch batch) {
         auto& first = *batch.front();
-        if (batch.size() == 1 && first.speculate && first.remaining >= 2) {
-            speculate(first);
-            return;
+        const bool single_draft = batch.size() == 1 && first.speculate;
+        if (single_draft) {
+            U rows = std::min(verify_rows, first.remaining);
+            // Shared decoding only needs one row. Grow past the current
+            // page for verification only once we know this is a singleton.
+            const U available = first.state->held * KvPool::tokens - first.pos;
+            if (rows > available && !reserve_kv(first, first.pos + rows)) rows = available;
+            if (rows >= 2) {
+                speculate(first, rows);
+                return;
+            }
+            // The last token or a tight KV budget can leave just one row.
+            // Flush pending feedback before overwriting the target hidden buffer.
+            if (first.remaining > 1 || (opt.cache && first.pos + 1 >= first.prompt.size() + KvPool::tokens))
+                refresh_draft(first);
         }
         const U n = U(batch.size());
         int ids[max_slots];
@@ -1018,12 +1088,18 @@ struct Nano::Impl {
             auto& s = *batch[i];
             // Shared decode advances only the target. Any saved draft
             // prefixes have their own references and remain reusable.
-            s.speculate = false;
+            s.speculate = single_draft;
             s.batched_steps += n > 1;
             s.stats.peak_batch = std::max(s.stats.peak_batch, n);
             ++s.pos;
             try {
-                emit(s, winner(i));
+                const auto token = winner(i);
+                if (single_draft) {
+                    s.feedback[0] = token;
+                    s.feedback_rows = 1;
+                    s.hidden_row = 0;
+                }
+                emit(s, token);
             } catch (...) {
                 // A non-finite output row only invalidates its own generation.
                 s.finish(std::current_exception());
@@ -1047,7 +1123,9 @@ struct Nano::Impl {
         // The last prompt row already produced the first completion token.
         if (stats.completion_tokens > 1 && elapsed > 0)
             std::cerr << " decode_tps=" << (stats.completion_tokens - 1) / elapsed;
-        if (s.tested) std::cerr << " accepted=" << s.accepted << "/" << s.tested;
+        if (s.tested)
+            std::cerr << " accepted=" << s.accepted << "/" << s.tested << " proposals=" << s.proposals
+                      << " verified_steps=" << s.verified_steps;
         std::cerr << " batched_steps=" << s.batched_steps << " peak_batch=" << stats.peak_batch
                   << " queue_s=" << s.queue_s << " kv_capacity=" << s.state->pages.size() * KvPool::tokens
                   << " kv_copies=" << s.copies << " kv_stalls=" << stats.kv_stalls
@@ -1138,7 +1216,7 @@ struct Nano::Impl {
                 try {
                     if (s.pos < s.prompt.size()) prefill(s);
                     if (s.remaining && s.current >= 0) {
-                        if (!reserve_kv(s, s.pos + (s.speculate && s.remaining >= 2 ? 2 : 1))) {
+                        if (!reserve_kv(s, s.pos + 1)) {
                             // Preserve the live table. At least one other job
                             // can reach completion without any eviction.
                             if (!s.blocked) ++s.stats.kv_stalls;
@@ -1168,11 +1246,15 @@ struct Nano::Impl {
             auto retired = std::erase_if(active, [&](const auto& job) {
                 if (!job->done && job->remaining && !job->cancelled) return false;
                 if (!job->done) {
-                    // Keep a long committed target continuation. A speculative
-                    // draft still trails its last verified rows at this point.
-                    if (opt.cache && !job->cancelled && !job->speculate &&
-                        job->pos >= job->prompt.size() + KvPool::tokens)
-                        save_prefix(*job, false);
+                    if (opt.cache && !job->cancelled && job->pos >= job->prompt.size() + KvPool::tokens) {
+                        try {
+                            if (job->speculate) refresh_draft(*job);
+                            save_prefix(*job, false);
+                        } catch (const std::exception& e) {
+                            gpu.discard();
+                            std::cerr << "Skipping continuation checkpoint: " << e.what() << '\n';
+                        }
+                    }
                     report(*job);
                     job->finish();
                 }
@@ -1214,7 +1296,7 @@ struct Nano::Impl {
                                       : -std::numeric_limits<float>::infinity();
         s->tools_enabled = !r.tools_json.empty() && !r.disable_tools && !r.compaction;
         s->remaining = std::min(U(r.max_tokens), generation_limit() - U(s->prompt.size()));
-        s->speculate = draft && r.temperature == 0 && s->remaining >= 3;
+        s->speculate = draft && s->remaining >= 3;
         {
             std::lock_guard lock(mutex);
             pending.push_back(s);
