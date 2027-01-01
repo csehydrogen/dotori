@@ -150,17 +150,22 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
         }
         auto fn = search ? "tool_search" : name(tool);
         auto key = ns.empty() ? fn : ns + "." + fn;
-        if (loaded) loaded->push_back(key);
+        auto parameters = tool.value("parameters", Json::object());
+        require(parameters.is_object() && parameters.value("type", "object") == "object",
+                "Function parameters must be an object schema.");
+        auto description = tool.value("description", "");
+        if (loaded) {
+            // Compaction replays searches without enabling tools. Preserve the result
+            // names, but keep historical schemas out of the current tool catalog.
+            loaded->push_back(key);
+            if (!client_search) return;
+        }
         auto [prior, inserted] = seen.emplace(key, &tool);
         if (!inserted) {
             // Repeated searches may return the same function, but never replace a schema.
             require(loaded && *prior->second == tool, "Duplicate or conflicting function name.");
             return;
         }
-        auto parameters = tool.value("parameters", Json::object());
-        require(parameters.is_object() && parameters.value("type", "object") == "object",
-                "Function parameters must be an object schema.");
-        auto description = tool.value("description", "");
         if (choice == "none" || (choice.is_object() && (search || key != result.required))) return;
         result.tools.emplace(key, ResponseRequest::Tool{ns, fn, search});
         Json spec = {{"name", key}, {"description", description}, {"parameters", std::move(parameters)}};
@@ -191,7 +196,6 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
     auto& messages = result.request.messages;
     const auto prefix = messages.size();
     input_messages(body.at("input"), result.request, [&](const Json& tools) {
-        require(client_search, "Tool search output requires a declared client search tool.");
         // Put schemas in the checkpoint's normal tool catalog only once. The call result
         // tells the model which qualified names this particular search made available.
         Json loaded = Json::array();
