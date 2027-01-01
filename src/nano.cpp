@@ -641,21 +641,25 @@ struct Nano::Impl {
 
     // Only the Metal worker reads or changes bindings. The catalog lives in
     // the key itself, so evicting a checkpoint also evicts its definitions.
+    void clear_catalog(const ToolScope& scope, const Sequence* replay = nullptr) {
+        auto clear = [&](Prefix& p) {
+            if (p.scope != scope) return;
+            if (replay && p.speculate == replay->speculate && p.key == replay->prompt) return;
+            p.scope.reset();
+        };
+        for (auto& slot : states)
+            if (slot.resident) clear(*slot.resident);
+        for (auto& p : prefixes) clear(p);
+    }
+
     // Return true if this window already owns a matching checkpoint.
     bool prepare_catalog(Sequence& seq) {
         if (!seq.scope) return false;
         const Prefix* source = nullptr;
-        auto visit = [&](Prefix& p) {
-            if (p.scope != seq.scope) return;
-            if (!seq.compaction) {
-                // A new turn can add, replace or remove tools within a window.
-                if (p.key != seq.prompt || p.speculate != seq.speculate)
-                    p.scope.reset();
-                else
-                    source = &p;
-            } else if (p.speculate == seq.speculate && p.extends_history(seq.prompt, seq.tools.begin)) {
+        auto visit = [&](const Prefix& p) {
+            if (p.scope != seq.scope || p.speculate != seq.speculate) return;
+            if (seq.compaction ? p.extends_history(seq.prompt, seq.tools.begin) : p.key == seq.prompt)
                 source = &p;
-            }
         };
         if (seq.state->resident) visit(*seq.state->resident);
         for (auto& p : prefixes) visit(p);
@@ -718,11 +722,8 @@ struct Nano::Impl {
         });
         Prefix prefix{pos, speculate, {key.begin(), key.end()}, std::move(state), bytes + key.size_bytes(),
                       scoped ? seq.scope : std::nullopt, seq.tools};
-        if (scoped) {
-            // Keep one active association per window, without dropping reusable KV.
-            for (auto& old : prefixes)
-                if (old.scope == seq.scope) old.scope.reset();
-        }
+        // Keep one active association per window, without dropping reusable KV.
+        if (scoped) clear_catalog(*seq.scope);
         if (resident) {
             slot.resident = std::move(prefix);
         } else {
@@ -875,11 +876,15 @@ struct Nano::Impl {
                 changed.wait(lock, [&] { return shutdown || !active.empty() || !pending.empty(); });
                 if (shutdown) return;
                 while (!pending.empty() && !free.empty()) {
-                    // A superseded prefill may finish later. It can still save
-                    // ordinary KV, but must not republish its old tool catalog.
-                    if (pending.front()->scope && !pending.front()->compaction)
+                    // Revoke old bindings before this turn can wait for shared
+                    // prefill. A later compaction can bypass that wait.
+                    const auto& next = *pending.front();
+                    if (next.scope && !next.compaction) {
+                        clear_catalog(*next.scope, &next);
+                        // Older prefills may still save KV, but cannot rebind it.
                         for (auto& older : active)
-                            if (older->scope == pending.front()->scope) older->scope.reset();
+                            if (older->scope == next.scope) older->scope.reset();
+                    }
                     active.push_back(std::move(pending.front()));
                     pending.pop_front();
                     active.back()->state = free.back();

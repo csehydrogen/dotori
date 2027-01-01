@@ -184,15 +184,18 @@ std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const 
         throw std::invalid_argument("reasoning_effort must be low, high or max");
     std::vector<int> ids{impl_->bos};
     auto control = [&](std::string_view name) { ids.push_back(impl_->controls.at(name)); };
+    auto system_message = [&](std::string_view text) {
+        control("[SYSTEM_PROMPT]");
+        impl_->append(text, ids);
+        control("[/SYSTEM_PROMPT]");
+    };
     bool first_user = true;
     std::vector<std::string_view> call_ids;
     // Insert controls separately so literal strings like "[/INST]" stay plain text.
     for (size_t i = 0; i < messages.size();) {
         const auto& role = messages[i].role;
         if (role == "system") {
-            control("[SYSTEM_PROMPT]");
-            impl_->append(messages[i++].content, ids);
-            control("[/SYSTEM_PROMPT]");
+            system_message(messages[i++].content);
             continue;
         }
         if (role == "tool") {
@@ -221,6 +224,10 @@ std::vector<int> Tokenizer::chat(const Request& request, ToolSpan* tools) const 
         if (role == "user" && first_user) {
             const auto start = ids.size();
             if (!request.tools_json.empty()) {
+                // Recover the single-call limit with the catalog. A cache miss
+                // must leave the original tool-free prompt unchanged.
+                if (!request.parallel_tool_calls)
+                    system_message("Make at most one function call on this turn.");
                 control("[AVAILABLE_TOOLS]");
                 impl_->append(request.tools_json, ids);
                 control("[/AVAILABLE_TOOLS]");

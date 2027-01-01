@@ -336,6 +336,9 @@ class HttpTest(Fixture):
             self.assertEqual(scope(metadata, **options), "disabled compact app/root/child/window")
         # Explicit tools take precedence. Neither a compaction nor tool_choice=none grants calls.
         for options in ({"client_metadata": metadata}, {"tool_choice": "none"}):
+            instructions = [{"role": "developer", "content": "Only instructions"}]
+            self.call(response(instructions, tools=[LOOKUP], **options), 400, RESPONSES)
+            self.call(response(instructions, tools=[], **options), path=RESPONSES)
             specs = self.call(response("specs", tools=[LOOKUP], **options), path=RESPONSES)
             catalog = json.loads(specs["output"][0]["content"][0]["text"])
             self.assertEqual(catalog[0]["function"]["name"], "lookup")

@@ -7,7 +7,7 @@
 #include <optional>
 
 namespace dotori {
-// Half-open range of native catalog tokens, empty at the insertion point when omitted.
+// Catalog and its single-call guidance, empty at the insertion point when omitted.
 struct ToolSpan {
     std::size_t begin = 0, end = 0;
 };

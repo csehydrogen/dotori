@@ -251,6 +251,18 @@ def concurrent_compaction(port):
     assert run(summary, other)[0] == compacted[1][0]
     run(summary, other, "turn", tools=[])
     assert run(summary, other)[0] == bare
+
+    # Single-call guidance precedes the catalog and must survive both forms of text-only replay.
+    original, cold = run(history, other, "turn", tools=catalogs[0], parallel_tool_calls=False)
+    total, cached = run(summary, other, parallel_tool_calls=False)
+    assert cold == 0 and cached == (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (original, cold, cached)
+    explicit, reused = run(summary, tools=catalogs[0], tool_choice="none", parallel_tool_calls=False)
+    assert explicit == total and reused >= cached, (total, cached, explicit, reused)
+    # A compaction may omit the flag too. Removing tools drops their guidance.
+    assert run(summary, other)[0] == total
+    original, _ = run(history, other, "turn", tools=[], parallel_tool_calls=False)
+    total, cached = run(summary, other, parallel_tool_calls=False)
+    assert total == bare and cached >= (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (total, cached)
     print(f"Concurrent compaction (input, cached): {compacted}, no catalog: {bare}", flush=True)
 
 

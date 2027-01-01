@@ -42,6 +42,7 @@ struct Request {
     std::optional<ToolScope> tool_scope = {};
     bool compaction = false; // A summary that omitted the catalog and can request its recovery.
     bool disable_tools = false;
+    bool parallel_tool_calls = true;
 };
 struct Stats {
     int prompt_tokens = 0, completion_tokens = 0;

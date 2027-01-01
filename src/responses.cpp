@@ -51,7 +51,7 @@ struct Calls {
     // Validate the entire group before making any of it visible.
     bool valid(const ResponseRequest& input) const {
         if (!input.required.empty() && list.empty()) return false;
-        if (!input.parallel && list.size() > 1) return false;
+        if (!input.request.parallel_tool_calls && list.size() > 1) return false;
         for (const auto& call : list) {
             if (!input.tools.contains(call.name) || !valid_arguments(call.args)) return false;
         }

@@ -262,12 +262,10 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
                                                     "so far to deliver the complete requested result in your "
                                                     "next message. Do not just announce future work or claim "
                                                     "to have made new tool calls."});
-        return;
+    } else if (!result.required.empty()) {
+        messages.insert(messages.begin() + prefix,
+                        Message{"system", "Call an available function on this turn."});
     }
-    std::string guidance;
-    if (!result.required.empty()) guidance = "Call an available function on this turn.";
-    if (!result.parallel) guidance += " Make at most one function call on this turn.";
-    if (!guidance.empty()) messages.insert(messages.begin() + prefix, Message{"system", std::move(guidance)});
 }
 } // namespace
 
@@ -312,7 +310,7 @@ ResponseRequest parse_response_request(const std::string& body) {
     ResponseRequest result;
     auto& request = result.request;
     result.stream = j.value("stream", false);
-    result.parallel = j.value("parallel_tool_calls", true);
+    request.parallel_tool_calls = j.value("parallel_tool_calls", true);
     if (j.contains("max_output_tokens")) {
         const auto& n = j.at("max_output_tokens");
         require(n.is_number_unsigned() && n.get<std::uint64_t>() >= 1 &&
@@ -356,11 +354,11 @@ ResponseRequest parse_response_request(const std::string& body) {
     if (j.contains("instructions") && !j.at("instructions").is_null())
         request.messages.push_back({"system", j.at("instructions").get<std::string>()});
     parse_tools_and_input(j, result);
-    if (!result.tools.empty()) {
+    if (!request.tools_json.empty()) {
         // The checkpoint inserts the tool catalog before the first user turn.
         require(std::any_of(request.messages.begin(), request.messages.end(),
                             [](const Message& m) { return m.role == "user"; }),
-                "Tool-enabled input must include a user message.");
+                "Input with tool definitions must include a user message.");
     }
     result.echo = {{"tools", Json::array()},
                    {"tool_choice", "auto"},
@@ -371,7 +369,7 @@ ResponseRequest parse_response_request(const std::string& body) {
                    {"min_p", request.min_p},
                    {"top_p", 1.0},
                    {"max_output_tokens", request.max_tokens},
-                   {"parallel_tool_calls", result.parallel}};
+                   {"parallel_tool_calls", request.parallel_tool_calls}};
     for (const char* key : {"tools", "tool_choice", "instructions", "metadata", "reasoning", "text"})
         if (j.contains(key)) result.echo[key] = std::move(j.at(key));
     return result;

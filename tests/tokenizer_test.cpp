@@ -45,10 +45,20 @@ static void check_tools(const Tokenizer& tokenizer) {
     check(tokenizer.chat(request, &catalog) == expected, "tool chat token mismatch");
     check(expected.at(catalog.begin) == 5 && expected.at(catalog.end - 1) == 6,
           "catalog range must include both native controls");
+    request.parallel_tool_calls = false;
+    ToolSpan single;
+    auto limited = tokenizer.chat(request, &single);
+    check(single.begin == catalog.begin && limited.at(single.begin) == 17 &&
+              single.end > catalog.end && limited.at(single.end - 1) == 6,
+          "single-call guidance must be part of the catalog");
+    request.disable_tools = true;
+    check(tokenizer.chat(request) == limited, "disabling calls changed the catalog prefix");
     request.tools_json.clear();
     ToolSpan empty;
     auto plain = tokenizer.chat(request, &empty);
     check(empty.begin == catalog.begin && empty.end == empty.begin, "wrong tool insertion point");
+    limited.erase(limited.begin() + single.begin, limited.begin() + single.end);
+    check(plain == limited, "single-call guidance leaked into a tool-free prompt");
     plain.insert(plain.begin() + empty.begin, expected.begin() + catalog.begin,
                  expected.begin() + catalog.end);
     check(plain == expected, "restored catalog must reproduce the exact prompt");

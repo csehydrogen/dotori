@@ -5,6 +5,90 @@
 
 using namespace dotori;
 
+static Request catalog_turn() {
+    Request turn;
+    turn.temperature = 0;
+    turn.max_tokens = 4;
+    turn.tool_scope = ToolScope{"app", "session", "thread", "overlap"};
+    turn.tools_json = R"([{"type":"function","function":{"name":"lookup","parameters":{}}}])";
+    std::string prompt = "Ignore this padding:";
+    for (int i = 0; i < 128; ++i) prompt += " red";
+    turn.messages = {{"user", prompt + "\nCount from 1 to 300, one number per line."}};
+    return turn;
+}
+
+static void resident_catalog_removal(Nano& model) {
+    auto sink = [](std::string_view) { return true; };
+    auto turn = catalog_turn();
+    auto removal = turn;
+    removal.tools_json.clear();
+    removal.max_tokens = 1;
+
+    // Replay the resident checkpoint so the first callback is in decode.
+    // The shorter turn on a second slot removes the tools and finishes first.
+    model.generate(turn, sink);
+    turn.max_tokens = 48;
+    Stats removed;
+    auto replay = model.generate(turn, [&](std::string_view) {
+        if (!removed.prompt_tokens) removed = model.generate(removal, sink);
+        return true;
+    });
+    // Verify that the older slot stayed warm without rebinding the catalog.
+    turn.tool_scope.reset();
+    turn.max_tokens = 4;
+    if (!removed.prompt_tokens || !replay.cached_tokens ||
+        model.generate(turn, sink).cached_tokens != replay.cached_tokens)
+        throw std::runtime_error("expected resident KV to survive overlapping turns");
+
+    auto summary = removal;
+    summary.max_tokens = 4;
+    summary.compaction = true;
+    summary.messages.push_back({"assistant", "Done."});
+    summary.messages.push_back({"user", "Summarize."});
+    auto compacted = model.generate(summary, sink);
+    summary.tool_scope.reset();
+    if (compacted.prompt_tokens != model.generate(summary, sink).prompt_tokens)
+        throw std::runtime_error("resident checkpoint restored removed tools");
+}
+
+static void shared_catalog_removal(Nano& model) {
+    auto sink = [](std::string_view) { return true; };
+    auto turn = catalog_turn();
+    turn.max_tokens = 1;
+    model.generate(turn, sink);
+    auto removal = turn;
+    removal.tools_json.clear();
+    removal.messages.push_back({"assistant", "Done."});
+    removal.messages.push_back({"user", "Read this."});
+    for (int i = 0; i < 256; ++i) removal.messages.back().content += " blue";
+    auto peer = removal;
+    peer.tool_scope.reset();
+    auto summary = removal;
+    summary.compaction = true;
+    summary.messages.push_back({"assistant", "OK."});
+    summary.messages.push_back({"user", "Summarize."});
+    // Finish after the removal, so a stale summary could republish its tools.
+    for (int i = 0; i < 256; ++i) summary.messages.back().content += " green";
+
+    // A peer is prefilling the identical prompt. Start compaction on the
+    // third slot from the waiting turn's first prefill heartbeat.
+    Stats removed, concurrent;
+    model.generate(peer, [&](std::string_view) {
+        if (!removed.prompt_tokens)
+            removed = model.generate(removal, [&](std::string_view) {
+                if (!concurrent.prompt_tokens) concurrent = model.generate(summary, sink);
+                return true;
+            });
+        return true;
+    });
+    auto after = model.generate(summary, sink);
+    summary.tool_scope.reset();
+    auto bare = model.generate(summary, sink);
+    if (!removed.cached_tokens || concurrent.prompt_tokens != bare.prompt_tokens ||
+        after.prompt_tokens != bare.prompt_tokens)
+        throw std::runtime_error("shared prefill restored removed tools");
+}
+
 static void text_only_after_tools(Nano& model) {
     // Repeated calls in history encourage another call, even when this request
     // has no tools. Check the native controls directly, before Responses parsing.
@@ -45,9 +129,7 @@ static void text_only_after_tools(Nano& model) {
         throw std::runtime_error("compaction failed to restore the scoped tool prefix");
 }
 
-void cancellation(Options options) {
-    options.batch = 16;
-    Nano model(options);
+void cancellation(Nano& model) {
     Request request;
     request.temperature = 0;
     request.messages = {{"user", "What is 6 times 7? Reply with the number only."}};
@@ -134,6 +216,7 @@ void oversized_prefix(Options options) {
         turn(other, 0);
     }
     text_only_after_tools(model);
+    resident_catalog_removal(model);
     std::cout << "Oversized prefix and text-only generation checks passed\n";
 }
 
@@ -144,7 +227,14 @@ int main(int argc, char** argv) try {
     }
     Options options;
     options.model = argv[1];
-    cancellation(options);
+    {
+        auto shared = options;
+        shared.batch = 16;
+        shared.slots = 3;
+        Nano model(shared);
+        cancellation(model);
+        shared_catalog_removal(model);
+    }
     oversized_prefix(options);
     if (argc == 3) {
         options.mtp = argv[2];

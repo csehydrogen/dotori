@@ -9,7 +9,7 @@
 namespace dotori {
 struct ResponseRequest {
     Request request;
-    bool stream = false, parallel = true;
+    bool stream = false;
     // The model has a flat tool list. Keep wire names for Responses output and authorization.
     struct Tool {
         std::string ns, name;
