@@ -12,6 +12,7 @@ struct Options {
     bool cache = true;
     unsigned slots = 1;
     unsigned kv_pages = 0; // Optional lower cap for testing constrained pools.
+    bool wait_for_first_batch = false; // Tests can queue one request per slot before the first admission.
 };
 
 // Concurrent callers share one Metal worker. Each caller runs its own sink.

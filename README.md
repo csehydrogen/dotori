@@ -116,6 +116,8 @@ Dotori preserves completed reasoning by default when clients replay the returned
 - **Responses** returns a `reasoning` item with `reasoning_text` content before the assistant message or function calls. Keep it in order, including across tool results. The default `reasoning.context` and `auto` both select `all_turns`. Set `current_turn` to use only reasoning since the last user message.
 - **Chat Completions** uses `reasoning_content` on assistant messages. When streaming, copy that delta field into the assembled assistant message. Clients that omit it replay only the answer.
 
+An interrupted Responses stream can leave a completed reasoning item without its assistant message or tool call. Dotori ignores that item when replaying the conversation, so the next turn can proceed.
+
 Reasoning is plaintext. Clients and request logs may retain sensitive content. Dotori tokenizes replayed text as ordinary input, so literal control markers remain text. Earlier encrypted items must be omitted when resuming an old history.
 
 ### Prompt cache
@@ -126,7 +128,7 @@ During [Codex compaction](docs/sessions.md#context-and-compaction), Dotori can r
 
 Dotori saves the recurrent state and convolution history before the final prompt chunk. A matching request restores the longest available checkpoint and processes the remaining tokens for fresh logits. Speculative decoding matches one extra input token already consumed by the draft.
 
-Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. A speculative draft that trails the target cannot supply that checkpoint.
+Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. Repeating the same continuation refreshes its existing checkpoint. A speculative draft that trails the target cannot supply that checkpoint.
 
 All sessions share one pool of FP32 attention pages. A checkpoint references those pages and stores its token IDs and about 30 MiB of recurrent state in additional pool pages. Appending to a shared partial page copies that page first. A complete page stays shared across matching live requests and checkpoints.
 

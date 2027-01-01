@@ -149,13 +149,13 @@ void input_messages(const Json& input, Request& request, bool current_turn, cons
             throw std::invalid_argument("Unsupported input item: " + type.substr(0, 80));
         }
         if (!reasoning.empty()) {
-            require(messages.back().role == "assistant",
-                    "Expected an assistant message or call after reasoning.");
-            if (pos >= replay_from) messages.back().reasoning = std::move(reasoning);
+            // An interrupted stream can leave a completed reasoning item
+            // without its assistant message. Never carry it into a later turn.
+            if (messages.back().role == "assistant" && pos >= replay_from)
+                messages.back().reasoning = std::move(reasoning);
             reasoning.clear();
         }
     }
-    require(reasoning.empty(), "Expected an assistant message or call after reasoning.");
     require(pending.empty(), "Missing tool output for a call.");
 }
 
@@ -287,6 +287,7 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result, bool curre
         add_tools(tools, &loaded);
         return Json{{"loaded_tools", std::move(loaded)}}.dump();
     });
+    require(messages.size() > prefix, "Input must include a message or call.");
     require(result.required.empty() || !result.tools.empty(), "tool_choice requires an available function.");
     if (!specs.empty()) request.tools_json = specs.dump();
     if (result.tools.empty()) {

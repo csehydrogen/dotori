@@ -807,6 +807,21 @@ struct Nano::Impl {
         // A speculative prefill at row pos-1 already consumed token pos.
         const U key_size = scoped ? U(seq.prompt.size()) : pos + unsigned(seq.speculate);
         if (key_size > seq.prompt.size() + seq.decoded.size()) return;
+        const auto input = std::span(seq.prompt).first(std::min<size_t>(key_size, seq.prompt.size()));
+        const auto generated = std::span(seq.decoded).first(key_size - input.size());
+        if (!generated.empty()) {
+            // A retry cannot hit its longer continuation during prefill. Promote
+            // an exact match before making room for another recurrent snapshot.
+            auto hit = std::ranges::find_if(prefixes, [&](const Prefix& p) {
+                return p.pos == pos && p.speculate == seq.speculate && p.key.size() == key_size &&
+                       std::ranges::equal(p.key.first(input.size()), input) &&
+                       std::ranges::equal(p.key.subspan(input.size()), generated);
+            });
+            if (hit != prefixes.end()) {
+                prefixes.splice(prefixes.begin(), prefixes, hit);
+                return;
+            }
+        }
         constexpr size_t recurrent_bytes = 32ull * (state_size + conv_size) * sizeof(float);
         const U count =
             U((recurrent_bytes + key_size * sizeof(int) + pool.page_bytes() - 1) / pool.page_bytes());
@@ -822,9 +837,8 @@ struct Nano::Impl {
             for (U i = 0; i < count; ++i)
                 prefix.snapshot.push_back(pool.take(false));
             auto* key = reinterpret_cast<int*>(pool.data(prefix.snapshot.front()));
-            const size_t prompt = std::min<size_t>(seq.prompt.size(), key_size);
-            std::copy_n(seq.prompt.begin(), prompt, key);
-            if (key_size > prompt) std::copy_n(seq.decoded.begin(), key_size - prompt, key + prompt);
+            std::ranges::copy(input, key);
+            std::ranges::copy(generated, key + input.size());
             prefix.key = {key, key_size};
             recurrent(*seq.state, prefix, true);
             if (scoped) {
@@ -893,7 +907,9 @@ struct Nano::Impl {
         }
         if (wait_for_branch(prompt, seq.speculate, p.rank.reusable)) return false;
         p.claim.held = pages_for(U(prompt.size()));
-        p.claim.limit = pages_for(std::min(generation_limit(), U(prompt.size()) + seq.remaining));
+        // Prefill produces the first sample. Even two-row verification never
+        // feeds the last permitted sample back into the target.
+        p.claim.limit = pages_for(std::min(generation_limit(), U(prompt.size()) + seq.remaining) - 1);
         if (p.hit != prefixes.end())
             p.claim.pages = std::span(p.hit->pages).first(p.hit->pos / KvPool::tokens);
         return fits(nullptr, p.claim, &p.rank.incremental);
@@ -1096,6 +1112,10 @@ struct Nano::Impl {
             free.push_back(&state);
         Jobs waiting;
         active.reserve(opt.slots);
+        if (opt.wait_for_first_batch) {
+            std::unique_lock lock(mutex);
+            changed.wait(lock, [&] { return shutdown || pending.size() >= opt.slots; });
+        }
         while (true) {
             {
                 std::unique_lock lock(mutex);

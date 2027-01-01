@@ -394,9 +394,38 @@ class HttpTest(Fixture):
         for invalid in ([{**minimal, "encrypted_content": "unsupported"}, visible],
                         [{**minimal, "status": "in_progress"}, visible],
                         [{"type": "reasoning", "summary": []}, visible],
-                        [reasoning], [reasoning, user], [reasoning, reasoning, visible],
+                        [reasoning, reasoning, visible],
                         [call, reasoning, tool_result(call)]):
             self.call(response([user, *invalid]), 400, RESPONSES)
+
+    def test_interrupted_reasoning_replay(self):
+        # Codex persists completed items. Interrupt the stream after the
+        # first text delta, before the assistant message is complete.
+        events = self.events(response("reasoning:text"))
+        first = next(i for i, e in enumerate(events) if e["type"] == "response.output_text.delta")
+        orphan, = [e["item"] for e in events[:first] if e["type"] == "response.output_item.done"]
+        self.assertEqual(orphan["type"], "reasoning")
+        user = {"role": "user", "content": "reasoning:history"}
+        assistant = {"role": "assistant", "content": "Another response"}
+
+        def replay(history, expected="none", **options):
+            message, = self.call(response(history, **options), path=RESPONSES)["output"]
+            self.assertEqual(message["content"][0]["text"], expected)
+
+        replay([user, orphan])
+        replay([user, orphan, user])
+        replay([user, orphan, user], reasoning={"context": "current_turn"})
+        for role in ("user", "developer", "system"):
+            replay([user, orphan, {"role": role, "content": "Next"}, assistant, user])
+
+        # Preserve earlier complete turns while dropping the orphan on compaction.
+        turn = dict(installation_id="app", session_id="session", thread_id="thread",
+                    context_window_id="window", request_kind="compaction")
+        replay([user, *events[-1]["response"]["output"], user, orphan, user], "text",
+               client_metadata={"x-codex-turn-metadata": json.dumps(turn)})
+
+        self.call(response([orphan]), 400, RESPONSES)
+        self.call(response([user, {**orphan, "status": "in_progress"}, user]), 400, RESPONSES)
 
     def test_responses_silent_prefill(self):
         events = self.events(response("silent"))

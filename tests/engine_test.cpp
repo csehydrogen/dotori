@@ -1,7 +1,10 @@
 #include "dotori/nano.hpp"
+#include <algorithm>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <tuple>
+#include <utility>
 
 using namespace dotori;
 
@@ -220,16 +223,34 @@ void paged_prefix(Options options) {
     std::cout << "Paged prefix and text-only generation checks passed\n";
 }
 
+// The first admission waits for both submissions, regardless of CPU timing.
+std::pair<Stats, Stats> first_pair(Nano& model, const Request& a, const Request& b) {
+    auto sink = [](std::string_view) { return true; };
+    auto other = std::async(std::launch::async, [&] { return model.generate(a, sink); });
+    auto here = model.generate(b, sink);
+    return {other.get(), here};
+}
+
 void concurrent_growth(Options options) {
-    // Each prompt starts in one page and finishes in three. With four
-    // pages, both may start but only one can grow past the first page.
     options.kv_pages = 4;
     options.slots = 2;
     options.cache = false;
+    options.wait_for_first_batch = true;
     Nano model(options);
     Request r;
     r.temperature = 0;
     r.messages = {{"user", "Count from 1 to 300. One integer per line."}};
+
+    // The 28 prompt rows and 484 committed output rows fit exactly in
+    // two pages. Reserving the final sample would stall one decoder.
+    r.max_tokens = 485;
+    auto [a, b] = first_pair(model, r, r);
+    for (const auto& stats : {a, b})
+        if (stats.prompt_tokens != 28 || stats.completion_tokens != r.max_tokens || stats.peak_batch != 2 ||
+            stats.kv_stalls)
+            throw std::runtime_error("unnecessary KV reservation at the page boundary");
+
+    // With three pages each, both may start but only one can grow first.
     r.max_tokens = 512;
     std::string left, right;
     Stats second;
@@ -247,6 +268,49 @@ void concurrent_growth(Options options) {
         left != right)
         throw std::runtime_error("failed to pause and resume concurrent KV growth");
     std::cout << "Concurrent KV growth and resume checks passed\n";
+}
+
+void branch_and_retry(Options options) {
+    options.kv_pages = 19;
+    options.slots = 2;
+    options.wait_for_first_batch = true;
+    Nano model(options);
+    // The prompts diverge after the first page, well before either final
+    // prompt chunk. Only an in-flight branch checkpoint can cover both.
+    auto branch = [](std::string color) {
+        std::string text;
+        for (int i = 0; i < 256; ++i)
+            text += " gold";
+        for (int i = 0; i < 192; ++i)
+            text += color;
+        Request r;
+        r.messages = {{"user", text}};
+        r.max_tokens = 1;
+        return r;
+    };
+    auto [a, b] = first_pair(model, branch(" blue"), branch(" green"));
+    if (std::min(a.cached_tokens, b.cached_tokens) != 0 || std::max(a.cached_tokens, b.cached_tokens) != 256)
+        throw std::runtime_error("missed the common branch checkpoint");
+
+    // Eight pages keep an unrelated session warm. Nine hold the committed
+    // continuation, leaving exactly two live pages for its deterministic retry.
+    Request unrelated, retry;
+    unrelated.temperature = retry.temperature = 0;
+    std::string text;
+    for (int i = 0; i < 100; ++i)
+        text += " red";
+    unrelated.messages = {{"user", text}};
+    unrelated.max_tokens = 1;
+    retry.messages = {{"user", "Count from 1 to 300. One integer per line."}};
+    retry.max_tokens = 288;
+    auto sink = [](std::string_view) { return true; };
+    model.generate(unrelated, sink);
+    for (int i = 0; i < 2; ++i)
+        if (model.generate(retry, sink).completion_tokens != retry.max_tokens)
+            throw std::runtime_error("retry did not reach the continuation checkpoint");
+    if (model.generate(unrelated, sink).cached_tokens != 96)
+        throw std::runtime_error("duplicate continuation evicted an unrelated prefix");
+    std::cout << "Branch checkpoint and duplicate continuation checks passed\n";
 }
 
 void memory_pressure(Options options) {
@@ -352,6 +416,7 @@ int main(int argc, char** argv) try {
         shared_catalog_removal(model);
     }
     concurrent_growth(options);
+    branch_and_retry(options);
     memory_pressure(options);
     paged_prefix(options);
     if (argc == 3) {

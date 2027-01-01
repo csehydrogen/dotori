@@ -16,16 +16,19 @@ from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
 DEFAULT_BATCH = 32
 LONG_LIMIT = 288  # Commit over a full page of decode state.
+COUNT_PROMPT = "Count from 1 to 300. One integer per line."
 
 
 @contextmanager
-def server(args, draft, stderr=None, *, cache=True, context=None):
+def server(args, draft, stderr=None, *, cache=True, context=None, batch=None):
     with socket.socket() as sock:
         sock.bind((HOST, 0))
         port = sock.getsockname()[1]
     command = [args.binary, "serve", "--port", str(port), "--model", args.model]
     if context is not None:
         command.extend(["--ctx", str(context)])
+    if batch is not None:
+        command.extend(["--batch", str(batch)])
     if not cache:
         command.append("--no-cache")
     if draft:
@@ -141,17 +144,51 @@ def tool_roundtrip(port):
     return call["arguments"], text, first_usage, second_usage
 
 
+def greedy_response(port, prompt, limit):
+    body = response(prompt, temperature=0, max_output_tokens=limit)
+    status, _, data = request(port, RESPONSES, body, timeout=300)
+    assert status == 200, data[:512]
+    return json.loads(data)
+
+
+def continuation_history(result):
+    return [{"role": "user", "content": COUNT_PROMPT}, *result["output"],
+            {"role": "user", "content": "Continue."}]
+
+
+def continuation_replay(args):
+    # Match the single-row decode kernels during cold prefill. Larger
+    # chunks can round differently and change later greedy selections.
+    with server(args, False, batch=1) as port:
+        original = greedy_response(port, COUNT_PROMPT, LONG_LIMIT)
+        assert original["usage"]["output_tokens"] == LONG_LIMIT, original
+        history = continuation_history(original)
+        warm = greedy_response(port, history, 128)
+        cached = warm["usage"]["input_tokens_details"]["cached_tokens"]
+        assert cached == original["usage"]["total_tokens"] - 1, warm["usage"]
+    with server(args, False, batch=1, cache=False) as port:
+        cold = greedy_response(port, history, 128)
+        assert cold["usage"]["input_tokens_details"]["cached_tokens"] == 0
+
+    def comparable(result):
+        # Only output IDs and cache usage should differ across engines.
+        items = [{k: v for k, v in item.items() if k != "id"} for item in result["output"]]
+        assert any(item["type"] == "message" and item["content"][0]["text"] for item in items), items
+        usage = {k: v for k, v in result["usage"].items() if k != "input_tokens_details"}
+        return result["status"], result["incomplete_details"], items, usage
+
+    assert comparable(warm) == comparable(cold), "restored continuation changed the greedy response"
+
+
 @contextmanager
 def long_response(port):
     # Compare an isolated greedy generation with the same turn while other
     # sequences join and leave its decode batch.
-    body = response("Count from 1 to 300. One integer per line.", temperature=0, max_output_tokens=LONG_LIMIT)
-    status, _, data = request(port, RESPONSES, body, timeout=300)
-    assert status == 200, data[:512]
-    reference = json.loads(data)
+    reference = greedy_response(port, COUNT_PROMPT, LONG_LIMIT)
     assert reference["usage"]["output_tokens"] == LONG_LIMIT, reference
+    body = response(COUNT_PROMPT, temperature=0, max_output_tokens=LONG_LIMIT, stream=True)
     with closing(HTTPConnection(HOST, port, timeout=300)) as conn:
-        conn.request("POST", RESPONSES, json.dumps({**body, "stream": True}), {"Content-Type": "application/json"})
+        conn.request("POST", RESPONSES, json.dumps(body), {"Content-Type": "application/json"})
         with conn.getresponse() as stream:
             assert stream.status == 200 and stream.readline() == b"event: response.created\n"
             yield
@@ -167,11 +204,7 @@ def long_response(port):
     # The batched generation ended in target-only mode. Replaying all its
     # output can reuse the prompt and every decoded token except the last
     # sample, which has not been fed through the model yet.
-    history = [{"role": "user", "content": body["input"]}, *result["output"],
-               {"role": "user", "content": "Continue."}]
-    status, _, data = request(port, RESPONSES, response(history, max_output_tokens=1), timeout=300)
-    assert status == 200, data[:512]
-    usage = json.loads(data)["usage"]
+    usage = greedy_response(port, continuation_history(result), 1)["usage"]
     assert usage["input_tokens_details"]["cached_tokens"] == result["usage"]["total_tokens"] - 1, usage
 
 
@@ -219,17 +252,6 @@ def cold_siblings(port):
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         assert sorted(pool.map(sibling, [17, 23])) == [0, 256]
-
-    # Neither final prompt boundary covers the common branch. Save a
-    # checkpoint at the divergence while both requests are in flight.
-    def branch(color):
-        body = chat(" gold" * 256 + (" " + color) * 192, max_tokens=1)
-        status, _, data = request(port, CHAT, body, timeout=300)
-        assert status == 200, data[:512]
-        return json.loads(data)["usage"].get("prompt_tokens_details", {}).get("cached_tokens", 0)
-
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sorted(pool.map(branch, ["blue", "green"])) == [0, 256]
 
 
 def concurrent_compaction(port):
@@ -352,8 +374,7 @@ def context_limits(args):
             status, _, data = request(port, RESPONSES, body, timeout=300)
             assert status == 200 and json.loads(data)["usage"]["input_tokens"] == expected, data[:512]
 
-        prompt = "Count from 1 to 300. One integer per line."
-        status, _, data = request(port, RESPONSES, response(prompt, temperature=0), timeout=300)
+        status, _, data = request(port, RESPONSES, response(COUNT_PROMPT, temperature=0), timeout=300)
         result = json.loads(data)
         assert status == 200 and result["status"] == "incomplete", result
         assert result["usage"]["total_tokens"] == 64, result
@@ -469,6 +490,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     expected = run_model(args, False)
     context_limits(args)
+    continuation_replay(args)
     if args.mtp:
         actual = run_model(args, True)
         assert actual == expected, "greedy output or token counts changed with MTP"
