@@ -44,8 +44,7 @@ static std::string read_file(const std::string& path) {
     return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
-static void make_fixture(unsigned char* data, Format f) {
-    constexpr U size = rows * experts * width;
+static void make_fixture(unsigned char* data, Format f, U size) {
     for (U i = 0; i < size / f.span * f.bytes; i++)
         data[i] = randbyte(i);
     for (U i = 0; i < size / f.span; i++) {
@@ -88,7 +87,7 @@ static void check(GPU& gpu, Format f) {
     auto* raw = static_cast<unsigned char*>(gpu.host(w));
     auto* index = static_cast<U*>(gpu.host(ids));
     auto* weights = static_cast<float*>(gpu.host(decoded));
-    make_fixture(raw, f);
+    make_fixture(raw, f, samples);
     std::iota(index, index + rows * experts, 0u);
     gpu.launch("dotori_embed", {(width + 1023) / 1024, rows * experts}, 128,
                {w, ids, decoded, Arg(width, rows * experts, rows * experts, f.type)});
@@ -194,7 +193,7 @@ static void check(GPU& gpu, Format f) {
                 gpu.finish();
                 const std::vector<float> expected(b, b + n * d * nr);
                 for (U r : {2u, 4u, 8u}) {
-                    if ((r == 8) != (n >= 4)) continue;
+                    if ((r == 8) != (mode && n >= 2)) continue;
                     // Only the four-row kernel requires a larger nominal shape.
                     auto op = vector_projection(width, r == 4 ? 4096u : d, n, f.type, mode ? routes : 0);
                     const auto name = "dotori_decode" + std::to_string(r) + std::to_string(mode ? 1 : n);
@@ -239,6 +238,37 @@ static void check(GPU& gpu, Format f) {
             }
     }
     std::cout << "GGUF type " << f.type << " OK, max normalized absolute error " << peak << "\n";
+}
+
+// Use the actual projection shapes and ten routes, but just two weight banks.
+// One-hot inputs make the comparison with the vector projection exact.
+static void check_expert_shape(GPU& gpu, Format f, bool down) {
+    constexpr U top = 10, tokens = 3, assignments = top * tokens;
+    const U k = down ? 4096 : 768, channels = down ? 768 : 4096;
+    const U samples = 2 * channels * k, outputs = assignments * channels;
+    const U inputs = down ? assignments : tokens;
+    auto w = gpu.allocate(samples / f.span * f.bytes), x = gpu.allocate(inputs * k * sizeof(float));
+    auto y = gpu.allocate(outputs * sizeof(float)), ids = gpu.allocate(assignments * sizeof(U));
+    auto map = gpu.allocate((1 + 18 * assignments) * sizeof(U));
+    make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, samples);
+    auto* a = static_cast<float*>(gpu.host(x));
+    auto* b = static_cast<float*>(gpu.host(y));
+    auto* index = static_cast<U*>(gpu.host(ids));
+    std::fill_n(a, inputs * k, 0.f);
+    for (U i = 0; i < inputs; ++i)
+        a[i * k + i * (k - 1) / (inputs - 1)] = 1.f;
+    std::fill_n(index, assignments, 0u);
+    index[0] = 1; // One singleton and two tiles for the other expert.
+    const Arg p(k, channels, tokens, f.type), e(top, down);
+    gpu.launch("dotori_gemv", {channels / 4, top, tokens}, 128, {w, x, y, p, ids, e});
+    gpu.finish();
+    const std::vector<float> expected(b, b + outputs);
+    std::fill_n(b, outputs, std::numeric_limits<float>::quiet_NaN());
+    gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+    gpu.launch("dotori_gemm_routed", {channels / 32, assignments}, 128, {w, x, y, p, ids, e, map});
+    gpu.finish();
+    if (!std::equal(expected.begin(), expected.end(), b))
+        throw std::runtime_error("specialized expert projection differs from GEMV");
 }
 
 // Exercise all 512 expert indices, a partial K tile, a four-row projection,
@@ -286,8 +316,13 @@ int main(int argc, char** argv) try {
     GPU gpu("#include <metal_stdlib>\nusing namespace metal;\n" + read_file(dir + "/iq_tables.metal") + "\n" +
             read_file(dir + "/linear.metal"));
     std::cout << gpu.name() << "\n";
-    for (auto f : formats)
+    for (auto f : formats) {
         check(gpu, f);
+        if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
+            check_expert_shape(gpu, f, false);
+            check_expert_shape(gpu, f, true);
+        }
+    }
     check_routing(gpu);
     return 0;
 } catch (const std::exception& e) {

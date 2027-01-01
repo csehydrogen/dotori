@@ -492,8 +492,8 @@ inline void dense(device const uchar *w, device const float *x, device float *y,
 // and stages one input row. Both 32-column products retain their original
 // accumulation order, with one pair of barriers around the two products.
 template <Format F>
-inline void routed_iq(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
-                      device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
+inline void iq_tile(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
+                    device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
     using namespace mpp::tensor_ops;
     const uint expert = tile[0];
     const uint n = tile[1];
@@ -528,6 +528,7 @@ inline void routed_iq(device const uchar *w, device const float *x, device float
                                                  matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<problem, execution_simdgroups<4>> op;
     auto partial = op.template get_destination_cooperative_tensor<decltype(a0),decltype(b0),float>();
+    #pragma clang loop unroll_count(2)
     for (uint k = 0; k < p.x; k += 64) {
         const uint col = k + panel*32 + part;
         for (uint j = 0; j < 2; j++) {
@@ -548,6 +549,18 @@ inline void routed_iq(device const uchar *w, device const float *x, device float
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint j = tid/32; j < n; j += 4)
         y[ulong(tile[2+j])*p.y + row + tid%32] = arena[j*32 + tid%32];
+}
+
+// Give the compiler constant strides, loop bounds and routing mode for Nano's
+// two expert projections. Other shapes use the same arithmetic with runtime sizes.
+template <Format F>
+inline void routed_iq(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
+                      device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
+    if (p.x == 768 && p.y == 4096 && e.x == 10 && e.y == 0)
+        return iq_tile<F>(w, x, y, uint4(768,4096,p.z,p.w), uint2(10,0), tile, row, tid, single, arena);
+    if (p.x == 4096 && p.y == 768 && e.x == 10 && e.y == 1)
+        return iq_tile<F>(w, x, y, uint4(4096,768,p.z,p.w), uint2(10,1), tile, row, tid, single, arena);
+    return iq_tile<F>(w, x, y, p, e, tile, row, tid, single, arena);
 }
 
 } // namespace dotlinear

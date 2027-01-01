@@ -35,7 +35,7 @@ constexpr Dispatch vector_projection(uint32_t cols, uint32_t rows, uint32_t toke
         // Routed vectors have independent expert IDs, so each needs its own grid slice.
         const uint32_t vectors = routes ? 1 : tokens;
         const uint32_t slices = routes ? tokens : 1;
-        if (routes && tokens >= 4 && rows % 8 == 0)
+        if (routes && tokens >= 2 && rows % 8 == 0)
             return {"dotori_decode81", {(rows + 31) / 32, experts, slices}};
         if (rows >= 4096) return {four[vectors - 1], {(rows + 15) / 16, experts, slices}};
         return {two[vectors - 1], {(rows + 7) / 8, experts, slices}};
