@@ -285,6 +285,8 @@ kernel void proj_decode(device const uchar *w [[buffer(0)]], device const float4
     uint token = e.y ? flat : g.z;
     uint id = e.x ? ids[flat] : 0;
     switch (p.w) {
+        case IQ2XXS: decode_rows<IQ2XXS,R,T>(w,x,y,p,token,flat,id,row,lane); break;
+        case IQ2S: decode_rows<IQ2S,R,T>(w,x,y,p,token,flat,id,row,lane); break;
         case IQ3S: decode_rows<IQ3S,R,T>(w,x,y,p,token,flat,id,row,lane); break;
         case IQ3XXS: decode_rows<IQ3XXS,R,T>(w,x,y,p,token,flat,id,row,lane); break;
         case IQ4XS: decode_rows<IQ4XS,R,T>(w,x,y,p,token,flat,id,row,lane); break;
@@ -298,6 +300,7 @@ template [[host_name("dotori_decode23")]] kernel decltype(proj_decode<2,3>) proj
 template [[host_name("dotori_decode41")]] kernel decltype(proj_decode<4,1>) proj_decode<4,1>;
 template [[host_name("dotori_decode42")]] kernel decltype(proj_decode<4,2>) proj_decode<4,2>;
 template [[host_name("dotori_decode43")]] kernel decltype(proj_decode<4,3>) proj_decode<4,3>;
+template [[host_name("dotori_decode81")]] kernel decltype(proj_decode<8,1>) proj_decode<8,1>;
 
 // Each record in the transient routing map holds the expert number, the
 // number of rows, and up to 16 original token-route indices. Assignment
@@ -339,6 +342,53 @@ kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
 
 namespace dotlinear {
 
+// Dense 32x32 tiles need no gather, padding or scatter. Two consecutive
+// half-precision panels fit in the same 8 KiB as one float panel.
+template <Format F, typename T>
+inline void full_tile(device const uchar *w, device const float *x, device float *y,
+                      uint4 p, uint row, uint first, uint tid, threadgroup float *arena) {
+    using namespace mpp::tensor_ops;
+    constexpr uint panels = sizeof(float) / sizeof(T);
+    constexpr uint tile = 32 * 32;
+    const uint step = stride(p.x, F);
+    auto scratch = reinterpret_cast<threadgroup T *>(arena);
+    auto out = tensor(y, dextents<int,2>(p.y,p.z)).slice(row,first);
+    using Input = decltype(tensor(scratch, dextents<int,2>(32,32)));
+    constexpr auto problem = matmul2d_descriptor(32,32,32,false,true,false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<problem, execution_simdgroups<4>> op;
+    auto partial = op.template get_destination_cooperative_tensor<Input,Input,float>();
+    w += ulong(row) * step;
+    x += ulong(first) * p.x;
+    for (uint k = 0; k < p.x; k += 32*panels) {
+        #pragma unroll
+        for (uint i = tid; i < 128*panels; i += 128) {
+            const uint r = i / (4*panels);
+            const uint part = (i % 4) * 8;
+            const uint panel = (i / 4) % panels;
+            const uint col = k + 32*panel + part;
+            auto dst = scratch + 2*tile*panel + 32*r + part;
+            auto weights = reinterpret_cast<threadgroup vec<T,4> *>(dst);
+            auto inputs = reinterpret_cast<threadgroup vec<T,4> *>(dst + tile);
+            auto in = reinterpret_cast<device const float4 *>(x + r*p.x + col);
+            Octet v = unpack(w + r*step, col, p.x, F);
+            weights[0] = vec<T,4>(v.lo);
+            weights[1] = vec<T,4>(v.hi);
+            inputs[0] = vec<T,4>(in[0]);
+            inputs[1] = vec<T,4>(in[1]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint i = 0; i < panels; i++) {
+            auto b = tensor(scratch + 2*tile*i, dextents<int,2>(32,32));
+            auto a = tensor(scratch + 2*tile*i + tile, dextents<int,2>(32,32));
+            op.run(a, b, partial);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    partial.store(out);
+}
+
 // Decode each 32x32 weight tile once for a full dense batch (M=32).
 // Routed tiles retain the 16 assignment layout of the grouping pass.
 template <uint M, Format F, typename T>
@@ -346,6 +396,10 @@ inline void matmul(device const uchar *w, device const float *x, device float *y
                    uint expert, uint row, uint first, uint n, device const uint *scatter, uint tid,
                    threadgroup float *arena) {
     using namespace mpp::tensor_ops;
+    if constexpr (M == 32) {
+        if (n == M && row + 32 <= p.y && p.x % 64 == 0)
+            return full_tile<F,T>(w, x, y, p, row, first, tid, arena);
+    }
     threadgroup T *weights = reinterpret_cast<threadgroup T *>(arena);
     threadgroup T *inputs = weights + 1024;
     // The barrier after the last K step frees the input tile for the result.
@@ -433,13 +487,80 @@ inline void dense(device const uchar *w, device const float *x, device float *y,
     op.run(a, b, c);
 }
 
+// Full IQ tiles use 64 consecutive columns per load. The 128 threads form
+// 16 sets of eight, one per assignment. Each set unpacks two output rows
+// and stages one input row. Both 32-column products retain their original
+// accumulation order, with one pair of barriers around the two products.
 template <Format F>
-inline void singleton(device const uchar *w, device const float *x, device float *y,
-                      uint4 p, uint2 e, uint flat, uint expert, uint row, uint tid) {
-    uint token = e.y ? flat : flat / e.x;
-    auto input = reinterpret_cast<device const float4 *>(x);
-    for (uint j = (tid / 32) * 4; j < 32; j += 16)
-        decode_rows<F,4,1>(w, input, y, p, token, flat, expert, row+j, tid%32);
+inline void iq_tile(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
+                    device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
+    using namespace mpp::tensor_ops;
+    const uint expert = tile[0];
+    const uint n = tile[1];
+    if (single) {
+        const uint flat = tile[2];
+        const uint token = e.y ? flat : flat / e.x;
+        decode_rows<F,8,1>(w, reinterpret_cast<device const float4 *>(x), y, p, token, flat,
+                           expert, row + (tid/32)*8, tid%32);
+        return;
+    }
+
+    const uint r = tid / 8;
+    const uint part = 8 * (tid % 4);
+    const uint panel = (tid / 4) % 2;
+    const uint flat = r < n ? tile[2 + r] : 0;
+    const uint token = e.y ? flat : flat / e.x;
+    const uint step = stride(p.x, F);
+    w += (ulong(expert)*p.y + row + r)*step;
+    x += ulong(token)*p.x;
+    // Two 32x32 weight tiles and two 16x32 activation tiles fit in 6 KiB.
+    auto scratch = reinterpret_cast<threadgroup half *>(arena);
+    constexpr uint weight_count = 32 * 32;
+    constexpr uint span = weight_count + 16 * 32;
+    constexpr uint half_rows = 16 * 32 / 4; // 16 rows in half4 units
+    auto dst = reinterpret_cast<threadgroup half4 *>(scratch + panel*span + r*32 + part);
+    auto input = dst + weight_count / 4;
+    auto a0 = tensor(scratch + weight_count, dextents<int,2>(32,16));
+    auto b0 = tensor(scratch, dextents<int,2>(32,32));
+    auto a1 = tensor(scratch + span + weight_count, dextents<int,2>(32,16));
+    auto b1 = tensor(scratch + span, dextents<int,2>(32,32));
+    constexpr auto problem = matmul2d_descriptor(16,32,32,false,true,false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<problem, execution_simdgroups<4>> op;
+    auto partial = op.template get_destination_cooperative_tensor<decltype(a0),decltype(b0),float>();
+    #pragma clang loop unroll_count(2)
+    for (uint k = 0; k < p.x; k += 64) {
+        const uint col = k + panel*32 + part;
+        for (uint j = 0; j < 2; j++) {
+            const Octet v = unpack(w + j*16*step, col, p.x, F);
+            dst[j*half_rows] = half4(v.lo);
+            dst[j*half_rows + 1] = half4(v.hi);
+        }
+        auto in = reinterpret_cast<device const float4 *>(x + col);
+        input[0] = r < n ? half4(in[0]) : half4(0);
+        input[1] = r < n ? half4(in[1]) : half4(0);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        op.run(a0, b0, partial);
+        op.run(a1, b1, partial);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    auto c = tensor(arena, dextents<int,2>(32,16));
+    partial.store(c);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = tid/32; j < n; j += 4)
+        y[ulong(tile[2+j])*p.y + row + tid%32] = arena[j*32 + tid%32];
+}
+
+// Give the compiler constant strides, loop bounds and routing mode for Nano's
+// two expert projections. Other shapes use the same arithmetic with runtime sizes.
+template <Format F>
+inline void routed_iq(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
+                      device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
+    if (p.x == 768 && p.y == 4096 && e.x == 10 && e.y == 0)
+        return iq_tile<F>(w, x, y, uint4(768,4096,p.z,p.w), uint2(10,0), tile, row, tid, single, arena);
+    if (p.x == 4096 && p.y == 768 && e.x == 10 && e.y == 1)
+        return iq_tile<F>(w, x, y, uint4(4096,768,p.z,p.w), uint2(10,1), tile, row, tid, single, arena);
+    return iq_tile<F>(w, x, y, p, e, tile, row, tid, single, arena);
 }
 
 } // namespace dotlinear
@@ -450,7 +571,7 @@ kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float 
                         device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
                         device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
                         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
-    threadgroup float arena[2048];
+    alignas(16) threadgroup float arena[2048];
     const uint row = g.x * 32;
     const uint first = g.y * 32;
     if (row >= p.y || first >= p.z) return;
@@ -474,23 +595,23 @@ kernel void dotori_gemm_routed(device const uchar *w [[buffer(0)]], device const
                                constant uint2 &e [[buffer(5)]], device const uint *map [[buffer(6)]],
                                uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     if (g.y >= map[0]) return;
-    threadgroup float arena[1536];
+    alignas(8) threadgroup float arena[1536];
     device const uint *tile = map + 1 + 18*g.y;
     const uint row = 32*g.x;
     // Each expert has consecutive tiles. All its rows must use the same
     // precision, even when atomic scatter leaves a one-row tail at 16k+1.
     // Only an expert with exactly one assignment can use the vector path.
-    if (tile[1] == 1 && (g.y == 0 || map[1 + 18 * (g.y - 1)] != tile[0])) {
-        // Full quantized tiles can share one input load across four rows.
-        if (row + 32 <= p.y && p.x % 256 == 0) {
-            using namespace dotlinear;
-            switch (p.w) {
-                case IQ3S: return singleton<IQ3S>(w,x,y,p,e,tile[2],tile[0],row,tid);
-                case IQ3XXS: return singleton<IQ3XXS>(w,x,y,p,e,tile[2],tile[0],row,tid);
-                case IQ2S: return singleton<IQ2S>(w,x,y,p,e,tile[2],tile[0],row,tid);
-                case IQ2XXS: return singleton<IQ2XXS>(w,x,y,p,e,tile[2],tile[0],row,tid);
-            }
+    const bool single = tile[1] == 1 && (g.y == 0 || map[1 + 18 * (g.y - 1)] != tile[0]);
+    if (row + 32 <= p.y && p.x % 256 == 0) {
+        using namespace dotlinear;
+        switch (p.w) {
+            case IQ3S: return routed_iq<IQ3S>(w,x,y,p,e,tile,row,tid,single,arena);
+            case IQ3XXS: return routed_iq<IQ3XXS>(w,x,y,p,e,tile,row,tid,single,arena);
+            case IQ2S: return routed_iq<IQ2S>(w,x,y,p,e,tile,row,tid,single,arena);
+            case IQ2XXS: return routed_iq<IQ2XXS>(w,x,y,p,e,tile,row,tid,single,arena);
         }
+    }
+    if (single) {
         for (uint j = tid / 32; j < 32 && row+j < p.y; j += 4)
             dotlinear::project_row(w, x, y, p, e, tile[2], tile[0], row+j, tid%32);
         return;

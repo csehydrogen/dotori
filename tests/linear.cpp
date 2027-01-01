@@ -44,8 +44,7 @@ static std::string read_file(const std::string& path) {
     return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
-static void make_fixture(unsigned char* data, Format f) {
-    constexpr U size = rows * experts * width;
+static void make_fixture(unsigned char* data, Format f, U size) {
     for (U i = 0; i < size / f.span * f.bytes; i++)
         data[i] = randbyte(i);
     for (U i = 0; i < size / f.span; i++) {
@@ -88,7 +87,7 @@ static void check(GPU& gpu, Format f) {
     auto* raw = static_cast<unsigned char*>(gpu.host(w));
     auto* index = static_cast<U*>(gpu.host(ids));
     auto* weights = static_cast<float*>(gpu.host(decoded));
-    make_fixture(raw, f);
+    make_fixture(raw, f, samples);
     std::iota(index, index + rows * experts, 0u);
     gpu.launch("dotori_embed", {(width + 1023) / 1024, rows * experts}, 128,
                {w, ids, decoded, Arg(width, rows * experts, rows * experts, f.type)});
@@ -104,27 +103,29 @@ static void check(GPU& gpu, Format f) {
         throw std::runtime_error("embedding disagrees with dequantization reference");
     }
 
+    constexpr U dense_size = 65;
+    const U output_size = std::max(cap * rows, dense_size * dense_size) + 1;
     Buffer x = gpu.allocate(cap * width * sizeof(float));
-    Buffer y = gpu.allocate(cap * rows * sizeof(float));
+    Buffer y = gpu.allocate(output_size * sizeof(float));
     Buffer map = gpu.allocate((1 + 18 * cap) * sizeof(U));
     auto* a = static_cast<float*>(gpu.host(x));
     auto* b = static_cast<float*>(gpu.host(y));
     for (U i = 0; i < cap * width; i++)
         a[i] = (int(randbyte(i + 50000)) - 128) / 128.f;
-    // Exactly 17 rows force a one-row tail after a full tile. A different
-    // expert receives just one assignment, so both singleton paths run.
+    // Expert 0 has a one-row tail after a full tile. Expert 5 has just
+    // three assignments, and expert 6 is a true singleton.
     for (U i = 0; i < count; i++) {
         index[i * routes + 0] = i < 17 ? 0 : 1 + (i + 1) % 3;
         index[i * routes + 1] = 1 + i % 3;
-        index[i * routes + 2] = i == 31 ? 6 : 4 + i % 2;
+        index[i * routes + 2] = i == 31 ? 6 : (i < 3 ? 5 : 4);
     }
     double peak = 0;
-    auto project = [&](U n, U channels, U mode) {
+    auto project = [&](U n, U channels, U mode, U cols = width) {
         const U nr = mode ? routes : 1;
         const U tiles = (channels + 31) / 32;
-        const Arg p(width, channels, n, f.type), e(mode ? routes : 0, mode == 2);
+        const Arg p(cols, channels, n, f.type), e(mode ? routes : 0, mode == 2);
         for (U path = 0; path < (mode ? 3u : 2u); path++) {
-            std::fill(b, b + cap * rows, std::numeric_limits<float>::quiet_NaN());
+            std::fill_n(b, output_size, std::numeric_limits<float>::quiet_NaN());
             if (!path) {
                 gpu.launch("dotori_gemv", {(channels + 3) / 4, nr, n}, 128, {w, x, y, p, ids, e});
             } else if (path == 1) {
@@ -144,15 +145,15 @@ static void check(GPU& gpu, Format f) {
                         throw std::runtime_error("routing changed precision across repeated runs");
                 }
             }
-            for (U i = n * nr * channels; i < cap * rows; ++i)
+            for (U i = n * nr * channels; i < output_size; ++i)
                 if (!std::isnan(b[i])) throw std::runtime_error("projection wrote past output");
             for (U i = 0; i < n * nr; i++) {
                 U expert = mode ? index[i] : 0;
-                auto input = a + (mode == 2 ? i : i / nr) * width;
+                auto input = a + (mode == 2 ? i : i / nr) * cols;
                 for (U r = 0; r < channels; r++) {
-                    auto ref = weights + (expert * channels + r) * width;
+                    auto ref = weights + (expert * channels + r) * cols;
                     double sum = 0, norm = 0;
-                    for (U k = 0; k < width; k++) {
+                    for (U k = 0; k < cols; k++) {
                         double term = double(ref[k]) * input[k];
                         sum += term;
                         norm += std::abs(term);
@@ -175,33 +176,99 @@ static void check(GPU& gpu, Format f) {
         project(32, 32, mode);
         project(count, rows, mode);
     }
+    // Exercise full tiles at nonzero offsets beside one-row and one-token tails.
+    project(dense_size, dense_size, 0);
+    // Three Q8_0 blocks leave an unpaired panel even with a full output tile.
+    if (f.type == 8) project(32, 32, 0, 96);
     if (dotori::decode_format(f.type)) {
-        // Reinterpret a prefix as seven 32-row experts to get a whole number
-        // of SIMD tiles. The general path above has already checked GEMV.
-        constexpr U d = 32;
+        // Reinterpret the fixture as smaller experts. The 24-row case
+        // leaves one SIMD group inactive in the eight-row kernel.
         for (U mode = 0; mode <= 2; ++mode) {
             const U nr = mode ? routes : 1;
-            for (U n : {2u, 3u}) {
+            for (U n : {1u, 2u, 3u, 4u, 31u}) {
+                if (!mode && (n == 1 || n > 3)) continue;
+                const U d = n == 4 ? 24 : 32;
                 const Arg p(width, d, n, f.type), e(mode ? routes : 0, mode == 2);
                 gpu.launch("dotori_gemv", {d / 4, nr, n}, 128, {w, x, y, p, ids, e});
                 gpu.finish();
                 const std::vector<float> expected(b, b + n * d * nr);
-                for (U r : {2u, 4u}) {
-                    // Exercise both dispatch widths with the same small weight fixture.
-                    auto op = vector_projection(width, r == 2 ? d : 4096u, n, f.type, mode ? routes : 0);
+                for (U r : {2u, 4u, 8u}) {
+                    if ((r == 8) != (mode && n >= 2)) continue;
+                    // Only the four-row kernel requires a larger nominal shape.
+                    auto op = vector_projection(width, r == 4 ? 4096u : d, n, f.type, mode ? routes : 0);
                     const auto name = "dotori_decode" + std::to_string(r) + std::to_string(mode ? 1 : n);
                     if (op.kernel != name) throw std::runtime_error("expected " + name);
-                    op.groups.x = d / (4 * r);
-                    std::fill_n(b, expected.size(), std::numeric_limits<float>::quiet_NaN());
+                    if (r == 4) op.groups.x = d / (4 * r);
+                    std::fill_n(b, expected.size() + 1, std::numeric_limits<float>::quiet_NaN());
                     gpu.launch(op.kernel, op.groups, 128, {w, x, y, p, ids, e});
                     gpu.finish();
                     if (!std::equal(expected.begin(), expected.end(), b))
                         throw std::runtime_error(name + " differs from GEMV");
+                    if (!std::isnan(b[expected.size()])) throw std::runtime_error(name + " exceeded output");
                 }
             }
         }
     }
+    // Compare the same input in a full dense tile and its one-token remainder.
+    // Multiples of 1/128 alone would conceal a change in activation precision.
+    for (U i = 0; i < width; ++i)
+        a[32 * width + i] = a[i] + 1.f / 4096;
+    std::copy_n(a + 32 * width, width, a);
+    gpu.launch("dotori_gemm", {1, 2}, 128, {w, x, y, Arg(width, 32u, 33u, f.type), ids, Arg(0u, 0u)});
+    gpu.finish();
+    if (!std::equal(b, b + 32, b + 32 * 32))
+        throw std::runtime_error("full dense tile and remainder differ in precision");
+    if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
+        // The input rounds to 1 in half precision. The true singleton keeps
+        // the extra bit, while the 17th row of expert 0 must still use half.
+        constexpr U n = 32, d = 32;
+        constexpr float value = 1.f + 1.f / 4096;
+        std::fill_n(a, n * width, 0.f);
+        for (U i = 0; i < n; ++i)
+            a[i * width] = value;
+        const Arg p(width, d, n, f.type), e(routes, 0);
+        gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+        gpu.launch("dotori_gemm_routed", {1, cap}, 128, {w, x, y, p, ids, e, map});
+        gpu.finish();
+        for (U i = 0; i < n * routes; ++i)
+            for (U r = 0; r < d; ++r) {
+                const float weight = weights[(index[i] * d + r) * width];
+                if (b[i * d + r] != weight * (index[i] == 6 ? value : 1.f))
+                    throw std::runtime_error("wrong precision for routed expert");
+            }
+    }
     std::cout << "GGUF type " << f.type << " OK, max normalized absolute error " << peak << "\n";
+}
+
+// Use the actual projection shapes and ten routes, but just two weight banks.
+// One-hot inputs make the comparison with the vector projection exact.
+static void check_expert_shape(GPU& gpu, Format f, bool down) {
+    constexpr U top = 10, tokens = 3, assignments = top * tokens;
+    const U k = down ? 4096 : 768, channels = down ? 768 : 4096;
+    const U samples = 2 * channels * k, outputs = assignments * channels;
+    const U inputs = down ? assignments : tokens;
+    auto w = gpu.allocate(samples / f.span * f.bytes), x = gpu.allocate(inputs * k * sizeof(float));
+    auto y = gpu.allocate(outputs * sizeof(float)), ids = gpu.allocate(assignments * sizeof(U));
+    auto map = gpu.allocate((1 + 18 * assignments) * sizeof(U));
+    make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, samples);
+    auto* a = static_cast<float*>(gpu.host(x));
+    auto* b = static_cast<float*>(gpu.host(y));
+    auto* index = static_cast<U*>(gpu.host(ids));
+    std::fill_n(a, inputs * k, 0.f);
+    for (U i = 0; i < inputs; ++i)
+        a[i * k + i * (k - 1) / (inputs - 1)] = 1.f;
+    std::fill_n(index, assignments, 0u);
+    index[0] = 1; // One singleton and two tiles for the other expert.
+    const Arg p(k, channels, tokens, f.type), e(top, down);
+    gpu.launch("dotori_gemv", {channels / 4, top, tokens}, 128, {w, x, y, p, ids, e});
+    gpu.finish();
+    const std::vector<float> expected(b, b + outputs);
+    std::fill_n(b, outputs, std::numeric_limits<float>::quiet_NaN());
+    gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
+    gpu.launch("dotori_gemm_routed", {channels / 32, assignments}, 128, {w, x, y, p, ids, e, map});
+    gpu.finish();
+    if (!std::equal(expected.begin(), expected.end(), b))
+        throw std::runtime_error("specialized expert projection differs from GEMV");
 }
 
 // Exercise all 512 expert indices, a partial K tile, a four-row projection,
@@ -249,8 +316,13 @@ int main(int argc, char** argv) try {
     GPU gpu("#include <metal_stdlib>\nusing namespace metal;\n" + read_file(dir + "/iq_tables.metal") + "\n" +
             read_file(dir + "/linear.metal"));
     std::cout << gpu.name() << "\n";
-    for (auto f : formats)
+    for (auto f : formats) {
         check(gpu, f);
+        if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
+            check_expert_shape(gpu, f, false);
+            check_expert_shape(gpu, f, true);
+        }
+    }
     check_routing(gpu);
     return 0;
 } catch (const std::exception& e) {

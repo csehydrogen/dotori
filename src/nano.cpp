@@ -375,8 +375,9 @@ struct Nano::Impl {
         linear(w.matrix("attn_output", 1536, D), attn, update, n);
     }
 
-    void fill_kv(const Weights& w, LayerState& s, U n, U pos, Buffer input) {
+    void fill_kv(const Weights& w, LayerState& s, U n, U pos, Buffer input, Buffer query = {}) {
         gpu.parallel(n >= 8, [&] {
+            if (query.bytes) linear(w.matrix("attn_q", D, 4096), input, query, n);
             linear(w.matrix("attn_k", D, 256), input, rows(s.k, pos, n, 256), n);
             linear(w.matrix("attn_v", D, 256), input, rows(s.v, pos, n, 256), n);
             if (opt.context > 2048) linear(w.matrix("indexer.attn_k", D, 128), input, k, n);
@@ -387,9 +388,9 @@ struct Nano::Impl {
         }
     }
 
-    void prepare_attention(const Weights& w, LayerState& s, U pos, U row, U n) {
+    void prepare_attention(const Weights& w, LayerState& s, U pos, U row, U n, Buffer query = {}) {
         auto input = rows(normed, row, n);
-        fill_kv(w, s, n, pos, input);
+        fill_kv(w, s, n, pos, input, query);
         if (pos + n > 2048) {
             norm(input, w.floats("indexer.q_norm.weight", D), index_norm, n, D,
                  w.floats("indexer.q_norm.bias", D));
@@ -404,16 +405,17 @@ struct Nano::Impl {
         }
     }
     void attention(const Weights& w, Batch batch, U layer, U n) {
-        linear(w.matrix("attn_q", D, 4096), normed, q, n);
         auto& first = batch.front()->state->cache[layer];
         if (batch.size() == 1) {
             // Draft prediction uses hidden rows immediately preceding the target position.
             const U pos = batch.front()->pos - (layer == layers ? n : 0);
-            prepare_attention(w, first, pos, 0, n);
+            prepare_attention(w, first, pos, 0, n, q);
             const bool paired = n >= 8;
             gpu.launch(paired ? "prefill_mqa" : "causal_mqa", {paired ? 8u : 16u, n}, 256,
                        {q, first.k, first.v, selected, attn, pos});
         } else {
+            // Decode queries share a projection, but each sequence has its own KV buffers.
+            linear(w.matrix("attn_q", D, 4096), normed, q, n);
             for (U i = 0; i < n; ++i)
                 prepare_attention(w, batch[i]->state->cache[layer], batch[i]->pos, i, 1);
             // A two-row dispatch still needs valid bindings for the unused third slot.
@@ -435,14 +437,15 @@ struct Nano::Impl {
         gpu.launch("route10", {n}, 256, {router, w.floats("exp_probs_b.bias", 512), id, probs});
         linear(w.matrix("ffn_up_exps", 768, 4096, banks), latent, up, n);
         map("sqrelu", n * routes * 4096, {up});
-        linear(w.matrix("ffn_down_exps", 4096, 768, banks), up, down, n, true);
+        map("sqrelu", n * 4096, {wide});
+        // The routed up projection has already built the map for the down projection.
+        gpu.parallel(n >= 8, [&] {
+            linear(w.matrix("ffn_down_shexp", 4096, D), wide, shared, n);
+            linear(w.matrix("ffn_down_exps", 4096, 768, banks), up, down, n, true);
+        });
         map("merge10", n * 768, {down, probs, merged});
         norm(merged, w.floats("ffn_routed_norm.weight", 768), merged, n, 768);
-        map("sqrelu", n * 4096, {wide});
-        gpu.parallel(n >= 8, [&] {
-            linear(w.matrix("ffn_latent_up", 768, D), merged, update, n);
-            linear(w.matrix("ffn_down_shexp", 4096, D), wide, shared, n);
-        });
+        linear(w.matrix("ffn_latent_up", 768, D), merged, update, n);
         map("sum_rows2", n * D, {shared, update, update});
     }
     void project(const Weights& w, Buffer h, U n, Batch batch) {
