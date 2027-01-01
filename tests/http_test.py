@@ -416,6 +416,50 @@ class HttpTest(Fixture):
         for invalid in (results[:1], results * 2, [{**results[0], "call_id": "unknown"}, results[1]]):
             self.call(response(history + calls + invalid, tools=tools), 400, RESPONSES)
 
+    def test_responses_missing_call_marker(self):
+        tools = [{"type": "function", "name": "exec_command"}, LOOKUP]
+        body = response("bare:parallel", tools=tools)
+        events = self.events(body)
+        self.assertFalse(any("output_text" in e["type"] for e in events))
+        self.assertEqual([e["output_index"] for e in events if e["type"] == "response.output_item.done"],
+                         [0, 1])
+        for result in (self.call(body, path=RESPONSES), events[-1]["response"]):
+            item, second = result["output"]
+            self.assertEqual((item["type"], item["name"]), ("function_call", "exec_command"))
+            self.assertEqual(json.loads(item["arguments"]), {"cmd": "pwd"})
+            self.assertEqual((second["type"], second["name"]), ("function_call", "lookup"))
+
+        # An explicit opener after the possible name leaves the preceding text intact.
+        events = self.events(response("bare:explicit", tools=tools))
+        message, call = events[-1]["response"]["output"]
+        self.assertEqual(message["content"][0]["text"], "exec_command")
+        self.assertEqual(call["name"], "lookup")
+
+        for prompt, text in (("bare:name", "exec_command"), ("bare:literal", "exec_command[ARGS]{}")):
+            body = response(prompt, tools=tools)
+            events = self.events(body)
+            self.assertEqual("".join(e["delta"] for e in events if e["type"] == "response.output_text.delta"),
+                             text)
+            for result in (self.call(body, path=RESPONSES), events[-1]["response"]):
+                item, = result["output"]
+                self.assertEqual((item["type"], item["content"][0]["text"]), ("message", text))
+
+        for body in (response("bare:call", tools=[LOOKUP]),
+                     response("bare:call", tools=tools, tool_choice="none"),
+                     response("bare:call", tools=tools, tool_choice={"type": "function", "name": "lookup"}),
+                     response("bare:prose", tools=tools), response("bare:invalid", tools=tools),
+                     response("bare:broken", tools=tools),
+                     response("bare:parallel", tools=tools, parallel_tool_calls=False),
+                     response("bare:cutoff", tools=tools)):
+            with self.subTest(body=body):
+                events = self.events(body, "incomplete")
+                self.assertTrue(all(e["item"]["type"] == "message" for e in events if "item" in e))
+                self.assertFalse(any("function_call_arguments" in e["type"] for e in events))
+                reason = "max_output_tokens" if body["input"] == "bare:cutoff" else "invalid_tool_call"
+                for result in (self.call(body, path=RESPONSES), events[-1]["response"]):
+                    self.assertEqual(result["incomplete_details"]["reason"], reason)
+                    self.assertTrue(all(item["type"] == "message" for item in result["output"]))
+
     def test_responses_invalid_output(self):
         tools = [LOOKUP, AGENTS]
         for body in (response("call:bad-args", tools=tools), response("call:broken", tools=tools),
