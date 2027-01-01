@@ -44,6 +44,9 @@ static void check_tools(const Tokenizer& tokenizer) {
     check(tokenizer.chat(request) == expected, "tool chat token mismatch");
     check(tokenizer.tool_marker(9) == ToolMarker::call && tokenizer.tool_marker(32) == ToolMarker::arguments,
           "wrong tool output markers");
+    check(tokenizer.tool_marker_id(ToolMarker::call) == 9 &&
+              tokenizer.tool_marker_id(ToolMarker::arguments) == 32,
+          "wrong tool sampling mask");
     for (int token : tokenizer.encode("[TOOL_CALLS]read[ARGS]{}"))
         check(!tokenizer.tool_marker(token), "literal text became a tool marker");
 }

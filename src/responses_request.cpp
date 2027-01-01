@@ -203,7 +203,20 @@ void parse_tools_and_input(const Json& body, ResponseRequest& result) {
         return Json{{"loaded_tools", std::move(loaded)}}.dump();
     });
     require(result.required.empty() || !specs.empty(), "tool_choice requires an available function.");
-    if (specs.empty()) return;
+    if (specs.empty()) {
+        // A long history of tool use can elicit a progress update followed by
+        // another call, even when the latest task is a text-only handoff.
+        auto turn = messages.end();
+        while (turn != messages.begin() && (turn - 1)->role == "user")
+            --turn;
+        if (turn != messages.end() &&
+            std::any_of(messages.begin(), turn, [](const Message& m) { return !m.tool_calls.empty(); }))
+            messages.insert(turn, Message{"system", "Tools are unavailable for this turn. Use the conversation "
+                                                    "so far to deliver the complete requested result in your "
+                                                    "next message. Do not just announce future work or claim "
+                                                    "to have made new tool calls."});
+        return;
+    }
     result.request.tools_json = specs.dump();
     std::string guidance;
     if (!result.required.empty()) guidance = "Call an available function on this turn.";

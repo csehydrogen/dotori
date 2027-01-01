@@ -359,6 +359,17 @@ class HttpTest(Fixture):
         def replay(prompt, **options):
             return response(history + [{"role": "user", "content": prompt}], **options)
 
+        # A text-only follow-up gets a reminder to answer directly. Leave live
+        # tool turns and ordinary conversations unchanged.
+        for body, role in ((replay("preceding-role", tools=[]), "system"),
+                           (replay("preceding-role", tools=[SEARCH], tool_choice="none"), "system"),
+                           (replay("preceding-role", tools=[SEARCH]), "tool"),
+                           (response(history + [{"role": "user", "content": "Extra context"},
+                                                {"role": "user", "content": "preceding-role"}]), "user"),
+                           (response("preceding-role"), "none")):
+            message, = self.call(body, path=RESPONSES)["output"]
+            self.assertEqual(message["content"][0]["text"], role)
+
         ordinary = {"type": "function", "name": "tool_search"}
         for options in ({}, {"tools": []}, {"tools": [ordinary]}, {"tools": [SEARCH], "tool_choice": "none"}):
             with self.subTest(options=options):

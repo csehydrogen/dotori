@@ -5,6 +5,27 @@
 
 using namespace dotori;
 
+static void text_only_after_tools(Nano& model) {
+    // Repeated calls in history encourage another call, even when this request
+    // has no tools. Check the native controls directly, before Responses parsing.
+    Request request;
+    request.max_tokens = 64;
+    request.messages.push_back(
+        {"user", "Call lookup ten times, once per turn, with the same argument. Then answer."});
+    for (int i = 0; i < 5; ++i) {
+        auto id = "i" + std::to_string(i);
+        request.messages.push_back({"assistant", "", {{id, "lookup", R"({"q":"a"})"}}});
+        request.messages.push_back({"tool", "ok", {}, id});
+    }
+    auto reject_marker = [](ToolMarker) -> bool {
+        throw std::runtime_error("tool marker generated in a text-only request");
+    };
+    for (float temperature : {0.f, 1.f}) {
+        request.temperature = temperature;
+        model.generate(request, {[](std::string_view) { return true; }, reject_marker});
+    }
+}
+
 void cancellation(Options options) {
     options.batch = 16;
     Nano model(options);
@@ -91,7 +112,8 @@ void oversized_prefix(Options options) {
         turn(other, 0, 2); // Same tokens, target-only mode.
         turn(other, 0);
     }
-    std::cout << "Oversized prefix checks passed\n";
+    text_only_after_tools(model);
+    std::cout << "Oversized prefix and text-only generation checks passed\n";
 }
 
 int main(int argc, char** argv) try {

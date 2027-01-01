@@ -127,6 +127,7 @@ struct Sequence {
     U batched_steps = 0, peak_batch = 1;
     int current = -1, previous = -1;
     bool speculate;
+    bool tools_enabled;
     Stats stats;
 
     std::mutex mutex;
@@ -488,11 +489,17 @@ struct Nano::Impl {
     }
     void project(const Weights& w, Buffer h, U n, Batch batch) {
         linear(w.matrix("output", D, vocab), h, logits, n);
-        for (U i = 0; i < batch.size(); ++i) {
-            float temperature = batch[i]->temperature;
-            if (temperature > 0)
-                map("sample_logits", vocab,
-                    {rows(logits, i, 1, vocab), Arg(rng(), std::bit_cast<U>(temperature))});
+        for (U i = 0; i < n; ++i) {
+            // Both verification rows belong to one sequence. Ordinary decode
+            // batches may mix tool-enabled requests and text-only summaries.
+            const auto& seq = *batch[batch.size() == 1 ? 0 : i];
+            auto row = rows(logits, i, 1, vocab);
+            if (seq.temperature > 0)
+                map("sample_logits", vocab, {row, Arg(rng(), std::bit_cast<U>(seq.temperature))});
+            if (!seq.tools_enabled)
+                gpu.launch("mask_tool_tokens", {1}, 1,
+                           {row, Arg(tokenizer.tool_marker_id(ToolMarker::call),
+                                     tokenizer.tool_marker_id(ToolMarker::arguments))});
         }
         gpu.launch("best_block", {n * 1024}, 256, {logits, blocks});
         gpu.launch("best_token", {n}, 256, {logits, blocks, winners});
@@ -569,7 +576,7 @@ struct Nano::Impl {
         moe(w, n);
         map("sum_rows2", n * D, {draft_hidden, update, draft_hidden});
         norm(rows(draft_hidden, n - 1, 1), w.floats("nextn.shared_head_norm.weight", D), normed, 1);
-        project(aux, normed, 1, {});
+        project(aux, normed, 1, std::array{&seq});
         gpu.finish();
     }
     void reject(State& state) {
@@ -868,6 +875,7 @@ struct Nano::Impl {
             !(r.temperature >= 0 && r.temperature <= 2))
             throw std::invalid_argument("invalid sampling parameters");
         s->temperature = r.temperature;
+        s->tools_enabled = !r.tools_json.empty();
         s->remaining = std::min(U(r.max_tokens), opt.context - U(s->prompt.size()));
         s->speculate = draft && r.temperature == 0 && s->remaining >= 3;
         {

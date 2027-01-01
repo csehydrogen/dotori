@@ -450,6 +450,26 @@ void greedy(GPU& g) {
         auto p = logits.data + t * vocab;
         check("best_token", t, tokens[t], std::max_element(p, p + vocab) - p, 0);
     }
+
+    // Only the middle request has tools disabled. Use synthetic control IDs
+    // in different blocks to catch hardcoded IDs and row-offset mistakes.
+    constexpr U call = 15, args = 261, text = 37;
+    for (U t = 0; t < rows; ++t) {
+        logits[t * vocab + call] = 13;
+        logits[t * vocab + args] = 12;
+        logits[t * vocab + text] = 11;
+    }
+    std::vector<float> expected(logits.data, logits.data + logits.size);
+    expected[vocab + call] = expected[vocab + args] = -std::numeric_limits<float>::infinity();
+    g.launch("mask_tool_tokens", {1}, 1, {logits.row(1), Arg(call, args)});
+    g.launch("best_block", {rows * 1024}, 256, {logits, blocks});
+    g.launch("best_token", {rows}, 256, {logits, blocks, tokens});
+    g.finish();
+    if (!std::equal(expected.begin(), expected.end(), logits.data))
+        throw std::runtime_error("tool mask must exclude exactly the two selected logits");
+    for (U t = 0; t < rows; ++t)
+        check("masked_token", t, tokens[t], t == 1 ? text : call, 0);
+
     std::fill_n(logits.data, vocab, std::numeric_limits<float>::quiet_NaN());
     g.launch("best_block", {1024}, 256, {logits, blocks});
     g.launch("best_token", {1}, 256, {logits, blocks, tokens});

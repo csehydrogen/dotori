@@ -16,6 +16,7 @@ class Tokenizer {
     std::string piece(int token) const;
     bool is_stop(int token) const;
     std::optional<ToolMarker> tool_marker(int token) const;
+    int tool_marker_id(ToolMarker marker) const;
 
   private:
     struct Impl;

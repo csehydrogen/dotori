@@ -60,7 +60,8 @@ struct Tokenizer::Impl {
             throw std::runtime_error("expected the NemoChonk tekken-num3 tokenizer");
         auto tokens = model.strings("tokenizer.ggml.tokens");
         auto types = model.integers("tokenizer.ggml.token_type");
-        if (tokens.size() != types.size() || tokens.size() > INT32_MAX)
+        if (tokens.size() != types.size() || tokens.size() > INT32_MAX ||
+            tokens.size() != static_cast<size_t>(model.integer("nemochonk.vocab_size")))
             throw std::runtime_error("invalid Tekken vocabulary length");
         pieces.reserve(tokens.size());
         ranks.reserve(tokens.size());
@@ -269,5 +270,9 @@ std::optional<ToolMarker> Tokenizer::tool_marker(int token) const {
     if (token == impl_->tool_call) return ToolMarker::call;
     if (token == impl_->arguments) return ToolMarker::arguments;
     return std::nullopt;
+}
+
+int Tokenizer::tool_marker_id(ToolMarker marker) const {
+    return marker == ToolMarker::call ? impl_->tool_call : impl_->arguments;
 }
 } // namespace dotori

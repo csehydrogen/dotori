@@ -421,6 +421,12 @@ kernel void batched_mqa(device const float* queries [[buffer(0)]], device const 
     mqa_head(queries, keys, values, chosen, result, positions[t], tile, i, logits, tmp);
 }
 
+// Only native tool control tokens are forbidden. Literal marker text is ordinary BPE.
+kernel void mask_tool_tokens(device float* logits [[buffer(0)]], constant uint2& ids [[buffer(1)]]) {
+    logits[ids.x] = -INFINITY;
+    logits[ids.y] = -INFINITY;
+}
+
 // argmax in two passes. The FP32 logits stay on device in greedy mode.
 kernel void best_block(device const float* logits [[buffer(0)]], device uint* best [[buffer(1)]],
                        uint row [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
