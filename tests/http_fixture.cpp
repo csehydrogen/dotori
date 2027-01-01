@@ -63,11 +63,27 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
         sink(prompt == "specs" ? request.tools_json : "[TOOL_CALLS]lookup[ARGS]{}");
         return {3, 1, true};
     }
+    auto call = [&](std::string_view name, std::string_view arguments) {
+        return sink.marker(dotori::ToolMarker::call) && sink(name) &&
+               sink.marker(dotori::ToolMarker::arguments) && sink(arguments);
+    };
+    if (prompt.starts_with("bare:")) {
+        if (prompt == "bare:prose") sink("Use ");
+        sink("exec");
+        sink("_command");
+        if (prompt == "bare:name") return {3, 3, true};
+        if (prompt == "bare:explicit") return {3, 7, call("lookup", R"({"q":"test"})")};
+        if (prompt == "bare:literal") {
+            sink("[ARGS]{}");
+            return {3, 6, true};
+        }
+        if (!sink.marker(dotori::ToolMarker::arguments)) return {3, 3, false};
+        sink(prompt == "bare:invalid" ? "[]" : R"({"cmd":"pwd"})");
+        if (prompt == "bare:parallel") call("lookup", R"({"q":"test"})");
+        if (prompt == "bare:broken") call("lookup", "{");
+        return {3, 8, prompt != "bare:cutoff"};
+    }
     if (prompt.starts_with("call:")) {
-        auto call = [&](std::string_view name, std::string_view arguments) {
-            return sink.marker(dotori::ToolMarker::call) && sink(name) &&
-                   sink.marker(dotori::ToolMarker::arguments) && sink(arguments);
-        };
         if (prompt == "call:partial") {
             call("lookup", "{");
             return {3, 4, false};

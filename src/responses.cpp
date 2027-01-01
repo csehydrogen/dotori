@@ -22,8 +22,7 @@ Json usage(const Stats& stats) {
             {"total_tokens", stats.prompt_tokens + stats.completion_tokens}};
 }
 
-// A marker starts a field. Only the tokenizer can emit markers. In particular,
-// ordinary text spelling "[TOOL_CALLS]" can never initiate an action.
+// Only the tokenizer can emit markers. Literal marker text cannot initiate a call.
 struct Calls {
     struct Call {
         std::string name, args;
@@ -62,15 +61,18 @@ struct Calls {
 
 struct Output {
     using Clock = std::chrono::steady_clock;
+    const ResponseRequest& input;
     const EventSink& send;
     Clock::time_point last_event;
     Json response;
     int sequence = 0;
     bool connected = true;
-    std::string message_id, text, pending;
+    std::string message_id, text;
+    std::size_t sent = 0;
     Calls calls;
 
-    Output(const ResponseRequest& input, const EventSink& events) : send(events), response(input.echo) {
+    Output(const ResponseRequest& input, const EventSink& events)
+        : input(input), send(events), response(input.echo) {
         response.update({{"object", "response"},
                          {"model", "dotori"},
                          {"id", id("resp_")},
@@ -93,11 +95,15 @@ struct Output {
     }
 
     void delta(std::string_view piece, bool flush = false) {
-        if (!send) {
-            text.append(piece);
-            return;
+        text.append(piece);
+        if (!send) return;
+        // The first name can arrive without [TOOL_CALLS]. Delay streaming only
+        // while the entire message is still a prefix of an allowed tool name.
+        if (!flush && !sent) {
+            auto it = input.tools.lower_bound(text);
+            if (it != input.tools.end() && it->first.starts_with(text)) return;
         }
-        pending.append(piece);
+        const auto pending = std::string_view(text).substr(sent);
         const auto n = flush ? pending.size() : complete_prefix(pending);
         if (!n) return;
         if (message_id.empty()) {
@@ -115,9 +121,20 @@ struct Output {
         emit("response.output_text.delta", {{"item_id", message_id},
                                             {"output_index", 0},
                                             {"content_index", 0},
-                                            {"delta", pending.substr(0, n)}});
-        text.append(pending, 0, n);
-        pending.erase(0, n);
+                                            {"delta", text.substr(sent, n)}});
+        sent += n;
+    }
+
+    bool marker(ToolMarker marker) {
+        if (calls.list.empty()) {
+            // Only a native [ARGS] after an exact, authorized name can supply
+            // the missing opener. Validate the whole group as usual.
+            if (marker == ToolMarker::arguments && !sent && input.tools.contains(text))
+                calls.list.push_back({std::exchange(text, {}), {}});
+            else if (sent < text.size())
+                delta({}, true);
+        }
+        return calls.start(marker);
     }
 
     void finish_message(bool stopped) {
@@ -140,7 +157,7 @@ struct Output {
         response["output"].push_back(std::move(item));
     }
 
-    void finish_call(const Calls::Call& call, const ResponseRequest& input) {
+    void finish_call(const Calls::Call& call) {
         const auto& [ns, name, search] = input.tools.at(call.name);
         const auto index = response["output"].size();
         if (search) {
@@ -212,7 +229,7 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
         };
         bool malformed = false;
         sink.marker = [&](ToolMarker marker) {
-            if (!out.calls.start(marker)) malformed = true;
+            if (!out.marker(marker)) malformed = true;
             return !malformed && poll();
         };
         auto stats = generate(input.request, sink);
@@ -223,7 +240,7 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
         out.finish_message(complete);
         if (complete) {
             for (const auto& call : out.calls.list)
-                out.finish_call(call, input);
+                out.finish_call(call);
             response["status"] = "completed";
             response["completed_at"] = std::time(nullptr);
             if (send) out.emit("response.completed", {{"response", response}});
