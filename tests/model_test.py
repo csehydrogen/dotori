@@ -10,7 +10,7 @@ import re
 import socket
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 from threading import Event
 import time
 
@@ -163,7 +163,7 @@ def continuation_history(result):
             {"role": "user", "content": "Continue."}]
 
 
-def continuation_replay(args):
+def continuation_replay(args, have_draft):
     # Match the single-row decode kernels during cold prefill. Larger
     # chunks can round differently and change later greedy selections.
     with server(args, False, batch=1) as port:
@@ -185,6 +185,20 @@ def continuation_replay(args):
         return result["status"], result["incomplete_details"], items, usage
 
     assert comparable(warm) == comparable(cold), "restored continuation changed the greedy response"
+    if have_draft:
+        # Exercise three-token drafting, including rejected proposals.
+        # Replay exactly the same history used by the uncached target above.
+        with TemporaryFile(mode="w+") as log:
+            with server(args, True, log, batch=1, mtp_tokens=3) as port:
+                speculative = greedy_response(port, COUNT_PROMPT, LONG_LIMIT)
+                assert comparable(speculative) == comparable(original)
+                resumed = greedy_response(port, history, 128)
+            log.seek(0)
+            first = next(line for line in log if line.startswith("prompt="))
+            counts = re.search(r"\baccepted=(\d+)/(\d+)\b", first)
+            assert counts and 0 < int(counts[1]) < int(counts[2]), "expected draft acceptance and rejection"
+        assert resumed["usage"]["input_tokens_details"]["cached_tokens"] == cached, resumed["usage"]
+        assert comparable(resumed) == comparable(cold), "speculative continuation changed the greedy response"
 
 
 @contextmanager
@@ -378,29 +392,43 @@ def exercise(port, draft):
     return answer, second, tool_roundtrip(port), prefix_cache(port, draft)
 
 
-def context_limits(args):
+def context_limits(args, draft=False):
     # Exercise the true generation boundary cheaply, including hidden output.
-    with server(args, False, context=64) as port:
+    context = 47 if draft else 64
+    with server(args, draft, context=context) as port:
         # Restore the 20-token catalog if explicit limits still fit. Omitted
         # limits use the context remaining after catalog restoration.
         history = [dict(role="user", content="Hello.")]
         summary = history + [dict(role="assistant", content="Hi."), dict(role="user", content="Summarize.")]
-        for kind, limit, expected in (("turn", 1, 37), ("compaction", 20, 25),
-                                      ("compaction", 19, 45), ("compaction", None, 45)):
+
+        def run(kind, limit=None):
             scope = dict(installation_id="app", session_id="s", thread_id="t", context_window_id="w",
                          request_kind=kind)
             tools = [dict(type="function", name="lookup")] if kind == "turn" else []
-            body = response(history if tools else summary, tools=tools, temperature=0,
+            body = response(history if tools else summary, tools=tools,
                             client_metadata={"x-codex-turn-metadata": json.dumps(scope)})
             if limit is not None:
-                body["max_output_tokens"] = limit
+                body.update(temperature=0, max_output_tokens=limit)
             status, _, data = request(port, RESPONSES, body, timeout=300)
-            assert status == 200 and json.loads(data)["usage"]["input_tokens"] == expected, data[:512]
+            assert status == 200, data[:512]
+            return json.loads(data)["usage"]
+
+        assert run("turn", 1)["input_tokens"] == 37
+        available = context - 45
+        assert run("compaction", available + 1)["input_tokens"] == 25
+        assert run("compaction", available)["input_tokens"] == 45
+        # At context 47 the restored prompt leaves only two tokens, then one.
+        # Both summaries should reuse the target-only turn's checkpoint.
+        for extra in (0, 1):
+            summary[-1]["content"] = "Summarize." + " red" * extra
+            usage = run("compaction")
+            assert usage["input_tokens"] == 45 + extra and usage["total_tokens"] <= context, usage
+            assert usage["input_tokens_details"]["cached_tokens"] == DEFAULT_BATCH, usage
 
         status, _, data = request(port, RESPONSES, response(COUNT_PROMPT, temperature=0), timeout=300)
         result = json.loads(data)
         assert status == 200 and result["status"] == "incomplete", result
-        assert result["usage"]["total_tokens"] == 64, result
+        assert result["usage"]["total_tokens"] == context, result
         assert result["incomplete_details"]["reason"] == "max_output_tokens", result
         status, _, data = request(port, CHAT, chat(" red" * 64))
         assert status == 400 and json.loads(data)["error"]["code"] == "context_length_exceeded", data
@@ -518,6 +546,23 @@ def run_model(args, draft):
 
 
 def draft_options(args):
+    # A metadata-compatible GGUF with an empty tensor table must fail before
+    # the first generation. This fixture also works with only the main model.
+    from struct import pack
+
+    def string(value):
+        return pack("<Q", len(value)) + value.encode()
+
+    metadata = {"block_count": 41, "embedding_length": 3072, "vocab_size": 262144, "expert_count": 512,
+                "expert_used_count": 10, "attention.indexer.top_k": 2048, "attention.head_count": 16,
+                "ssm.group_count": 24, "ssm.state_size": 128, "hyper_connection.count": 3,
+                "context_length": 1048576}
+    incomplete = b"GGUF" + pack("<IQQ", 3, 0, len(metadata) + 2)
+    incomplete += string("general.architecture") + pack("<I", 8) + string("nemochonk")
+    incomplete += string("nemochonk.expert_weights_scale") + pack("<If", 6, 3.16)
+    for key, value in metadata.items():
+        incomplete += string("nemochonk." + key) + pack("<II", 4, value)
+
     with TemporaryDirectory() as directory:
         main = Path(directory) / "main.gguf"
         main.symlink_to(Path(args.model).resolve())
@@ -531,6 +576,23 @@ def draft_options(args):
             result = subprocess.run(cmd + flags, capture_output=True, text=True, timeout=300)
             assert result.returncode == 1 and message in result.stderr, result
 
+        probe = argparse.Namespace(binary=args.binary, model=str(main))
+        draft = main.with_name(DRAFT_NAME)
+        for data, reason in ((b"corrupt", "expected a regular file with a header"),
+                             (incomplete, "missing tensor token_embd.weight")):
+            draft.write_bytes(data)
+            required = subprocess.run(cmd + ["--mtp", str(draft)], capture_output=True, text=True, timeout=300)
+            assert required.returncode == 1 and reason in required.stderr, required
+            with (main.parent / "server.log").open("w+") as log:
+                with server(probe, None, stderr=log):
+                    pass  # The helper checks /health before yielding.
+                log.seek(0)
+                output = log.read()
+            assert "ignoring auto-discovered draft" in output and reason in output and "MTP off" in output, output
+            memory = next(line for line in output.splitlines() if line.startswith("Memory:"))
+            fields = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", memory)}
+            assert fields["kv_bytes"] == fields["kv_positions"] * 8 * 2560, fields
+
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
@@ -543,8 +605,10 @@ if __name__ == "__main__":
     draft_options(args)
     expected = run_model(args, False)
     context_limits(args)
-    continuation_replay(args)
-    if args.mtp or (not args.no_mtp and Path(args.model).with_name(DRAFT_NAME).is_file()):
+    have_draft = bool(args.mtp) or (not args.no_mtp and Path(args.model).with_name(DRAFT_NAME).is_file())
+    continuation_replay(args, have_draft)
+    if have_draft:
+        context_limits(args, True)
         actual = run_model(args, True)
         assert actual == expected, "greedy output or token counts changed with MTP"
     print("Model API checks passed")

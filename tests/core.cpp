@@ -432,15 +432,12 @@ void attention(GPU& g, U offset) {
     }
     Array<U> chosen(g, rows * 2048);
     auto selected = select_keys(g, offset, stride, score, chosen);
-    Array paired(g, q.size), decoded(g, q.size), scores(g, 16 * 2048);
+    Array paired(g, q.size), decoded(g, q.size), scores(g, rows * 16 * 2048);
     g.launch("causal_mqa", {16, rows}, 256, {q, table, chosen, out, offset});
     g.launch("prefill_mqa", {8, rows}, 256, {q, table, chosen, paired, offset});
-    for (U t = 0; t < rows; ++t) {
-        U pos = offset + t;
-        g.launch("decode_scores", {(std::min(pos + 1, 2048u) + 7) / 8}, 256,
-                 {q.row(t), table, chosen.row(t), scores, pos});
-        g.launch("decode_values", {16}, 256, {scores, table, chosen.row(t), decoded.row(t), pos});
-    }
+    g.launch("decode_scores", {(std::min(stride, 2048u) + 7) / 8, rows}, 256,
+             {q, table, chosen, scores, offset});
+    g.launch("decode_values", {16, rows}, 256, {scores, table, chosen, decoded, offset});
     g.finish();
     g.use_segments({});
     for (auto& segment : segments)

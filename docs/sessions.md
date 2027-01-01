@@ -93,7 +93,9 @@ Dotori reads the JSON string in `client_metadata["x-codex-turn-metadata"]` on th
 - The earlier tokenized prompt matches in full after accounting for the omitted catalog, including the final batch beyond the checkpoint.
 - The restored tokens leave room for the explicit output budget. Without an explicit limit, generation uses the space remaining after restoration, up to 262,144 tokens.
 
-Dotori checks draft compatibility and the exact reconstructed token prefix before restoring model state. A short summary can recover the catalog even when its decoding mode prevents KV reuse. The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the checkpoint was evicted or the checks fail, Dotori uses the request as supplied.
+Dotori chooses the decoding mode after restoring the catalog. If only one or two tokens remain, the summary runs on the main model alone. KV reuse also requires a matching decoding mode and an exact token prefix. A summary can recover the catalog even when it cannot reuse the KV cache.
+
+The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the catalog checkpoint was evicted or the history checks fail, Dotori uses the request as supplied.
 
 These client-provided identifiers distinguish conversations on a trusted local server. They do not authenticate clients. Isolate the server and its cache per trusted user. Other clients can send the original tools with `tool_choice: "none"` for a text-only summary that preserves the prefix.
 

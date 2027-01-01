@@ -138,15 +138,17 @@ Responses reports reused tokens in `usage.input_tokens_details.cached_tokens`. C
 
 ### Multi-token prediction
 
-Both `run` and `serve` look for `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` beside the supplied main model path. With no adjacent draft, the main model runs alone. Use `--mtp FILE` to require a specific draft. An explicitly missing file or invalid draft fails startup. The Metal startup line reports the selected file and depth, or `MTP off`.
+Both `run` and `serve` look for `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` beside the supplied main model path. With no adjacent draft, the main model runs alone. Dotori checks the draft's metadata, required tensors and memory budget before serving requests. If the discovered draft fails to load, Dotori warns and starts again with the main model alone. Use `--mtp FILE` to require a specific draft and fail startup on errors. The Metal startup line reports the selected file and depth, or `MTP off`.
 
 - Use `--no-mtp` or `make serve MTP=off` to maximize [KV capacity](#memory-budget) for long sessions.
-- The default is one proposal per verification. Select one, two or three with `--mtp-tokens N` or `make serve MTP_TOKENS=N`. The [M5 Max measurements](docs/benchmarking.md#multi-token-prediction) compare one and three against the main model alone.
+- The default is one proposal per verification. Select one, two or three with `--mtp-tokens N` or `make serve MTP_TOKENS=N`. The [M5 Max measurements](docs/benchmarking.md#multi-token-prediction) compare all three depths against the main model alone.
 - Both greedy and sampled requests can speculate when the output budget permits at least three tokens. After the first shared decode step, that request uses the target alone.
 
 For sampling, both models use the same random draw at each position, after applying their own tool mask and min-p filter. Dotori emits only the target's choice. A matching draft lets verification continue to the next row. The first mismatch discards the remaining rows and restores the recurrent state and convolution history at that point. Discarded rows consume no sampling draws.
 
-Logs report the number of draft tokens generated (`proposals`), matches over proposals actually compared (`accepted`), and target verification passes (`verified_steps`). A full match can produce one extra target token.
+Dotori scores 31,744 candidates for each proposal when the draft has a Q8_0 output matrix. It includes the first 16,384 token IDs and one token from each remaining group of 16. Recent target logits rank the candidates, with older scores losing half a logit per position. Only committed rows contribute to the next round. This shortcut can miss good proposals. Other draft formats and the target always score the full vocabulary.
+
+Logs report the number of draft tokens generated (`proposals`) and matches over proposals actually compared (`accepted`). Divide `verified_tokens` by `verified_steps` for the mean number of committed tokens per verification, including any extra target token. This excludes the first token from prefill and ordinary decode steps.
 
 ### Continuous batching
 
@@ -171,8 +173,9 @@ Measured with IQ3_S, three slots and a 32-token prefill chunk on the development
 | Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Main only | 37.41 GiB | 20 KiB | 17.37 GiB | 3,557 | 910,592 |
-| MTP, one proposal | 40.73 GiB | 22.5 KiB | 14.11 GiB | 2,569 | 657,664 |
-| MTP, three proposals | 40.79 GiB | 22.5 KiB | 14.05 GiB | 2,558 | 654,848 |
+| MTP, one proposal | 40.74 GiB | 22.5 KiB | 14.10 GiB | 2,567 | 657,152 |
+| MTP, two proposals | 40.77 GiB | 22.5 KiB | 14.07 GiB | 2,562 | 655,872 |
+| MTP, three proposals | 40.80 GiB | 22.5 KiB | 14.04 GiB | 2,555 | 654,080 |
 
 These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even during shared decoding. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
 
@@ -183,7 +186,8 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers. During prefill, independent projections can run concurrently in one compute encoder. Dependent operations resume in a serial encoder on the same command buffer.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
 - [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. At eight or more tokens, dense projections use 32×32 TensorOps tiles and share unpacked weights across up to 32 tokens. Full tiles can stage two half-precision panels together and write results directly to the output. Smaller batches use SIMD matrix-vector products that can share one weight unpack across four dense inputs.
-- Single-token decode groups the independent inputs of each attention or DeltaProduct layer into one dispatch. The router and latent projection join that dispatch because both read the pre-mixer shortcut. Dotori packs an FP32 router into BF16 only when every weight is exactly representable. These extra copies use 84 MiB for the IQ3_S model. Larger batches retain the mapped weights.
+- For up to four rows, Dotori can group the independent inputs of each attention or DeltaProduct layer into one dispatch. The router and latent projection can join that dispatch because both read the pre-mixer shortcut. Dotori packs an FP32 router into BF16 only when every weight is exactly representable. These extra copies use 84 MiB for the IQ3_S model. Larger batches retain the mapped weights.
+- A single Metal command buffer runs all proposals and target verification for one round. Each draft winner feeds the next embedding directly on the GPU. When refreshing draft state, earlier verified rows need only their attention keys and values.
 - At 32 or more tokens, routed projections group assignments by expert and reuse their route map for up and down projections. The IQ2 and IQ3 kernels specialize Nano's 768×4096 and 4096×768 projections. Full tiles stage 64 input columns at a time and accumulate two consecutive 16×32 products. Single assignments and shorter chunks use vector products. An expert with 17 assignments uses the same tiled arithmetic for all 17, including the last row.
 - [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. During prefill, pairs of query heads share key and value loads for chunks of eight or more tokens. For a single token, each SIMD group scores one key against all 16 heads. A second kernel accumulates values in the same order as prefill. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
 - `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.

@@ -29,12 +29,13 @@ class BenchmarkTest(unittest.TestCase):
                 self.assertNotIn("min_p", body)
                 self.assertEqual(body.get("temperature"), 0 if name.startswith("greedy") else None)
         one = dict(peak_batch=1, batched_steps=0)
-        three = dict(one, accepted=2, tested=4, proposals=6, verified_steps=2)
+        three = dict(one, accepted=2, tested=4, proposals=6, verified_steps=2, verified_tokens=4)
         check_decode([one], 0)
         check_decode([three], 3)
         check_decode([dict(three, peak_batch=2, batched_steps=1), dict(peak_batch=2, batched_steps=1)], 3)
         for rows, depth in (([one], 1), ([three], 0), ([three], 1), ([one, one], 0),
-                            ([dict(three, accepted=1)], 3), ([dict(three, proposals=4)], 3)):
+                            ([dict(three, accepted=1)], 3), ([dict(three, proposals=4)], 3),
+                            ([dict(three, verified_tokens=5)], 3)):
             with self.subTest(rows=rows, depth=depth), self.assertRaises(ValueError):
                 check_decode(rows, depth)
 

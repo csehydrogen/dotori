@@ -344,15 +344,17 @@ inline T mqa_softmax(threadgroup T* logits, uint n, uint i, threadgroup T* tmp) 
     return total256(sum, i, tmp);
 }
 
-// A single query has only 16 heads. Spread its keys across the GPU instead:
+// A few queries have only 16 heads each. Spread their keys across the GPU:
 // one SIMD group scores one key against all heads, sharing each key load.
 kernel void decode_scores(device const float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],
                           device const uint* chosen [[buffer(2)]], device float* scores [[buffer(3)]],
-                          constant uint& pos [[buffer(4)]], uint group [[threadgroup_position_in_grid]],
+                          constant uint& base [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
                           uint i [[thread_index_in_threadgroup]]) {
-    uint a = group * 8 + i / 32;
+    uint a = group.x * 8 + i / 32, pos = base + group.y;
     if (a >= min(pos + 1, 2048u)) return;
-    uint j = pos < 2048 ? a : chosen[a];
+    queries += group.y * 4096;
+    scores += group.y * 16 * 2048;
+    uint j = pos < 2048 ? a : chosen[group.y * 2048 + a];
     device const float* keys = table[j >> 8].layer->k[j & 255];
     float accum[16] = {};
     for (uint d = i % 32; d < 256; d += 32) {
@@ -370,14 +372,15 @@ kernel void decode_scores(device const float* queries [[buffer(0)]], device cons
 // independent loads without waiting for a page lookup in device memory.
 kernel void decode_values(device const float* scores [[buffer(0)]], device const KVPage* table [[buffer(1)]],
                           device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
-                          constant uint& pos [[buffer(4)]], uint h [[threadgroup_position_in_grid]],
+                          constant uint& base [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
                           uint i [[thread_index_in_threadgroup]]) {
     threadgroup float logits[2048], tmp[8];
     device const float* threadgroup values[2048];
+    uint h = group.x + group.y * 16, pos = base + group.y;
     uint n = min(pos + 1, 2048u);
     for (uint a = i; a < n; a += 256) {
         logits[a] = scores[h * 2048 + a];
-        uint j = pos < 2048 ? a : chosen[a];
+        uint j = pos < 2048 ? a : chosen[group.y * 2048 + a];
         values[a] = table[j >> 8].layer->v[j & 255];
     }
     float sum = mqa_softmax(logits, n, i, tmp);

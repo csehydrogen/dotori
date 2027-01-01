@@ -101,16 +101,19 @@ struct MixerProjection {
 
 // The first six projections read the normalized hidden vector. The last
 // two read the pre-mixer shortcut. Empty slots occupy no threadgroups.
-inline void mixer_projections(GPU& gpu, Buffer x, Buffer shortcut, std::array<MixerProjection, 8> jobs) {
-    if (!jobs[0].rows || x.bytes < 3072 * sizeof(float) ||
-        ((jobs[6].rows || jobs[7].rows) && shortcut.bytes < 3072 * sizeof(float)))
+inline void mixer_projections(GPU& gpu, Buffer x, Buffer shortcut, std::array<MixerProjection, 8> jobs,
+                              uint32_t tokens = 1) {
+    constexpr const char* kernels[] = {"dotori_mixer", "dotori_mixer2", "dotori_mixer3", "dotori_mixer4"};
+    const auto input_bytes = 3072 * sizeof(float) * tokens;
+    if (!tokens || tokens > 4 || !jobs[0].rows || x.bytes < input_bytes ||
+        ((jobs[6].rows || jobs[7].rows) && shortcut.bytes < input_bytes))
         throw std::logic_error("invalid mixer inputs");
     uint32_t end[8], groups = 0;
     for (unsigned i = 0; i < jobs.size(); ++i) {
         auto& job = jobs[i];
         if (job.rows) {
             const uint32_t tile = decode_format(job.type) ? 8 : 4;
-            if (job.rows % tile || job.output.bytes < job.rows * sizeof(float))
+            if (job.rows % tile || job.output.bytes < job.rows * sizeof(float) * tokens)
                 throw std::logic_error("invalid mixer projection");
             groups += job.rows / tile;
         } else {
@@ -123,7 +126,7 @@ inline void mixer_projections(GPU& gpu, Buffer x, Buffer shortcut, std::array<Mi
     Arg end0(end[0], end[1], end[2], end[3]), end1(end[4], end[5], end[6], end[7]);
     Arg type0(jobs[0].type, jobs[1].type, jobs[2].type, jobs[3].type);
     Arg type1(jobs[4].type, jobs[5].type, jobs[6].type, jobs[7].type);
-    gpu.launch("dotori_mixer", {groups}, 128,
+    gpu.launch(kernels[tokens - 1], {groups}, 128,
                {jobs[0].weights,
                 jobs[1].weights,
                 jobs[2].weights,

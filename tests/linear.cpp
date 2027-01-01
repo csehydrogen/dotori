@@ -296,19 +296,79 @@ static void check_verify(GPU& gpu, Format f, U k, U channels) {
                                  " differs from single-token decode or exceeded output");
 }
 
+static void check_draft_vocab(GPU& gpu) {
+    constexpr U k = 3072, vocab = 512, prefix = 64, group = 16;
+    constexpr U candidates = prefix + (vocab - prefix) / group;
+    constexpr Format q8 = formats[2];
+    static_assert(q8.type == 8 && vocab % 256 == 0 && candidates % 4 == 0);
+    auto w = gpu.allocate(vocab * k / q8.span * q8.bytes), x = gpu.allocate(k * sizeof(float));
+    auto logits = gpu.allocate(2 * vocab * sizeof(float)), ref = gpu.allocate(vocab * sizeof(float));
+    auto ranks = gpu.allocate((2 * vocab + 1) * sizeof(float)),
+         out = gpu.allocate((vocab + 1) * sizeof(float));
+    make_fixture(static_cast<unsigned char*>(gpu.host(w)), q8, vocab * k);
+    auto* a = static_cast<float*>(gpu.host(x));
+    auto* scores = static_cast<float*>(gpu.host(logits));
+    auto* actual = static_cast<float*>(gpu.host(ranks));
+    auto* y = static_cast<float*>(gpu.host(out));
+    const auto* full = static_cast<const float*>(gpu.host(ref));
+    for (U i = 0; i < k; ++i)
+        a[i] = (int(randbyte(i)) - 128) / 127.f;
+    gpu.launch("dotori_q8_3072", {vocab / 4}, 128, {w, x, ref, Arg(k, vocab, 1, q8.type)});
+
+    // Rejection must not commit the score of the next row. Exercise both
+    // rollback and acceptance, then reset an occupied slot at prefill.
+    constexpr float poison = std::numeric_limits<float>::quiet_NaN();
+    std::fill_n(scores + vocab, vocab, 1000.f);
+    std::fill_n(actual, vocab, 100.f);
+    actual[2 * vocab] = poison;
+    std::array<float, vocab> expected{};
+    for (U step = 0; step < 4; ++step) {
+        const U committed = step == 3 ? 0 : step;
+        std::fill_n(scores, vocab, -8.f);
+        for (U i = prefix; i < vocab; i += group) {
+            // Include ties at nonzero indices and a winner at the very last token.
+            if (step == 0)
+                scores[i + 3] = scores[i + group - 1] = -2.f;
+            else if (step == 1)
+                scores[i + group - 1] = (i / group) % 2 ? -2.25f : -3.f;
+        }
+        for (U i = 0; i < vocab; ++i) {
+            if (committed == 2) expected[i] = 1000.f;
+            expected[i] = !committed ? scores[i] : std::max(scores[i], expected[i] - .5f);
+        }
+        std::fill_n(y, vocab + 1, poison);
+        gpu.launch("draft_ranks", {vocab / 256}, 256, {logits, ranks, Arg(2, committed, vocab, 0)});
+        gpu.launch("draft_vocab", {candidates / 4}, 128, {w, x, out, ranks, Arg(prefix, group)});
+        gpu.finish();
+        if (std::memcmp(actual, expected.data(), ref.bytes) || !std::isnan(actual[2 * vocab]) ||
+            !std::isnan(y[vocab]))
+            throw std::runtime_error("incorrect draft ranks or buffer overrun");
+        std::array<float, vocab> selected;
+        selected.fill(-std::numeric_limits<float>::infinity());
+        std::copy_n(full, prefix, selected.begin());
+        for (U i = prefix; i < vocab; i += group) {
+            auto first = expected.begin() + i;
+            auto best = std::max_element(first, first + group) - expected.begin();
+            selected[best] = full[best];
+        }
+        if (std::memcmp(y, selected.data(), ref.bytes))
+            throw std::runtime_error("draft shortlist differs from masked Q8 projection");
+    }
+}
+
 static void check_mixer(GPU& gpu) {
-    constexpr U k = 3072;
-    auto x = gpu.allocate(k * 4), shortcut = gpu.allocate(k * 4);
-    for (U i = 0; i < k; ++i) {
+    constexpr U k = 3072, tokens = 4, input = k * sizeof(float);
+    auto x = gpu.allocate(tokens * input), shortcut = gpu.allocate(tokens * input);
+    for (U i = 0; i < k * tokens; ++i) {
         static_cast<float*>(gpu.host(x))[i] = (int(randbyte(i)) - 128) / 127.f;
-        static_cast<float*>(gpu.host(shortcut))[i] = (int(randbyte(i + k)) - 128) / 128.f;
+        static_cast<float*>(gpu.host(shortcut))[i] = (int(randbyte(i + k * tokens)) - 128) / 128.f;
     }
     static_cast<float*>(gpu.host(shortcut))[0] = -0.f;
     auto packed = exact_bf16(gpu, shortcut);
     if (!packed.bytes || exact_bf16(gpu, x).bytes ||
         exact_bf16(gpu, shortcut.slice(2, shortcut.bytes - 4)).bytes)
         throw std::runtime_error("incorrect BF16 eligibility");
-    for (U i = 0; i < k; ++i)
+    for (U i = 0; i < k * tokens; ++i)
         if (U(static_cast<uint16_t*>(gpu.host(packed))[i]) << 16 !=
             std::bit_cast<U>(static_cast<float*>(gpu.host(shortcut))[i]))
             throw std::runtime_error("BF16 packing changed a weight");
@@ -319,24 +379,46 @@ static void check_mixer(GPU& gpu) {
         Buffer ref[8];
         for (U i = 0; i < jobs.size(); ++i) {
             if (!(mask & (1u << i))) continue;
-            Format f = formats[(i + mask) % std::size(formats)];
+            // Compare an exactly representable BF16 router to the original FP32 weights.
+            bool pack = mask == 0xff && i == 6;
+            Format f = pack ? formats[0] : formats[(i + mask) % std::size(formats)];
             const U n = (i + 1) * 8;
             auto w = gpu.allocate(n * k / f.span * f.bytes);
             make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, n * k);
-            ref[i] = gpu.allocate(n * 4);
-            auto y = gpu.allocate((n + 1) * 4);
-            std::fill_n(static_cast<float*>(gpu.host(y)), n + 1, std::numeric_limits<float>::quiet_NaN());
-            jobs[i] = {w, y, n, f.type};
-            gpu.launch("dotori_gemv", {n / 4}, 128,
-                       {w, i < 6 ? x : shortcut, ref[i], Arg(k, n, 1, f.type), x, Arg(0, 0)});
+            ref[i] = gpu.allocate(n * tokens * sizeof(float));
+            auto y = gpu.allocate(ref[i].bytes + sizeof(float));
+            jobs[i] = {pack ? exact_bf16(gpu, w) : w, y, n, pack ? 30u : f.type};
+            gpu.launch("dotori_gemv", {n / 4, 1, tokens}, 128,
+                       {w, i < 6 ? x : shortcut, ref[i], Arg(k, n, tokens, f.type), x, Arg(0, 0)});
         }
-        mixer_projections(gpu, x, shortcut, jobs);
-        gpu.finish();
-        for (U i = 0; i < jobs.size(); ++i) {
-            if (!jobs[i].rows) continue;
-            auto* b = static_cast<float*>(gpu.host(jobs[i].output));
-            if (std::memcmp(gpu.host(ref[i]), b, ref[i].bytes) || !std::isnan(b[jobs[i].rows]))
-                throw std::runtime_error("mixer projection differs from GEMV or exceeded output");
+        // Compare independent single-token dispatches and every verification
+        // width bit for bit against the same GEMV reference.
+        for (U n = 1; n <= tokens; ++n) {
+            for (auto& job : jobs)
+                if (job.rows)
+                    std::fill_n(static_cast<float*>(gpu.host(job.output)), job.rows * tokens + 1,
+                                std::numeric_limits<float>::quiet_NaN());
+            if (n == 1) {
+                for (U t = 0; t < tokens; ++t) {
+                    auto one = jobs;
+                    for (auto& job : one) {
+                        if (!job.rows) continue;
+                        const auto bytes = job.rows * sizeof(float);
+                        job.output = job.output.slice(t * bytes, bytes);
+                    }
+                    mixer_projections(gpu, x.slice(t * input, input), shortcut.slice(t * input, input), one);
+                }
+            } else {
+                mixer_projections(gpu, x, shortcut, jobs, n);
+            }
+            gpu.finish();
+            for (U i = 0; i < jobs.size(); ++i) {
+                if (!jobs[i].rows) continue;
+                const auto values = (n == 1 ? tokens : n) * jobs[i].rows;
+                auto* b = static_cast<float*>(gpu.host(jobs[i].output));
+                if (std::memcmp(gpu.host(ref[i]), b, values * sizeof(float)) || !std::isnan(b[values]))
+                    throw std::runtime_error("mixer projection differs from GEMV or exceeded output");
+            }
         }
     }
 }
@@ -428,6 +510,7 @@ int main(int argc, char** argv) try {
             check_expert_shape(gpu, f, true);
         }
     }
+    check_draft_vocab(gpu);
     check_mixer(gpu);
     check_routing(gpu);
     return 0;

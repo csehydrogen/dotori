@@ -312,12 +312,16 @@ template [[host_name("dotori_decode43")]] kernel decltype(proj_decode<4,3>) proj
 template [[host_name("dotori_decode44")]] kernel decltype(proj_decode<4,4>) proj_decode<4,4>;
 template [[host_name("dotori_decode81")]] kernel decltype(proj_decode<8,1>) proj_decode<8,1>;
 
-// One dense token. Fixed widths let Metal issue independent loads across
-// adjacent blocks. Accumulate in the same order as the general vector path.
+// Fixed widths let Metal issue independent loads across adjacent blocks.
+// A multi-token mixer reuses the same unpack across all verification rows.
 namespace dotlinear {
-template <Format F, uint K, uint R>
-inline void single_rows(device const uchar *w, device const float4 *x, device float *y,
-                        uint row, uint lane) {
+template <Format F, uint K, uint R, uint T = 1>
+inline void fixed_rows(device const uchar *w, device const float4 *x, device float *y,
+                       uint row, uint lane, uint groups = 0) {
+    if constexpr (T > 1) {
+        const uint4 shape(K, groups * 4 * R, T, uint(F));
+        return decode_rows<F,R,T>(w,x,y,shape,0,0,0,row,lane);
+    }
     const uint step = stride(K, F);
     w += ulong(row) * step;
     float acc[R] = {};
@@ -336,11 +340,11 @@ inline void single_rows(device const uchar *w, device const float4 *x, device fl
     }
 }
 
-template <uint K>
+template <uint K, uint T = 1>
 inline void packed_rows(device const uchar *w, device const float4 *x, device float *y,
-                        uint format, uint row, uint lane) {
+                        uint format, uint row, uint lane, uint groups = 0) {
     switch (format) {
-#define PACKED(F) case F: return single_rows<F,K,2>(w,x,y,row,lane)
+#define PACKED(F) case F: return fixed_rows<F,K,2,T>(w,x,y,row,lane,groups)
         PACKED(Q4K);
         PACKED(IQ2XXS);
         PACKED(IQ3XXS);
@@ -359,7 +363,7 @@ kernel void single_projection(device const uchar *w [[buffer(0)]], device const 
                               uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint row = gid / 32 * R;
     if (row >= p.y) return;
-    if (R == 1) dotlinear::single_rows<F,K,1>(w,x,y,row,lane);
+    if (R == 1) dotlinear::fixed_rows<F,K,1>(w,x,y,row,lane);
     else dotlinear::packed_rows<K>(w,x,y,p.w,row,lane);
 }
 #define SINGLE(NAME, ...) template [[host_name(NAME)]] kernel decltype(single_projection<__VA_ARGS__>) single_projection<__VA_ARGS__>
@@ -372,11 +376,42 @@ SINGLE("dotori_f32_3072", 3072,1,dotlinear::F32);
 SINGLE("dotori_packed_1536", 1536,2);
 SINGLE("dotori_packed_3072", 3072,2);
 SINGLE("dotori_packed_4096", 4096,2);
+
+// Rank draft candidates by recent target logits. The running maximum
+// decays by half a logit per token. Keep one snapshot per verification
+// row so the next pass starts at the last committed row, or resets at prefill.
+kernel void draft_ranks(device const float* logits [[buffer(0)]], device float* ranks [[buffer(1)]],
+                        constant uint4& cfg [[buffer(2)]], uint i [[thread_position_in_grid]]) {
+    float score = cfg.y ? ranks[(cfg.y - 1) * cfg.z + i] : -INFINITY;
+    for (uint t = 0; t < cfg.x; ++t) {
+        uint j = t * cfg.z + i;
+        score = max(logits[j], score - 0.5f);
+        ranks[j] = score;
+    }
+}
+
+// Score every low-rank Tekken token and one candidate per remaining bucket.
+// Each SIMD group owns all logits in its bucket, including the masked ones.
+kernel void draft_vocab(device const uchar* w [[buffer(0)]], device const float4* x [[buffer(1)]],
+                        device float* out [[buffer(2)]], device const float* ranks [[buffer(3)]],
+                        constant uint2& cfg [[buffer(4)]], uint tid [[thread_position_in_grid]],
+                        uint lane [[thread_index_in_simdgroup]]) {
+    uint row = tid / 32;
+    if (row >= cfg.x) {
+        uint j = cfg.x + (row - cfg.x) * cfg.y + lane;
+        float score = lane < cfg.y && isfinite(ranks[j]) ? ranks[j] : -INFINITY;
+        float peak = simd_max(score);
+        row = simd_min(lane < cfg.y && score == peak ? j : 0xffffffffu);
+        if (lane < cfg.y && j != row) out[j] = -INFINITY;
+    }
+    dotlinear::fixed_rows<dotlinear::Q8,3072,1>(w, x, out, row, lane);
+}
 #undef SINGLE
 
 // Each threadgroup belongs to exactly one matrix. Repeated endpoints
 // skip absent inputs, including the two unused slots in attention layers.
-kernel void dotori_mixer(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
+template <uint T>
+kernel void mixer_kernel(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
                          device const uchar *w2 [[buffer(2)]], device const uchar *w3 [[buffer(3)]],
                          device const uchar *w4 [[buffer(4)]], device const uchar *w5 [[buffer(5)]],
                          device const uchar *w6 [[buffer(6)]], device const uchar *w7 [[buffer(7)]],
@@ -394,18 +429,25 @@ kernel void dotori_mixer(device const uchar *w0 [[buffer(0)]], device const ucha
     device float *y[] = {y0,y1,y2,y3,y4,y5,y6,y7};
     uint m = uint(g >= end0.x) + uint(g >= end0.y) + uint(g >= end0.z) + uint(g >= end0.w)
            + uint(g >= end1.x) + uint(g >= end1.y) + uint(g >= end1.z);
-    if (m) g -= m <= 4 ? end0[m-1] : end1[m-5];
+    const uint start = !m ? 0 : m <= 4 ? end0[m-1] : end1[m-5];
+    // Every group projects four (plain) or eight (packed) output channels.
+    // The resulting count is the output stride between verification tokens.
+    const uint groups = (m < 4 ? end0[m] : end1[m-4]) - start;
     uint type = m < 4 ? type0[m] : type1[m-4];
-    uint i = g * 4 + simd;
+    uint i = (g - start) * 4 + simd;
     device const float4 *a = m < 6 ? x : shortcut;
     switch (type) {
-        case F32:  return single_rows<F32,3072,1>(w[m],a,y[m],i,lane);
-        case F16:  return single_rows<F16,3072,1>(w[m],a,y[m],i,lane);
-        case BF16: return single_rows<BF16,3072,1>(w[m],a,y[m],i,lane);
-        case Q8:   return single_rows<Q8,3072,1>(w[m],a,y[m],i,lane);
-        default:   return packed_rows<3072>(w[m],a,y[m],type,i*2,lane);
+        case F32:  return fixed_rows<F32,3072,1,T>(w[m],a,y[m],i,lane,groups);
+        case F16:  return fixed_rows<F16,3072,1,T>(w[m],a,y[m],i,lane,groups);
+        case BF16: return fixed_rows<BF16,3072,1,T>(w[m],a,y[m],i,lane,groups);
+        case Q8:   return fixed_rows<Q8,3072,1,T>(w[m],a,y[m],i,lane,groups);
+        default:   return packed_rows<3072,T>(w[m],a,y[m],type,i*2,lane,groups);
     }
 }
+template [[host_name("dotori_mixer")]]  kernel decltype(mixer_kernel<1>) mixer_kernel<1>;
+template [[host_name("dotori_mixer2")]] kernel decltype(mixer_kernel<2>) mixer_kernel<2>;
+template [[host_name("dotori_mixer3")]] kernel decltype(mixer_kernel<3>) mixer_kernel<3>;
+template [[host_name("dotori_mixer4")]] kernel decltype(mixer_kernel<4>) mixer_kernel<4>;
 
 // Each record in the transient routing map holds the expert number, the
 // number of rows, and up to 16 original token-route indices. Assignment
