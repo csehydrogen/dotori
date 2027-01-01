@@ -43,6 +43,9 @@ constexpr bool mqa(U l) {
 constexpr bool mixer_only(U l) {
     return l == 2 || l == 6 || l == 11 || l == 16 || l == 21 || l == 26 || l == 31 || l == 35;
 }
+constexpr bool routed_layer(U l) {
+    return l >= 3 && l < 38 && !mixer_only(l);
+}
 std::string shaders(const std::string& dir) {
     std::ostringstream s;
     for (auto name : {"iq_tables.metal", "linear.metal", "nano.metal"}) {
@@ -56,6 +59,10 @@ std::string shaders(const std::string& dir) {
 struct Matrix {
     Buffer data;
     U cols, rows, type, n_experts;
+    MixerProjection mixer(Buffer output) const {
+        if (cols != D || n_experts) throw std::logic_error("invalid mixer weights");
+        return {data, output, rows, type};
+    }
 };
 struct Weights {
     const GGUF& gguf;
@@ -172,6 +179,7 @@ struct Nano::Impl {
     GPU gpu;
     Weights target;
     std::unique_ptr<Weights> auxiliary;
+    std::array<Matrix, layers> decode_routers{};
     std::array<State, max_slots> states;
     std::mutex mutex;
     std::condition_variable changed;
@@ -194,6 +202,15 @@ struct Nano::Impl {
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
         check_metadata(file, false, o.context);
         target.mapping = gpu.bind(file.base(), file.size());
+        for (U l = 0; l < layers; ++l) {
+            if (!routed_layer(l)) continue;
+            auto& m = decode_routers[l];
+            m = target.layer(l).matrix("ffn_gate_inp", D, banks);
+            if (m.type == 0) {
+                auto packed = exact_bf16(gpu, m.data);
+                if (packed.bytes) m = {packed, D, banks, 30, 0};
+            }
+        }
         if (!o.mtp.empty()) {
             draft = std::make_unique<GGUF>(o.mtp);
             check_metadata(*draft, true, o.context);
@@ -349,15 +366,28 @@ struct Nano::Impl {
             row += count;
         }
     }
+    void mixer(const Weights& w, U layer, Buffer input, U n, std::array<MixerProjection, 8> jobs) {
+        // Without a query we are filling KV for a draft prefix or one
+        // sequence in a batch. The batch projects its queries together.
+        if (n != 1 || !jobs[0].rows) {
+            return gpu.parallel(n >= 8, [&] {
+                for (const auto& j : jobs)
+                    if (j.rows) linear({j.weights, D, j.rows, j.type, 0}, input, j.output, n);
+            });
+        }
+        // Both projections read the pre-mixer shortcut. The shared expert
+        // needs the updated residual stream and stays in moe().
+        if (routed_layer(layer)) {
+            jobs[6] = decode_routers[layer].mixer(router);
+            jobs[7] = w.matrix("ffn_latent_down", D, 768).mixer(latent);
+        }
+        mixer_projections(gpu, input, shortcut, jobs);
+    }
     void gdp(const Weights& w, Batch batch, U layer, U n, bool checkpoint) {
-        gpu.parallel(n == 1 || n >= 8, [&] {
-            linear(w.matrix("attn_q", D, 3072), normed, q, n);
-            linear(w.matrix("attn_k", D, 9216), normed, k, n);
-            linear(w.matrix("attn_v", D, 4608), normed, v, n);
-            linear(w.matrix("attn_gate", D, 1536), normed, gate, n);
-            linear(w.matrix("ssm_alpha", D, 24), normed, alpha, n);
-            linear(w.matrix("ssm_beta", D, 72), normed, beta, n);
-        });
+        mixer(w, layer, normed, n,
+              {w.matrix("attn_q", D, 3072).mixer(q), w.matrix("attn_k", D, 9216).mixer(k),
+               w.matrix("attn_v", D, 4608).mixer(v), w.matrix("attn_gate", D, 1536).mixer(gate),
+               w.matrix("ssm_alpha", D, 24).mixer(alpha), w.matrix("ssm_beta", D, 72).mixer(beta)});
         auto filter = w.floats("ssm_conv1d.weight", 4, 16896);
         segments(batch, layer, n, [&](LayerState& s, U pos, U row, U count) {
             map("causal_conv", 16896,
@@ -376,22 +406,21 @@ struct Nano::Impl {
         linear(w.matrix("attn_output", 1536, D), attn, update, n);
     }
 
-    void fill_kv(const Weights& w, LayerState& s, U n, U pos, Buffer input, Buffer query = {}) {
-        gpu.parallel(n >= 8, [&] {
-            if (query.bytes) linear(w.matrix("attn_q", D, 4096), input, query, n);
-            linear(w.matrix("attn_k", D, 256), input, rows(s.k, pos, n, 256), n);
-            linear(w.matrix("attn_v", D, 256), input, rows(s.v, pos, n, 256), n);
-            if (opt.context > 2048) linear(w.matrix("indexer.attn_k", D, 128), input, k, n);
-        });
+    void fill_kv(const Weights& w, U layer, LayerState& s, U n, U pos, Buffer input, Buffer query = {}) {
+        mixer(w, layer, input, n,
+              {query.bytes ? w.matrix("attn_q", D, 4096).mixer(query) : MixerProjection{},
+               w.matrix("attn_k", D, 256).mixer(rows(s.k, pos, n, 256)),
+               w.matrix("attn_v", D, 256).mixer(rows(s.v, pos, n, 256)),
+               opt.context > 2048 ? w.matrix("indexer.attn_k", D, 128).mixer(k) : MixerProjection{}});
         if (opt.context > 2048) {
             norm(k, w.floats("indexer.k_norm.weight", 128), rows(s.index_k, pos, n, 128), n, 128,
                  w.floats("indexer.k_norm.bias", 128));
         }
     }
 
-    void prepare_attention(const Weights& w, LayerState& s, U pos, U row, U n, Buffer query = {}) {
+    void prepare_attention(const Weights& w, U layer, LayerState& s, U pos, U row, U n, Buffer query = {}) {
         auto input = rows(normed, row, n);
-        fill_kv(w, s, n, pos, input, query);
+        fill_kv(w, layer, s, n, pos, input, query);
         if (pos + n > 2048) {
             norm(input, w.floats("indexer.q_norm.weight", D), index_norm, n, D,
                  w.floats("indexer.q_norm.bias", D));
@@ -410,7 +439,7 @@ struct Nano::Impl {
         if (batch.size() == 1) {
             // Draft prediction uses hidden rows immediately preceding the target position.
             const U pos = batch.front()->pos - (layer == layers ? n : 0);
-            prepare_attention(w, first, pos, 0, n, q);
+            prepare_attention(w, layer, first, pos, 0, n, q);
             if (n == 1) {
                 gpu.launch("decode_scores", {div_up(std::min(pos + 1, 2048u), 8)}, 256,
                            {q, first.k, selected, decode_scores, pos});
@@ -424,7 +453,7 @@ struct Nano::Impl {
             // Decode queries share a projection, but each sequence has its own KV buffers.
             linear(w.matrix("attn_q", D, 4096), normed, q, n);
             for (U i = 0; i < n; ++i)
-                prepare_attention(w, batch[i]->state->cache[layer], batch[i]->pos, i, 1);
+                prepare_attention(w, layer, batch[i]->state->cache[layer], batch[i]->pos, i, 1);
             // A two-row dispatch still needs valid bindings for the unused third slot.
             auto& second = batch[1]->state->cache[layer];
             auto& last = batch.back()->state->cache[layer];
@@ -435,10 +464,12 @@ struct Nano::Impl {
         linear(w.matrix("attn_output", 4096, D), attn, update, n);
     }
 
-    void moe(const Weights& w, U n) {
+    void moe(const Weights& w, U n, bool prepared = false) {
         gpu.parallel(n >= 8, [&] {
-            linear(w.matrix("ffn_gate_inp", D, 512), shortcut, router, n);
-            linear(w.matrix("ffn_latent_down", D, 768), shortcut, latent, n);
+            if (!prepared) {
+                linear(w.matrix("ffn_gate_inp", D, banks), shortcut, router, n);
+                linear(w.matrix("ffn_latent_down", D, 768), shortcut, latent, n);
+            }
             linear(w.matrix("ffn_up_shexp", D, 4096), normed, wide, n);
         });
         gpu.launch("route10", {n}, 256, {router, w.floats("exp_probs_b.bias", 512), id, probs});
@@ -486,7 +517,7 @@ struct Nano::Impl {
         map("hc_init", n * D, {normed, streams});
         for (U l = 0; l < layers; l++) {
             const auto w = target.layer(l);
-            bool routed = l >= 3 && l < 38 && !mixer_only(l);
+            bool routed = routed_layer(l);
             read(w, "attn", "attn_norm", normed, n);
             if (routed) read(w, "moe", "ffn_pre_exp_norm", shortcut, n);
             if (mqa(l))
@@ -497,7 +528,7 @@ struct Nano::Impl {
             if (mixer_only(l)) continue;
             read(w, "ffn", "ffn_norm", normed, n);
             if (routed)
-                moe(w, n);
+                moe(w, n, n == 1);
             else {
                 linear(w.matrix("ffn_up", D, 12288), normed, wide, n);
                 map("sqrelu", n * 12288, {wide});
@@ -527,7 +558,7 @@ struct Nano::Impl {
         norm(draft_hidden, w.floats("attn_norm.weight", D), normed, n);
         if (!need_logits) {
             // The only draft block has no downstream layer. Prefill needs just its KV cache.
-            fill_kv(w, seq.state->cache[layers], n, pos, normed);
+            fill_kv(w, layers, seq.state->cache[layers], n, pos, normed);
             gpu.finish();
             return;
         }

@@ -14,6 +14,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 using namespace dotori;
 using U = uint32_t;
@@ -240,6 +241,78 @@ static void check(GPU& gpu, Format f) {
     std::cout << "GGUF type " << f.type << " OK, max normalized absolute error " << peak << "\n";
 }
 
+// Compare each single-token specialization with the original GEMV, including
+// partially occupied threadgroups and dimensions used by the latent projections.
+static void check_single(GPU& gpu, Format f) {
+    constexpr U channels = 10;
+    for (U k : {768u, 1536u, 3072u, 4096u, 12288u}) {
+        auto op = vector_projection(k, channels, 1, f.type, 0);
+        bool packed = decode_format(f.type) && (k == 1536 || k == 3072 || k == 4096);
+        bool active = packed || (f.type == 8 && k != 1536) || (k == 3072 && (f.type == 0 || f.type == 30));
+        if (!active) continue;
+        if (std::string_view(op.kernel) == "dotori_gemv") throw std::runtime_error("missing specialization");
+        auto w = gpu.allocate(k * channels / f.span * f.bytes);
+        make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, k * channels);
+        auto x = gpu.allocate(k * 4), ref = gpu.allocate(channels * 4), y = gpu.allocate((channels + 1) * 4);
+        auto* a = static_cast<float*>(gpu.host(x));
+        auto* b = static_cast<float*>(gpu.host(y));
+        for (U i = 0; i < k; ++i)
+            a[i] = (int(randbyte(i)) - 128) / 127.f;
+        std::fill_n(b, channels + 1, std::numeric_limits<float>::quiet_NaN());
+        Arg p(k, channels, 1, f.type), e(0, 0);
+        gpu.launch("dotori_gemv", {(channels + 3) / 4}, 128, {w, x, ref, p, x, e});
+        gpu.launch(op.kernel, op.groups, 128, {w, x, y, p, x, e});
+        gpu.finish();
+        if (std::memcmp(gpu.host(ref), b, ref.bytes) || !std::isnan(b[channels]))
+            throw std::runtime_error(std::string(op.kernel) + " differs from GEMV or exceeded output");
+    }
+}
+
+static void check_mixer(GPU& gpu) {
+    constexpr U k = 3072;
+    auto x = gpu.allocate(k * 4), shortcut = gpu.allocate(k * 4);
+    for (U i = 0; i < k; ++i) {
+        static_cast<float*>(gpu.host(x))[i] = (int(randbyte(i)) - 128) / 127.f;
+        static_cast<float*>(gpu.host(shortcut))[i] = (int(randbyte(i + k)) - 128) / 128.f;
+    }
+    static_cast<float*>(gpu.host(shortcut))[0] = -0.f;
+    auto packed = exact_bf16(gpu, shortcut);
+    if (!packed.bytes || exact_bf16(gpu, x).bytes ||
+        exact_bf16(gpu, shortcut.slice(2, shortcut.bytes - 4)).bytes)
+        throw std::runtime_error("incorrect BF16 eligibility");
+    for (U i = 0; i < k; ++i)
+        if (U(static_cast<uint16_t*>(gpu.host(packed))[i]) << 16 !=
+            std::bit_cast<U>(static_cast<float*>(gpu.host(shortcut))[i]))
+            throw std::runtime_error("BF16 packing changed a weight");
+
+    // Full recurrent group, attention with and without index keys, and no router.
+    for (U mask : {0xffu, 0xcfu, 0xc7u, 0x3fu}) {
+        std::array<MixerProjection, 8> jobs{};
+        Buffer ref[8];
+        for (U i = 0; i < jobs.size(); ++i) {
+            if (!(mask & (1u << i))) continue;
+            Format f = formats[(i + mask) % std::size(formats)];
+            const U n = (i + 1) * 8;
+            auto w = gpu.allocate(n * k / f.span * f.bytes);
+            make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, n * k);
+            ref[i] = gpu.allocate(n * 4);
+            auto y = gpu.allocate((n + 1) * 4);
+            std::fill_n(static_cast<float*>(gpu.host(y)), n + 1, std::numeric_limits<float>::quiet_NaN());
+            jobs[i] = {w, y, n, f.type};
+            gpu.launch("dotori_gemv", {n / 4}, 128,
+                       {w, i < 6 ? x : shortcut, ref[i], Arg(k, n, 1, f.type), x, Arg(0, 0)});
+        }
+        mixer_projections(gpu, x, shortcut, jobs);
+        gpu.finish();
+        for (U i = 0; i < jobs.size(); ++i) {
+            if (!jobs[i].rows) continue;
+            auto* b = static_cast<float*>(gpu.host(jobs[i].output));
+            if (std::memcmp(gpu.host(ref[i]), b, ref[i].bytes) || !std::isnan(b[jobs[i].rows]))
+                throw std::runtime_error("mixer projection differs from GEMV or exceeded output");
+        }
+    }
+}
+
 // Use the actual projection shapes and ten routes, but just two weight banks.
 // One-hot inputs make the comparison with the vector projection exact.
 static void check_expert_shape(GPU& gpu, Format f, bool down) {
@@ -318,11 +391,13 @@ int main(int argc, char** argv) try {
     std::cout << gpu.name() << "\n";
     for (auto f : formats) {
         check(gpu, f);
+        check_single(gpu, f);
         if (f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22) {
             check_expert_shape(gpu, f, false);
             check_expert_shape(gpu, f, true);
         }
     }
+    check_mixer(gpu);
     check_routing(gpu);
     return 0;
 } catch (const std::exception& e) {

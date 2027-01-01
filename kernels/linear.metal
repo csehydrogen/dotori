@@ -302,6 +302,101 @@ template [[host_name("dotori_decode42")]] kernel decltype(proj_decode<4,2>) proj
 template [[host_name("dotori_decode43")]] kernel decltype(proj_decode<4,3>) proj_decode<4,3>;
 template [[host_name("dotori_decode81")]] kernel decltype(proj_decode<8,1>) proj_decode<8,1>;
 
+// One dense token. Fixed widths let Metal issue independent loads across
+// adjacent blocks. Accumulate in the same order as the general vector path.
+namespace dotlinear {
+template <Format F, uint K, uint R>
+inline void single_rows(device const uchar *w, device const float4 *x, device float *y,
+                        uint row, uint lane) {
+    const uint step = stride(K, F);
+    w += ulong(row) * step;
+    float acc[R] = {};
+    constexpr uint unroll = F == Q8 ? 4 : 2;
+    #pragma clang loop unroll_count(unroll)
+    for (uint k = lane * 8; k < K; k += 256) {
+        Octet a = {x[k/4], x[k/4+1]};
+        for (uint r = 0; r < R; ++r) {
+            Octet b = unpack(w + r * step, k, K, F);
+            acc[r] += dot(a.lo, b.lo) + dot(a.hi, b.hi);
+        }
+    }
+    for (uint r = 0; r < R; ++r) {
+        float value = simd_sum(acc[r]);
+        if (!lane) y[row + r] = value;
+    }
+}
+
+template <uint K>
+inline void packed_rows(device const uchar *w, device const float4 *x, device float *y,
+                        uint format, uint row, uint lane) {
+    switch (format) {
+#define PACKED(F) case F: return single_rows<F,K,2>(w,x,y,row,lane)
+        PACKED(Q4K);
+        PACKED(IQ2XXS);
+        PACKED(IQ3XXS);
+        PACKED(IQ3S);
+        PACKED(IQ2S);
+        PACKED(IQ4XS);
+        PACKED(MXFP4);
+#undef PACKED
+    }
+}
+}
+
+template <uint K, uint R, dotlinear::Format F = dotlinear::F32>
+kernel void single_projection(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                              device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                              uint gid [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
+    uint row = gid / 32 * R;
+    if (row >= p.y) return;
+    if (R == 1) dotlinear::single_rows<F,K,1>(w,x,y,row,lane);
+    else dotlinear::packed_rows<K>(w,x,y,p.w,row,lane);
+}
+#define SINGLE(NAME, ...) template [[host_name(NAME)]] kernel decltype(single_projection<__VA_ARGS__>) single_projection<__VA_ARGS__>
+SINGLE("dotori_q8_768", 768,1,dotlinear::Q8);
+SINGLE("dotori_q8_3072", 3072,1,dotlinear::Q8);
+SINGLE("dotori_q8_4096", 4096,1,dotlinear::Q8);
+SINGLE("dotori_q8_12288", 12288,1,dotlinear::Q8);
+SINGLE("dotori_bf16_3072", 3072,1,dotlinear::BF16);
+SINGLE("dotori_f32_3072", 3072,1,dotlinear::F32);
+SINGLE("dotori_packed_1536", 1536,2);
+SINGLE("dotori_packed_3072", 3072,2);
+SINGLE("dotori_packed_4096", 4096,2);
+#undef SINGLE
+
+// Each threadgroup belongs to exactly one matrix. Repeated endpoints
+// skip absent inputs, including the two unused slots in attention layers.
+kernel void dotori_mixer(device const uchar *w0 [[buffer(0)]], device const uchar *w1 [[buffer(1)]],
+                         device const uchar *w2 [[buffer(2)]], device const uchar *w3 [[buffer(3)]],
+                         device const uchar *w4 [[buffer(4)]], device const uchar *w5 [[buffer(5)]],
+                         device const uchar *w6 [[buffer(6)]], device const uchar *w7 [[buffer(7)]],
+                         device float *y0 [[buffer(8)]], device float *y1 [[buffer(9)]],
+                         device float *y2 [[buffer(10)]], device float *y3 [[buffer(11)]],
+                         device float *y4 [[buffer(12)]], device float *y5 [[buffer(13)]],
+                         device float *y6 [[buffer(14)]], device float *y7 [[buffer(15)]],
+                         device const float4 *x [[buffer(16)]], device const float4 *shortcut [[buffer(17)]],
+                         constant uint4 &end0 [[buffer(18)]], constant uint4 &end1 [[buffer(19)]],
+                         constant uint4 &type0 [[buffer(20)]], constant uint4 &type1 [[buffer(21)]],
+                         uint g [[threadgroup_position_in_grid]], uint simd [[simdgroup_index_in_threadgroup]],
+                         uint lane [[thread_index_in_simdgroup]]) {
+    using namespace dotlinear;
+    device const uchar *w[] = {w0,w1,w2,w3,w4,w5,w6,w7};
+    device float *y[] = {y0,y1,y2,y3,y4,y5,y6,y7};
+    uint m = uint(g >= end0.x) + uint(g >= end0.y) + uint(g >= end0.z) + uint(g >= end0.w)
+           + uint(g >= end1.x) + uint(g >= end1.y) + uint(g >= end1.z);
+    if (m) g -= m <= 4 ? end0[m-1] : end1[m-5];
+    uint type = m < 4 ? type0[m] : type1[m-4];
+    uint i = g * 4 + simd;
+    device const float4 *a = m < 6 ? x : shortcut;
+    switch (type) {
+        case F32:  return single_rows<F32,3072,1>(w[m],a,y[m],i,lane);
+        case F16:  return single_rows<F16,3072,1>(w[m],a,y[m],i,lane);
+        case BF16: return single_rows<BF16,3072,1>(w[m],a,y[m],i,lane);
+        case Q8:   return single_rows<Q8,3072,1>(w[m],a,y[m],i,lane);
+        default:   return packed_rows<3072>(w[m],a,y[m],type,i*2,lane);
+    }
+}
+
 // Each record in the transient routing map holds the expert number, the
 // number of rows, and up to 16 original token-route indices. Assignment
 // order is intentionally unspecified. The final store restores caller order.
