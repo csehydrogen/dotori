@@ -295,8 +295,8 @@ struct Nano::Impl {
 
     explicit Impl(const Options& o)
         : opt(o), file(o.model), tokenizer(file), gpu(shaders(o.kernels)), target{file, {}, {}} {
-        if (!opt.batch || opt.batch > 256 || opt.context < 2 || opt.context > max_context_tokens)
-            throw std::invalid_argument("context must be 2..1048576 and batch 1..256");
+        if (!opt.batch || opt.batch > 8192 || opt.context < 2 || opt.context > max_context_tokens)
+            throw std::invalid_argument("context must be 2..1048576 and batch 1..8192");
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
         if (o.mtp_tokens > max_drafts || (!o.mtp_tokens && !o.mtp.empty()))
             throw std::invalid_argument("invalid MTP depth or conflicting draft options");
@@ -423,12 +423,12 @@ struct Nano::Impl {
         constexpr size_t host_reserve = 1ull << 30;
         const U attention_layers = draft ? 9 : 8;
         const size_t bytes = KvPool::layer_bytes * attention_layers;
-        // Only one sequence uses score scratch at a time. Allow both
-        // page-rounded allocations to coexist while the score buffer grows.
+        // Prefill selects on chip. Only one sequence's decode or verification
+        // rows need global scores. Allow both allocations during a resize.
         auto scratch = [&](U pages) -> size_t {
             const U tokens = std::min(pages, pages_for(opt.context)) * KvPool::tokens;
             if (tokens <= 2048) return 0;
-            return 2 * GPU::allocation_size(tokens * sizeof(float) * std::max(opt.batch, verify_rows));
+            return 2 * GPU::allocation_size(tokens * sizeof(float) * verify_rows);
         };
         if (fixed + host_reserve >= memory_budget)
             throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
@@ -531,9 +531,7 @@ struct Nano::Impl {
         pool.bind();
         const U capacity = U(slot.pages.size()) * KvPool::tokens;
         if (capacity > 2048 && capacity > index_stride) {
-            allocate_live([&] {
-                gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, verify_rows));
-            });
+            allocate_live([&] { gpu.resize(index_scores, sizeof(float) * capacity * verify_rows); });
             index_stride = capacity;
         }
         return true;
@@ -674,10 +672,15 @@ struct Nano::Impl {
                 linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
                 linear(w.matrix("indexer.proj", D, 4), input, index_gate, n);
             });
-            Arg shape(pos, index_stride);
-            gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
-                       {index_q, s.table, index_gate, index_scores, shape});
-            gpu.launch("select_keys", {n}, 256, {index_scores, rows(selected, row, n, 2048), shape});
+            auto out = rows(selected, row, n, 2048);
+            if (n > verify_rows) {
+                gpu.launch("prefill_select_keys", {n}, 256, {index_q, s.table, index_gate, out, pos});
+            } else {
+                Arg shape(pos, index_stride);
+                gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
+                           {index_q, s.table, index_gate, index_scores, shape});
+                gpu.launch("select_keys", {n}, 256, {index_scores, out, shape});
+            }
         }
     }
     void attention(const Weights& w, Batch batch, U layer, U n, U pos) {
@@ -787,6 +790,8 @@ struct Nano::Impl {
         embed(target, ids, normed);
         map("hc_init", n * D, {normed, streams});
         for (U l = 0; l < layers; l++) {
+            // Keep a wide prefill from spending several seconds in one Metal command buffer.
+            if (n > 1024 && l && l % (32768 / n) == 0) gpu.finish();
             const auto w = target.layer(l);
             bool routed = routed_layer(l);
             read(w, "attn", "attn_norm", normed, n);

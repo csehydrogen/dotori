@@ -1,12 +1,14 @@
 """Check timing and replay invariants without loading the model."""
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from threading import Event
 import unittest
 from unittest.mock import Mock, patch
 
 from bench_client import read_stream
 from bench_mtp import check_decode, workloads
-from bench_prefill import interruption
+from bench_prefill import interruption, parse_args, report
 from bench_sessions import background, long_session, subagents
 from benchmark import Replay, default_reference, normalize, score, validate
 
@@ -21,6 +23,35 @@ def reply(text):
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_prefill_sweep_options(self):
+        default = parse_args(["binary", "model"])
+        self.assertEqual(default.batches, [32, 64, 128, 256])
+        self.assertFalse(default.no_interruption)
+        with patch("sys.stderr"):
+            for batches in ([], ["0"], ["33"], ["128", "128"], ["8224"]):
+                with self.subTest(batches=batches), self.assertRaises(SystemExit):
+                    parse_args(["binary", "model", "--batches", *batches])
+
+    @patch("builtins.print")
+    @patch("bench_prefill.trial")
+    def test_wide_sweep(self, trial, output):
+        args = parse_args(["binary", "model", "--batches", "128", "8192", "--repeat", "2", "--no-interruption"])
+        self.assertTrue(args.no_interruption)
+
+        def result(trace):
+            row = dict(prefill_s=1, prefill_tps=512)
+            case = dict(groups=[dict(engine=[row])], trace=trace)
+            return dict(memory=dict(index_scratch=0, kv_positions=8192), cases=dict(long_session=case))
+
+        with TemporaryDirectory() as folder, patch("bench_prefill.ROOT", Path(folder)):
+            trial.side_effect = [result(1), result(2), result(2), result(1)]
+            report(args)
+            self.assertEqual([call.args[1] for call in trial.call_args_list], [128, 8192, 8192, 128])
+            self.assertIn("differ from batch 128", str(output.call_args_list))
+            trial.side_effect = [result(1), result(2), result(3)]
+            with self.assertRaisesRegex(ValueError, "across trials for batch 8192"):
+                report(args)
+
     def test_session_references(self):
         self.assertEqual(default_reference("sessions", None), default_reference("sessions", 128))
         for batch in (32, 128):

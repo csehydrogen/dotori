@@ -59,7 +59,7 @@ struct GPU::Impl {
         const std::string_view name(op);
         const bool paged = name == "store_kv" || name == "index_scores" || name == "decode_scores" ||
                            name == "decode_values" || name == "causal_mqa" || name == "prefill_mqa" ||
-                           name == "batched_mqa";
+                           name == "batched_mqa" || name == "prefill_select_keys";
         return pipelines.emplace(op, Pipeline{p, paged}).first->second;
     }
 };

@@ -158,7 +158,7 @@ Both API routes share three active slots by default. Use `--slots 1` for serial 
 
 Each iteration processes at most one prompt chunk per prefilling request, then decodes ready sequences together. Requests can join or leave between iterations. Slots have separate page tables and recurrent state. They share model weights, projection scratch space and the page pool.
 
-The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 128 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 256`, independently of `--slots`. Larger chunks improve cold throughput but increase scratch memory and can lengthen pauses in another stream.
+The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 128 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 8192`, independently of `--slots`. Larger chunks can improve cold throughput. They also need more activation memory and can lengthen pauses in another stream.
 
 The scheduler considers requests that fit and prefers the longest reusable prefix, then the fewest additional pages, then arrival order. A sibling can wait for a common checkpoint. After four bypasses, an older request gets priority over later arrivals. Requests sharing a tool catalog scope stay ordered.
 
@@ -166,7 +166,9 @@ Server logs show `queue_s` through admission, `batched_steps` for shared decode 
 
 ### Memory budget
 
-Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the larger of the prefill chunk size, slot count and verification width (up to four rows). A long prompt reuses the same buffers for each chunk. The attention index uses additional temporary scores proportional to the largest live capacity and chunk size.
+Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the largest of the prefill chunk size, slot count and verification width (up to four rows). A long prompt reuses the same buffers for each chunk.
+
+During prefill, a fused Metal kernel scores each query's visible keys and retains the best 2,048 in threadgroup memory. Only the selected positions go to the next kernel. Decode, speculative verification and short prompt tails use a separate score buffer. Its size scales with live KV capacity and verification width, independently of the prefill limit.
 
 Dotori reserves 1 GiB for the host and allows both old and new index score buffers during resizing. The remaining space sets the shared pool limit. The host allowance estimates runtime, tokenizer and request memory. Actual process memory can vary, so 8 GiB of free memory is not guaranteed.
 
@@ -176,10 +178,10 @@ Measured with IQ3_S, three slots and the default 128-token prefill limit on the 
 
 | Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Main only | 37.46 GiB | 20 KiB | 16.70 GiB | 3,420 | 875,520 |
-| MTP, one proposal | 40.79 GiB | 22.5 KiB | 13.61 GiB | 2,477 | 634,112 |
-| MTP, two proposals | 40.82 GiB | 22.5 KiB | 13.57 GiB | 2,471 | 632,576 |
-| MTP, three proposals | 40.85 GiB | 22.5 KiB | 13.54 GiB | 2,465 | 631,040 |
+| Main only | 37.46 GiB | 20 KiB | 17.52 GiB | 3,589 | 918,784 |
+| MTP, one proposal | 40.79 GiB | 22.5 KiB | 14.20 GiB | 2,585 | 661,760 |
+| MTP, two proposals | 40.82 GiB | 22.5 KiB | 14.16 GiB | 2,578 | 659,968 |
+| MTP, three proposals | 40.85 GiB | 22.5 KiB | 14.12 GiB | 2,571 | 658,176 |
 
 These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even during shared decoding. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
 

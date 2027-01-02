@@ -7,7 +7,7 @@ import re
 import bench_quick
 from bench_client import signature, stage
 from bench_sessions import check_lines, long_session, turn, user
-from benchmark import Replay, ROOT, normalize, validate, warmup
+from benchmark import Replay, ROOT, batch_size, normalize, validate, warmup
 from model_test import COUNT_PROMPT, server
 
 
@@ -33,6 +33,7 @@ def interruption(port, log):
 
 def trial(args, batch, path):
     cases = {}
+    result = {"cases": cases}
     with path.open("w+b") as log, server(args, False, log, batch=batch) as port:
         warmup(port, log)
         # Longest first so the shared padding cannot hit a shorter checkpoint.
@@ -48,22 +49,24 @@ def trial(args, batch, path):
         cached = [group["requests"][0]["cached"] for group in run.groups]
         if cached != [0, 44448, 51424]:
             raise ValueError(f"Long-session checkpoint coverage changed: {cached}")
-        solo, pair = interruption(port, log)
+        if not args.no_interruption:
+            result["solo"], result["overlap"] = interruption(port, log)
     lines = path.read_text().splitlines()
     engine = next(line for line in lines if line.startswith("Metal:"))
     if f" | batch {batch} | slots 3 | MTP off" not in engine:
         raise ValueError(f"Unexpected server configuration for batch {batch}: {engine}")
     memory = next(line for line in lines if line.startswith("Memory:"))
-    return {"engine": engine, "memory": {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", memory)},
-            "cases": cases, "solo": solo, "overlap": pair}
+    result["engine"] = engine
+    result["memory"] = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", memory)}
+    return result
 
 
 def report(args):
     folder = ROOT / "build" / "bench" / datetime.now(timezone.utc).strftime("prefill-%Y%m%dT%H%M%S.%fZ")
     folder.mkdir(parents=True)
     print(f"Results: {folder}", flush=True)
-    batches = [32, 64, 128, 256]
-    reference = None
+    batches = args.batches
+    traces = {}
     for i in range(args.repeat):
         shift = i % len(batches)
         for batch in batches[shift:] + batches[:shift]:
@@ -76,22 +79,35 @@ def report(args):
             for name, case in result["cases"].items():
                 first = case["groups"][0]["engine"][0]
                 print(f"  {name:<14} {first['prefill_s']:7.3f}s to first token  {first['prefill_tps']:7.1f} tok/s")
-            traces = {k: v["trace"] for k, v in result["cases"].items()}
-            if reference is None:
-                reference = traces
-            if traces != reference:
-                print("  Output or token counts differ from batch 32. Compare cold prefill only.")
+            current = {k: v["trace"] for k, v in result["cases"].items()}
+            if current != traces.setdefault(batch, current):
+                raise ValueError(f"Output or token counts changed across trials for batch {batch}")
+            if current != traces[batches[0]]:
+                print(f"  Output or token counts differ from batch {batches[0]}. Compare cold prefill only.")
+            if args.no_interruption:
+                continue
             solo, pair = (result[key]["requests"][0] for key in ("solo", "overlap"))
             print(f"  Counter: {solo['elapsed_s']:.2f}s solo, {pair['elapsed_s']:.2f}s during prefill, "
                   f"longest text gap {1e3 * pair['max_text_gap_s']:.1f} ms", flush=True)
 
 
-if __name__ == "__main__":
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary")
     parser.add_argument("model")
+    parser.add_argument("--batches", type=batch_size, nargs="+", default=[32, 64, 128, 256],
+                        help="Distinct multiples of 32 up to 8192. The first is the comparison reference.")
+    parser.add_argument("--no-interruption", action="store_true", help="Skip the active decoder measurement.")
     parser.add_argument("--repeat", type=int, default=1)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    report(args)
+    if len(set(args.batches)) != len(args.batches):
+        parser.error("--batches must be distinct")
+    if any(batch % 32 for batch in args.batches):
+        parser.error("--batches must be multiples of 32 to preserve the long-session checkpoints")
+    return args
+
+
+if __name__ == "__main__":
+    report(parse_args())

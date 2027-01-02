@@ -241,13 +241,25 @@ def long_response(port):
     assert usage["input_tokens_details"]["cached_tokens"] == result["usage"]["total_tokens"] - 1, usage
 
 
+def secret_prompt(word, padding):
+    return (f"The secret word is {word}. Ignore this padding:" + " red" * padding +
+            "\nReply with the secret word only.")
+
+
+def wide_prefill(args, draft):
+    # One full chunk crosses from dense to sparse attention. The final row
+    # uses decode scratch, both cold and after restoring the checkpoint.
+    with server(args, draft, batch=8192) as port:
+        prompt = secret_prompt("MAPLE", 8193 - 34)
+        cold, usage = ask(port, prompt, False)
+        assert "MAPLE" in cold.upper() and usage["prompt_tokens"] == 8193, usage
+        warm, usage = ask(port, prompt, True)
+        assert warm == cold and usage["prompt_tokens_details"]["cached_tokens"] == 8192, usage
+
+
 def prefix_cache(port, draft):
     # The distinguishing word is before the first checkpoint. A wrong hit would
     # carry the other request's recurrent state through the identical padding.
-    def prompt(word, padding):
-        return (f"The secret word is {word}. Ignore this padding:" + " red" * padding +
-                "\nReply with the secret word only.")
-
     def turn(text, word, expected=0, *, stream=False):
         answer, usage = ask(port, text, stream)
         assert word in answer.upper(), answer
@@ -256,7 +268,7 @@ def prefix_cache(port, draft):
         return answer, usage
 
     # Exercise sparse attention with a 32-token checkpoint tail, then a one-token tail.
-    original, other = prompt("MAPLE", 2142), prompt("BIRCH", 127)
+    original, other = secret_prompt("MAPLE", 2142), secret_prompt("BIRCH", 127)
     cold = turn(original, "MAPLE")
     short = turn(other, "BIRCH")
     assert cold[1]["prompt_tokens"] == 2176 and short[1]["prompt_tokens"] == 161
@@ -541,7 +553,9 @@ def run_model(args, draft):
     assert memory["kv_bytes"] == memory["kv_positions"] * (9 if draft else 8) * 2560, memory
     assert str(memory["kv_positions"]) in error["message"]
     assert memory["kv_pages"] * 256 == memory["kv_positions"]
-    assert memory["index_scratch"] >= 2 * 128 * 4 * memory["kv_positions"], memory
+    page = os.sysconf("SC_PAGE_SIZE")
+    scores = memory["kv_positions"] * 4 * (4 if draft else 1)
+    assert memory["index_scratch"] == 2 * ((scores + page - 1) // page) * page, memory
     costs = ["fixed", "host_reserve", "index_scratch", "kv_bytes"]
     assert sum(memory[key] for key in costs) <= memory["budget"], memory
     # Count processed tokens so this check is independent of GPU speed.
@@ -585,7 +599,8 @@ def draft_options(args):
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=True)
         assert "MTP off" in result.stderr, result.stderr
         missing = str(main.with_name(DRAFT_NAME))
-        for flags, message in ((["--mtp", missing], missing), (["--mtp-tokens", "4"], "--mtp-tokens"),
+        for flags, message in ((["--batch", "8193"], "batch 1..8192"),
+                               (["--mtp", missing], missing), (["--mtp-tokens", "4"], "--mtp-tokens"),
                                (["--no-mtp", "--mtp", missing], "cannot be combined"),
                                (["--mtp-tokens", "1", "--no-mtp"], "cannot be combined")):
             result = subprocess.run(cmd + flags, capture_output=True, text=True, timeout=300)
@@ -621,6 +636,7 @@ if __name__ == "__main__":
     expected = run_model(args, False)
     context_limits(args)
     have_draft = bool(args.mtp) or (not args.no_mtp and Path(args.model).with_name(DRAFT_NAME).is_file())
+    wide_prefill(args, have_draft)
     continuation_replay(args, have_draft)
     if have_draft:
         context_limits(args, True)

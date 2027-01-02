@@ -14,9 +14,72 @@ The historical measurements below use the original 32-token reference unless spe
 
 ## Prefill chunk size
 
-Dotori now defaults to 128 prompt tokens per step. Use `--batch 256` for the fastest cold prefill we measured or `--batch 64` for smoother streaming during a second request. All sizes support the same three decode slots.
+Dotori defaults to 128 prompt tokens per step. Use `--batch` to change the limit up to 8,192. All sizes support the same three decode slots.
 
-Reproduce the [chunk comparison](../tests/bench_prefill.py) on an idle GPU.
+### Fused index scoring and selection
+
+Run the [chunk comparison](../tests/bench_prefill.py) on an idle GPU. Each limit starts a fresh server and warms it with an unrelated prompt.
+
+```sh
+python3 tests/bench_prefill.py build/dotori "$MODEL" --batches 128 8192 256 512 1024 2048 4096
+```
+
+The sweep accepts multiples of 32 to preserve the same prompt checkpoints. Use `--repeat 2` to rotate the starting size and check that each size reproduces its own traces. Use `--no-interruption` to skip the concurrent stream.
+
+The [prefill kernel](../kernels/nano.metal) computes FP32 scores for up to 5,120 visible keys per query. It keeps 2,048 winners, adds up to 3,072 new scores and repeats until it reaches the query position. Each merge uses the same radix cutoff and tie rules as decode. Only the final key positions leave the threadgroup.
+
+The old score matrix grew with both context length and chunk size. At 8,192 rows and 262,144 keys, a single FP32 matrix would take 8 GiB. Fusion removes that allocation. The remaining score reservation covers decode and verification, including buffer growth. Other activations still grow with the chunk limit.
+
+We ran one trial per size on a 64 GB Apple M5 Max with IQ3_S, greedy decoding, three slots and MTP disabled. The first three timing columns show engine seconds to the first generated token from a cold prompt. The last two columns measure the effect of an 8,192-token arrival on a separate 384-token counting stream.
+
+| Limit | 512 tokens | 4,096 tokens | 44,450 tokens | Long prompt tok/s | Counter with arrival | Longest text gap |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.411 | 3.50 | 49.01 | 907 | 11.20 s | 129 ms |
+| 256 | 0.384 | 3.26 | 43.92 | 1,012 | 10.82 s | 232 ms |
+| 512 | 0.378 | 3.22 | 41.13 | 1,081 | 10.75 s | 438 ms |
+| **1,024** | **0.373** | **3.20** | **40.35** | **1,102** | **10.82 s** | **865 ms** |
+| 2,048 | 0.379 | 3.31 | 40.89 | 1,087 | 10.98 s | 1,769 ms |
+| 4,096 | 0.384 | 3.51 | 42.49 | 1,046 | 11.33 s | 3,673 ms |
+| 8,192 | 0.373 | 3.49 | 44.44 | 1,000 | 11.80 s | 7,602 ms |
+
+At 1,024, cold prefill took 8.66 seconds less than at 128, increasing throughput by 21.5%. The 512 and 2,048 timings were within 2% of the fastest run. A single trial cannot reliably rank those three. The counter alone took 3.77–3.80 seconds. The 128-token default keeps pauses short when a second request arrives.
+
+All seven sizes returned the expected failure names and reused 44,448 then 51,424 tokens. Only the second turn's trace varied. Limits of 512, 1,024 and 4,096 produced 26 tokens there, compared with 39 elsewhere. The comparison uses the identical cold turn.
+
+#### Isolating the effect of fusion
+
+For a control, we raised only the previous engine's batch cap and replayed the same workloads with its two-pass selector. At 512 and 1,024, each control matched the corresponding fused outputs, reasoning token counts and requests. Both controls reproduced the shorter second turn. The 128 and 256 runs also matched their earlier traces.
+
+| Limit | Two-pass cold prefill | Fused cold prefill | Two-pass scratch | Fused scratch |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 42.17 s | 41.13 s | 2,957 MiB | 6.94 MiB |
+| 1,024 | 41.12 s | 40.35 s | 4,990 MiB | 6.84 MiB |
+
+At 1,024, fusion saved about 1.9% of the cold prefill time at the same chunk size. The larger gain came from increasing the chunk size. Scratch here is the maximum reservation during resizing. The 44,450-token prompt used only part of it.
+
+The [kernel tests](../tests/core.cpp) compare all 2,048 key positions in order against the two-pass path and a CPU reference. They cover negative cutoffs, ties, adjacent FP32 scores, page boundaries and a 1,048,576-position scan with repeated read-only pages.
+
+At the default 128, a separate `make bench` replay matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The session score was 99.76 against 100. The full long session took 58.09 seconds.
+
+#### Capacity with fused selection
+
+The [56 GiB budget](../README.md#memory-budget) includes the weights, fixed buffers, host allowance, scratch reservation and shared KV pool. The last column comes from separate startup measurements with the MXFP4 draft and three proposals.
+
+| Limit | Main only, weights and fixed buffers | Main only, index scratch | Main only, KV positions | With MTP, KV positions |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 37.46 GiB | 7.03 MiB | 918,784 | 658,176 |
+| 256 | 37.53 GiB | 7.00 MiB | 915,200 | 655,104 |
+| 512 | 37.67 GiB | 6.94 MiB | 908,288 | 648,704 |
+| 1,024 | 37.94 GiB | 6.84 MiB | 893,952 | 635,904 |
+| 2,048 | 38.49 GiB | 6.63 MiB | 865,280 | 610,560 |
+| 4,096 | 39.58 GiB | 6.19 MiB | 808,192 | 559,872 |
+| 8,192 | 41.76 GiB | 5.31 MiB | 693,760 | 458,240 |
+
+As larger chunks increase fixed allocations, the pool holds fewer keys. This also reduces the maximum score reservation for decode.
+
+### Before fusion
+
+The original [chunk comparison](../tests/bench_prefill.py) used the two-pass indexer and a maximum chunk size of 256.
 
 ```sh
 python3 tests/bench_prefill.py build/dotori "$MODEL" --repeat 2

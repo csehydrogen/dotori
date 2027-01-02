@@ -18,6 +18,13 @@ from model_test import server
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def batch_size(value):
+    batch = int(value)
+    if not 1 <= batch <= 8192:
+        raise argparse.ArgumentTypeError("batch size must be 1..8192")
+    return batch
+
+
 def normalize(output, group):
     # Preserve the original baseline's prompt lengths and call IDs by
     # excluding reasoning before numbering the items that will be replayed.
@@ -219,7 +226,7 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--mtp")
-    parser.add_argument("--batch", type=int, help="Override the server's maximum prefill chunk size.")
+    parser.add_argument("--batch", type=batch_size, help="Override the server's maximum prefill chunk size.")
     parser.add_argument("--repeat", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", type=Path, help="Use a previous summary.json for comparison.")
@@ -227,6 +234,4 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
-    if args.batch is not None and not 1 <= args.batch <= 256:
-        parser.error("--batch must be 1..256")
     report(args)

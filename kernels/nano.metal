@@ -230,6 +230,14 @@ kernel void store_kv(device const float* k [[buffer(0)]], device const float* v 
 }
 
 // Lightning indexer. One SIMD group per (query token, cached key).
+inline float index_score(device const float4* q, device const float* gates, float4 key) {
+    float score = 0;
+    for (uint h = 0; h < 4; h++) {
+        float v = simd_sum(dot(q[h * 32], key));
+        score += max(0.f, v) * gates[h];
+    }
+    return score;
+}
 kernel void index_scores(device const float4* q [[buffer(0)]], device const KVPage* table [[buffer(1)]],
                          device const float* gates [[buffer(2)]], device float* scores [[buffer(3)]],
                          constant uint2& cfg [[buffer(4)]], uint2 pos [[threadgroup_position_in_grid]],
@@ -237,11 +245,7 @@ kernel void index_scores(device const float4* q [[buffer(0)]], device const KVPa
     uint j = pos.x * 8 + i / 32, t = pos.y;
     if (j > cfg.x + t) return;
     float4 key = table[j >> 8].layer->index[j & 255][i % 32];
-    float score = 0;
-    for (uint h = 0; h < 4; h++) {
-        float v = simd_sum(dot(q[(4 * t + h) * 32 + i % 32], key));
-        score += max(0.f, v) * gates[t * 4 + h];
-    }
+    float score = index_score(q + 128 * t + i % 32, gates + t * 4, key);
     if (i % 32 == 0) scores[t * cfg.y + j] = score;
 }
 inline uint float_rank(float a) {
@@ -264,16 +268,16 @@ inline T prefix256(T x, uint i, threadgroup T* groups, thread T& total) {
 }
 // Find the kth score one byte at a time. Each pass counts only ranks with
 // the chosen prefix, so even a million keys need just 256 histogram bins.
-kernel void select_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
-                        constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
-                        uint i [[thread_index_in_threadgroup]]) {
-    uint n = cfg.x + t + 1;
-    if (n <= 2048) return;
-    scores += t * cfg.y;
-    keys += t * 2048;
-    threadgroup uint counts[8];
-    threadgroup atomic_uint hist[256];
-    threadgroup uint3 cutoff;
+struct IndexScratch {
+    uint counts[8];
+    atomic_uint hist[256];
+    uint3 cutoff;
+};
+// Return the cutoff prefix, its mask, and the number of ties to retain.
+template <typename Scores>
+inline uint3 index_cutoff(Scores scores, uint n, uint i, threadgroup IndexScratch& scratch) {
+    threadgroup auto* hist = scratch.hist;
+    threadgroup auto& cutoff = scratch.cutoff;
     uint rank = 0, mask = 0, k = 2048;
     for (uint bits = 32; bits != 0; bits -= 8) {
         uint shift = bits - 8;
@@ -289,7 +293,7 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
         uint digit = 255 - i;
         uint count = atomic_load_explicit(hist + digit, memory_order_relaxed);
         uint total;
-        uint above = prefix256(count, i, counts, total);
+        uint above = prefix256(count, i, scratch.counts, total);
         if (above < k && above + count >= k)
             cutoff = uint3(rank | (digit << shift), k - above, count);
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -299,6 +303,18 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
         // A unique prefix already fixes the cutoff and both sides of it.
         if (cutoff.z == 1) break;
     }
+    return uint3(rank, mask, k);
+}
+kernel void select_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
+                        constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                        uint i [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x + t + 1;
+    if (n <= 2048) return;
+    scores += t * cfg.y;
+    keys += t * 2048;
+    threadgroup IndexScratch scratch;
+    uint3 choice = index_cutoff(scores, n, i, scratch);
+    uint rank = choice.x, mask = choice.y, k = choice.z;
     // k keys tied at the cutoff are needed. Fill both groups in position
     // order in a single pass, with ties after the strictly higher scores.
     threadgroup uint2 groups[8];
@@ -325,6 +341,82 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
         }
         base += sum;
         if (base.x == 2048 - k && base.y >= 2048) return;
+    }
+}
+
+// One query per threadgroup. Score each visible key once, retaining at
+// most 2048 previous winners and a block of new scores, all on chip.
+kernel void prefill_select_keys(device const float4* q [[buffer(0)]], device const KVPage* table [[buffer(1)]],
+                                device const float* gates [[buffer(2)]], device uint* keys [[buffer(3)]],
+                                constant uint& offset [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                                uint i [[thread_index_in_threadgroup]]) {
+    uint n = offset + t + 1;
+    if (n <= 2048) return;
+    q += t * 128 + i % 32;
+    gates += t * 4;
+    keys += t * 2048;
+    // 20 pages initially, then 12 pages alongside the 2048 retained scores.
+    // With positions and radix scratch this fits in 32 KiB per threadgroup.
+    threadgroup float scores[5120];
+    threadgroup uint positions[2048];
+    threadgroup IndexScratch scratch;
+    threadgroup uint2 groups[8];
+    for (uint start = 0; start < n;) {
+        uint kept = start ? 2048 : 0;
+        uint count = min(5120u - kept, n - start);
+        // Load eight independent keys per SIMD group before the dot products.
+        for (uint page = start; page < start + count; page += 256) {
+            device auto* layer = table[page >> 8].layer;
+            uint valid = min(256u, start + count - page);
+            for (uint j = i / 32; j < valid; j += 64) {
+                float4 key[8];
+                for (uint b = 0; b < 8; b++)
+                    key[b] = layer->index[min(j + b * 8, valid - 1)][i % 32];
+                for (uint b = 0; b < 8; b++) {
+                    float score = index_score(q, gates, key[b]);
+                    if (i % 32 == 0 && j + b * 8 < valid)
+                        scores[kept + page - start + j + b * 8] = score;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint size = kept + count;
+        uint3 choice = index_cutoff(scores, size, i, scratch);
+        uint2 base = uint2(0, 2048 - choice.z);
+        // The cutoff can only rise. Old cutoff ties either stay ties or
+        // disappear, so the two stable partitions preserve position order.
+        for (uint block = 0; block < size; block += 2048) {
+            uint begin = block + 8 * i;
+            uint2 keep = 0;
+            float value[8];
+            uint id[8];
+            for (uint a = 0; a < 8; ++a) {
+                uint j = begin + a;
+                value[a] = j < size ? scores[j] : 0.f;
+                id[a] = j < kept ? positions[j] : start + j - kept;
+                uint s = float_rank(value[a]) & choice.y;
+                keep |= uint2(j < size && s > choice.x, j < size && s == choice.x) << a;
+            }
+            // The prefix scan synchronizes all reads before overwriting
+            // the first 2048 entries in place.
+            uint2 sum;
+            uint2 dst = base + prefix256(popcount(keep), i, groups, sum);
+            for (uint b = 0; b < 2; ++b) {
+                while (keep[b] && dst[b] < 2048) {
+                    uint a = ctz(keep[b]), d = dst[b]++;
+                    if (start + count == n) {
+                        keys[d] = id[a];
+                    } else {
+                        scores[d] = value[a];
+                        positions[d] = id[a];
+                    }
+                    keep[b] &= keep[b] - 1;
+                }
+            }
+            base += sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        start += count;
     }
 }
 
