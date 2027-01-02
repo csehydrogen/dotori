@@ -1,5 +1,6 @@
 #include "dotori/nano.hpp"
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <stdexcept>
@@ -134,6 +135,33 @@ static void text_only_after_tools(Nano& model) {
     summary.max_tokens = 1;
     if (model.generate(summary, text_only).prompt_tokens != explicit_none.prompt_tokens)
         throw std::runtime_error("missing tools in short summary");
+}
+
+void idle_cancellation(Options options) {
+    // Hold the first request before admission. Only the sink's deadline
+    // can trigger callbacks while the worker waits for the second slot.
+    options.slots = 2;
+    options.wait_for_first_batch = true;
+    Nano model(options);
+    Request request;
+    request.messages = {{"user", "Hello"}};
+    request.max_tokens = 1;
+    int polls = 0;
+    Sink sink = [&](std::string_view piece) {
+        if (!piece.empty()) throw std::runtime_error("unexpected text before admission");
+        return ++polls < 2;
+    };
+    sink.next_poll = [] { return std::chrono::steady_clock::now() + std::chrono::milliseconds(10); };
+    auto pending = std::async(std::launch::async, [&] { return model.generate(request, sink); });
+    if (pending.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        // Release the worker so a regression fails instead of hanging.
+        model.generate(request, [](std::string_view) { return true; });
+        throw std::runtime_error("no progress while the worker was silent");
+    }
+    const auto stats = pending.get();
+    if (polls != 2 || stats.prompt_tokens || stats.cached_tokens || stats.completion_tokens ||
+        stats.reasoning_tokens || stats.stopped)
+        throw std::runtime_error("incorrect usage on idle cancellation");
 }
 
 void cancellation(Nano& model) {
@@ -447,6 +475,7 @@ int main(int argc, char** argv) try {
     Options options;
     options.model = argv[1];
     options.mtp_tokens = 0;
+    idle_cancellation(options);
     {
         auto shared = options;
         shared.batch = 16;

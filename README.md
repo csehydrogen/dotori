@@ -77,7 +77,7 @@ At the generation limit, Chat Completions reports `length` and Responses reports
 
 Use `POST /v1/responses` for stateless text turns with optional function calls. Set `stream` to `true` for named server-sent events. The terminal event is `response.completed`, `response.incomplete` or `response.failed`. The existing Chat Completions route retains its text-only request format and stream framing.
 
-During prefill, reasoning or tool buffering, Dotori repeats `response.in_progress` after 15 seconds without a stream event. These events share the response ID and advance the stream sequence number.
+Dotori repeats `response.in_progress` after 15 seconds without a stream event, including while waiting for the GPU or processing a single large chunk. Each stream tracks its own deadline. These events share the response ID and advance the stream sequence number.
 
 ```sh
 curl -sS http://127.0.0.1:8080/v1/responses \
@@ -170,7 +170,7 @@ Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and a
 
 The mixer and routed expert projections use the same workspace at different stages of a layer. The attention indexer reuses convolution storage. Only MTP retains hidden states between steps.
 
-Dotori checks that the fixed buffers and KV for one chunk fit Metal's recommended working set with 512 MiB left for command submission. If the check fails with an auto-discovered draft, Dotori warns and retries without MTP. Reduce `--batch` to keep MTP enabled. Longer histories and concurrent requests can still exceed the recommended working set.
+Dotori checks that the fixed buffers and KV for one chunk fit Metal's recommended working set with 512 MiB left for command submission. With caching enabled, the estimate includes the recurrent checkpoint and any private copy of its partial KV page before rounding to whole segments. If the check fails with an auto-discovered draft, Dotori warns and retries without MTP. Reduce `--batch` to keep MTP enabled. Longer histories and concurrent requests can still exceed the recommended working set.
 
 During prefill, a fused Metal kernel scores each query's visible keys and retains the best 2,048 in threadgroup memory. Only the selected positions go to the next kernel. Decode, speculative verification and short prompt tails use a separate score buffer. Its size scales with live KV capacity and verification width, independently of the prefill limit.
 

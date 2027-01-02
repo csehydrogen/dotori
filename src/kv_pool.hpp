@@ -37,6 +37,12 @@ class KvPool {
     static constexpr U tokens = 256;
     static constexpr U segment_pages = 16;
     static constexpr size_t layer_bytes = tokens * (256 + 256 + 128) * sizeof(float);
+    // Saving the prompt prefix pins its partial tail, so finishing the
+    // prompt may need a private copy as well as the recurrent snapshot.
+    static constexpr U prefill_resident(U live, U checkpoint, U snapshot, U limit) {
+        if (checkpoint) live += snapshot + (checkpoint % tokens != 0);
+        return std::min(limit, (live + segment_pages - 1) / segment_pages * segment_pages);
+    }
     explicit KvPool(GPU& device) : gpu(device) {}
     void configure(U limit, U layers) {
         assert(pages.empty() && limit && limit <= max_kv_pages && layers);

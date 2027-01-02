@@ -235,6 +235,8 @@ nlohmann::json generate_response(const ResponseRequest& input, const Generate& g
             return out.connected;
         };
         Sink sink;
+        if (send && progress_interval.count() > 0)
+            sink.next_poll = [&] { return out.last_event + progress_interval; };
         sink.reasoning = [&](std::string_view block) {
             if (!poll()) return false;
             if (!out.reasoning.empty() || !out.text.empty() || !out.calls.list.empty())

@@ -435,6 +435,10 @@ struct Nano::Impl {
             throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
         return gpu.allocate(bytes);
     }
+    static U snapshot_pages(U key_size, size_t page_bytes) {
+        constexpr size_t recurrent_bytes = 32ull * (state_size + conv_size) * sizeof(float);
+        return U((recurrent_bytes + key_size * sizeof(int) + page_bytes - 1) / page_bytes);
+    }
     void configure_memory() {
         // The model, tables, chunk-sized activations and live recurrent buffers
         // are already allocated. Snapshots compete directly with KV for pages.
@@ -460,8 +464,12 @@ struct Nano::Impl {
         // decode after a full chunk. Leave room for command submission:
         // 324 MiB free in the recommended working set stalled on M5 Max.
         constexpr size_t submission_reserve = 512ull << 20;
-        const U chunk = pages_for(std::min(opt.batch, opt.context));
-        const U resident = std::min(pages, div_up(chunk, KvPool::segment_pages) * KvPool::segment_pages);
+        const U rows = std::min(opt.batch, opt.context);
+        const U chunk = pages_for(rows);
+        const U checkpoint = opt.cache ? checkpoint_span(rows - 1) : 0;
+        // A scoped checkpoint can key on the entire prompt. Only live KV
+        // pages need index score scratch.
+        const U resident = KvPool::prefill_resident(chunk, checkpoint, snapshot_pages(rows, bytes), pages);
         const size_t recommended = gpu.recommended_working_set();
         const size_t required = fixed + resident * bytes + scratch(std::min(chunk, pages));
         if (recommended && required + submission_reserve > recommended)
@@ -973,9 +981,7 @@ struct Nano::Impl {
                 return;
             }
         }
-        constexpr size_t recurrent_bytes = 32ull * (state_size + conv_size) * sizeof(float);
-        const U count =
-            U((recurrent_bytes + key_size * sizeof(int) + pool.page_bytes() - 1) / pool.page_bytes());
+        const U count = snapshot_pages(key_size, pool.page_bytes());
         if (count + pages_for(pos) > pool.capacity()) return;
         while (pool.free_pages() < count && !prefixes.empty())
             evict();
@@ -1469,22 +1475,36 @@ struct Nano::Impl {
         };
 
         try {
+            Stats delivered;
             while (true) {
+                // A single prefill can outlast a stream's heartbeat interval.
+                // Only the caller touches the sink, always outside the lock.
+                const auto deadline = sink.next_poll ? sink.next_poll() : Clock::time_point::max();
                 std::unique_lock lock(s->mutex);
-                s->changed.wait(lock, [&] { return s->done || !s->output.empty(); });
-                if (s->output.empty()) {
+                auto ready = [&] { return s->done || !s->output.empty(); };
+                if (deadline != Clock::time_point::max())
+                    s->changed.wait_until(lock, deadline, ready);
+                else
+                    s->changed.wait(lock, ready);
+                if (s->done && s->output.empty()) {
                     if (s->error) std::rethrow_exception(s->error);
                     auto stats = s->stats;
                     stats.reasoning_tokens = reasoning;
                     return stats;
                 }
-                auto [token, stats] = s->output.front();
-                s->output.pop_front();
+                // A timeout polls the sink without advancing usage or reading
+                // the worker's in-flight stats.
+                int token = -1;
+                if (!s->output.empty()) {
+                    token = s->output.front().token;
+                    delivered = s->output.front().stats;
+                    s->output.pop_front();
+                }
                 lock.unlock();
                 if (!deliver(token)) {
                     s->cancelled = true;
-                    stats.reasoning_tokens = reasoning;
-                    return stats;
+                    delivered.reasoning_tokens = reasoning;
+                    return delivered;
                 }
             }
         } catch (...) {
