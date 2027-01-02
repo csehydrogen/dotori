@@ -1,10 +1,12 @@
 // NemoChonk Nano text graph. All sequence and activation tensors are token-major.
 // A reduction here always uses 256 threads, eight SIMD groups on Apple GPUs.
-#define DOTORI_NANO_ABI 2
+#define DOTORI_NANO_ABI 3
 #if DOTORI_HOST_ABI != DOTORI_NANO_ABI
 #error Incompatible nano.metal ABI. Use the kernels shipped with this binary.
 #endif
 #include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
 using namespace metal;
 
 template <typename T>
@@ -50,6 +52,40 @@ kernel void hc_write(device float* s [[buffer(0)]], device const float* mix [[bu
     for (uint j = 0; j < 3; j++)
         s[3 * i + j] = dot(v, float3(mix[3 * j], mix[3 * j + 1], mix[3 * j + 2])) + w[j] * update[i];
 }
+// Consume the updated streams in registers, before the next layer would
+// have to fetch them again. Routed layers also need a second, independently
+// normalized read of this exact state for the router and latent projection.
+kernel void hc_transition(device float* s [[buffer(0)]], device const float* mix [[buffer(1)]],
+                          device const float* gain [[buffer(2)]], device const float* update [[buffer(3)]],
+                          device const float* w [[buffer(4)]], device const float* norm [[buffer(5)]],
+                          device float* out [[buffer(6)]], device const float* aux [[buffer(7)]],
+                          device const float* scale [[buffer(8)]], device float* shortcut [[buffer(9)]],
+                          constant uint& dual [[buffer(10)]], uint t [[threadgroup_position_in_grid]],
+                          uint i [[thread_index_in_threadgroup]]) {
+    threadgroup float2 tmp[8];
+    float2 values[12], ss = 0;
+    for (uint j = 0; j < 12; ++j) {
+        uint k = t * 3072 + j * 256 + i;
+        device float* p = s + 3 * k;
+        float3 v(p[0], p[1], p[2]), next;
+        for (uint c = 0; c < 3; ++c) {
+            uint a = 3 * c;
+            next[c] = dot(v, float3(mix[a], mix[a + 1], mix[a + 2])) + gain[c] * update[k];
+            p[c] = next[c];
+        }
+        float2 x(next.x * w[0] + next.y * w[1] + next.z * w[2], 0);
+        if (dual) x.y = next.x * aux[0] + next.y * aux[1] + next.z * aux[2];
+        values[j] = x;
+        ss += x * x;
+    }
+    float2 inv = rsqrt(total256(ss, i, tmp) / 3072.f + 1e-5f);
+    for (uint j = 0; j < 12; ++j) {
+        uint k = j * 256 + i;
+        out[t * 3072 + k] = values[j].x * inv.x * norm[k];
+        if (dual) shortcut[t * 3072 + k] = values[j].y * inv.y * scale[k];
+    }
+}
+
 // width is always a multiple of 256 except index keys, which use 128.
 kernel void norm_rows(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]],
                       device const float* bias [[buffer(2)]], device float* y [[buffer(3)]],
@@ -186,6 +222,160 @@ kernel void head_l2(device float* features [[buffer(0)]], device float* alpha [[
     }
 }
 
+// Eight tokens give 24 key updates and eight query reads. Columns are
+// [projection][token] so each projection is one contiguous 8x8 tile.
+struct DeltaBlock {
+    float prefix[8];
+    float transform[24][32];
+};
+
+inline device const float* delta_vectors(device const float* f, uint h, uint p) {
+    return f + 128 * (p == 3 ? h : h + 24 * (p + 1));
+}
+
+// For an incoming state S let r_i = v_i - prefix_i * S k_i. The actual
+// update u_i is beta_i times (r_i minus the contribution of preceding
+// updates, weighted by the intervening decays and k_j dot k_i).
+// Solve this triangular system for every basis vector of r at once.
+// Only keys, queries and scalar gates enter, so all blocks are independent.
+inline void delta_solve(device const float* f, device const float* decay, device const float* beta,
+                        device DeltaBlock& block, threadgroup float gram[24][32],
+                        uint h, uint lane, uint sg) {
+    simdgroup_float8x8 prod[3];
+    for (uint i = 0; i < 3; i++) prod[i] = simdgroup_float8x8(0.f);
+    for (uint d = 0; d < 128; d += 8) {
+        simdgroup_float8x8 b;
+        simdgroup_load(b, delta_vectors(f, h, sg) + d, 16896, ulong2(0), true);
+        for (uint i = 0; i < 3; i++) {
+            simdgroup_float8x8 a;
+            simdgroup_load(a, delta_vectors(f, h, i) + d, 16896);
+            simdgroup_multiply_accumulate(prod[i], a, b, prod[i]);
+        }
+    }
+    for (uint i = 0; i < 3; i++) simdgroup_store(prod[i], &gram[i * 8][sg * 8], 32);
+
+    // Multiply decays directly. A zero decay must reset the state without
+    // a division by a vanishing prefix. The query lane adds, keys subtract.
+    uint token = lane % 8;
+    float alpha = decay[token * 24 + h];
+    float factor = lane < 24 ? -beta[token * 72 + (lane / 8) * 24 + h] : 1.f;
+    float prefix = 1.f, suffix = 1.f;
+    for (uint i = 0; i < 8; i++) {
+        float a = simd_shuffle(alpha, i);
+        if (i <= token) prefix *= a;
+        else suffix *= a;
+    }
+    if (!sg && lane < 8) block.prefix[lane] = prefix;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint row = sg; row < 24; row += 4) {
+        float coeff = factor;
+        for (uint i = 0; i < 8; i++) {
+            float a = simd_shuffle(alpha, i);
+            if (i > row % 8 && i <= token) coeff *= a;
+        }
+        bool later = token > row % 8 || (token == row % 8 && lane > row);
+        gram[row][lane] = later ? gram[row][lane] * coeff : 0.f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Each SIMD group solves six basis rows. Broadcast solved columns in
+    // chronological order, then fold the decay to block end into each update.
+    float row[6];
+    for (uint i = 0; i < 6; i++) row[i] = lane == sg * 6 + i ? -factor : 0.f;
+    #pragma clang loop unroll(full)
+    for (uint j = 0; j < 24; j++) {
+        uint k = (j % 3) * 8 + j / 3;
+        float x = gram[k][lane];
+        for (uint i = 0; i < 6; i++) row[i] = fma(x, simd_shuffle(row[i], k), row[i]);
+    }
+    for (uint i = 0; i < 6; i++)
+        block.transform[sg * 6 + i][lane] = row[i] * (lane < 24 ? suffix : 1.f);
+}
+
+// Scan the already solved span [cfg.x, cfg.y) while other threadgroups
+// solve the following span. Four SIMD groups share eight value channels,
+// each holding a separate 32-column stripe of the state in registers.
+kernel void delta_block(device const float* features [[buffer(0)]], device const float* decay [[buffer(1)]],
+                        device const float* beta [[buffer(2)]], device DeltaBlock* blocks [[buffer(3)]],
+                        device float* state [[buffer(4)]], device const float* gate [[buffer(5)]],
+                        device float* out [[buffer(6)]], constant uint4& cfg [[buffer(7)]],
+                        uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float gram[24][32];
+    threadgroup float partial[4][4][64], residual[4][64], result[4][64];
+    uint h = group.y;
+    if (group.x >= cfg.w) {
+        uint t = cfg.y + 8 * (group.x - cfg.w);
+        delta_solve(features + t * 16896, decay + t * 24, beta + t * 72, blocks[t / 8 * 24 + h],
+                    gram, h, lane, sg);
+        return;
+    }
+
+    uint r = 64 * h + group.x * 8;
+    state += r * 128 + sg * 32;
+    simdgroup_float8x8 s[4];
+    for (uint d = 0; d < 4; d++) {
+        s[d] = simdgroup_float8x8(0.f);
+        if (cfg.z) simdgroup_load(s[d], state + d * 8, 128);
+    }
+    for (uint t = cfg.x; t < cfg.y; t += 8) {
+        device const DeltaBlock& block = blocks[t / 8 * 24 + h];
+        device const float* f = features + t * 16896;
+        // Project the incoming state onto all 24 keys and eight queries.
+        #pragma clang loop unroll(full)
+        for (uint p = 0; p < 4; p++) {
+            simdgroup_float8x8 x = simdgroup_float8x8(0.f);
+            for (uint d = 0; d < 4; d++) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, delta_vectors(f, h, p) + sg * 32 + d * 8, 16896, ulong2(0), true);
+                simdgroup_multiply_accumulate(x, s[d], b, x);
+            }
+            simdgroup_store(x, partial[sg][p], 8, ulong2(0), true);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint c = lane; c < 64; c += 32) {
+            float x = (partial[0][sg][c] + partial[1][sg][c]) + (partial[2][sg][c] + partial[3][sg][c]);
+            x *= block.prefix[c / 8];
+            residual[sg][c] = sg == 3 ? x : f[(c / 8) * 16896 + 12288 + sg * 1536 + r + c % 8] - x;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // r * transform yields both the 24 corrections and the part of
+        // each query read due to those corrections.
+        simdgroup_float8x8 z = simdgroup_float8x8(0.f);
+        if (sg == 3) simdgroup_load(z, residual[3], 8, ulong2(0), true);
+        for (uint p = 0; p < 3; p++) {
+            simdgroup_float8x8 x, coeff;
+            simdgroup_load(x, residual[p], 8, ulong2(0), true);
+            simdgroup_load(coeff, &block.transform[p * 8][sg * 8], 32);
+            simdgroup_multiply_accumulate(z, x, coeff, z);
+        }
+        simdgroup_store(z, result[sg], 8, ulong2(0), true);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 3) {
+            for (uint c = lane; c < 64; c += 32) {
+                uint idx = (t + c / 8) * 1536 + r + c % 8;
+                float g = gate[idx];
+                out[idx] = result[3][c] * rsqrt(128.f) * g / (1.f + exp(-g));
+            }
+        }
+
+        // S' = prefix[7] * S + sum_i correction_i * k_i^T.
+        simdgroup_float8x8 correction[3];
+        for (uint p = 0; p < 3; p++) simdgroup_load(correction[p], result[p], 8, ulong2(0), true);
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 4; d++) {
+            for (uint c = 0; c < 2; c++) s[d].thread_elements()[c] *= block.prefix[7];
+            for (uint p = 0; p < 3; p++) {
+                simdgroup_float8x8 b;
+                simdgroup_load(b, delta_vectors(f, h, p) + sg * 32 + d * 8, 16896);
+                simdgroup_multiply_accumulate(s[d], correction[p], b, s[d]);
+            }
+        }
+    }
+    for (uint d = 0; d < 4; d++) simdgroup_store(s[d], state + d * 8, 128);
+}
+
 // One SIMD group owns one value channel of one head's rectangular 64 x 128 state.
 // Each token applies decay once, then three successive delta updates.
 kernel void delta_product(device const float* features [[buffer(0)]], device const float* decay [[buffer(1)]],
@@ -273,6 +463,44 @@ kernel void index_scores(device const float4* q [[buffer(0)]], device const KVPa
     float score = index_score(q + 128 * t + i % 32, gates + t * 4, key);
     if (i % 32 == 0) scores[t * cfg.y + j] = score;
 }
+// One SIMD group evaluates four heads for a 16-query by 32-key tile.
+// The key tile is wholly inside one physical page. The host bounds the
+// score matrix by processing stripes of queries in the idle FFN workspace.
+kernel void index_tiles(device float* q [[buffer(0)]], device const KVPage* table [[buffer(1)]],
+                        device const float* gates [[buffer(2)]], device float* scores [[buffer(3)]],
+                        constant uint4& shape [[buffer(4)]], uint2 group [[threadgroup_position_in_grid]],
+                        uint sg [[simdgroup_index_in_threadgroup]]) {
+    using namespace mpp::tensor_ops;
+    uint row = group.y * 16, key = group.x * 128 + sg * 32;
+    uint end = min(row + 16, shape.z);
+    if (key >= shape.x + end || shape.x + end <= 2048) return;
+    constexpr auto desc = matmul2d_descriptor(16, 32, 128, false, true, false,
+                                               matmul2d_descriptor::mode::multiply);
+    matmul2d<desc, execution_simdgroup> mm;
+    device auto* data = table[key >> 8].layer->index[key & 255];
+    auto k = tensor(reinterpret_cast<device float*>(data), extents<int, 128, 32>());
+    auto query = [&](uint h) {
+        auto src = tensor(q + h * 128, dextents<int, 2>(128, shape.z), array<int, 2>{1, 512});
+        return src.slice(0, row);
+    };
+    auto acc = mm.get_destination_cooperative_tensor<decltype(query(0)), decltype(k), float>();
+    auto sum = mm.get_destination_cooperative_tensor<decltype(query(0)), decltype(k), float>();
+    #pragma clang loop unroll(disable)
+    for (uint h = 0; h < 4; ++h) {
+        auto x = query(h);
+        mm.run(x, k, acc);
+        #pragma unroll
+        for (ushort i = 0; i < acc.get_capacity(); ++i) {
+            if (!acc.is_valid_element(i)) continue;
+            auto cell = acc.get_multidimensional_index(i);
+            uint t = row + cell[1], j = key + cell[0];
+            if (t >= end || j > shape.x + t) continue;
+            sum[i] = (h ? sum[i] : 0.f) + max(0.f, acc[i]) * gates[4 * t + h];
+            if (h == 3) scores[t * shape.y + j] = sum[i];
+        }
+    }
+}
+
 inline uint float_rank(float a) {
     uint u = as_type<uint>(a);
     if ((u << 1) == 0) return 0x80000000u; // Rank -0 and +0 equally.
@@ -300,16 +528,17 @@ struct IndexScratch {
 };
 // Return the cutoff prefix, its mask, and the number of ties to retain.
 template <typename Scores>
-inline uint3 index_cutoff(Scores scores, uint n, uint i, threadgroup IndexScratch& scratch) {
+inline uint3 index_cutoff(Scores scores, uint n, uint i, threadgroup IndexScratch& scratch,
+                          uint k = 2048) {
     threadgroup auto* hist = scratch.hist;
     threadgroup auto& cutoff = scratch.cutoff;
-    uint rank = 0, mask = 0, k = 2048;
+    uint rank = 0, mask = 0;
     for (uint bits = 32; bits != 0; bits -= 8) {
         uint shift = bits - 8;
         atomic_store_explicit(hist + i, 0u, memory_order_relaxed);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint j = i; j < n; j += 256) {
-            uint s = float_rank(scores[j]);
+            uint s = float_rank(scores(j));
             if ((s & mask) == rank)
                 atomic_fetch_add_explicit(hist + ((s >> shift) & 255), 1u, memory_order_relaxed);
         }
@@ -330,19 +559,13 @@ inline uint3 index_cutoff(Scores scores, uint n, uint i, threadgroup IndexScratc
     }
     return uint3(rank, mask, k);
 }
-kernel void select_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
-                        constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
-                        uint i [[thread_index_in_threadgroup]]) {
-    uint n = cfg.x + t + 1;
-    if (n <= 2048) return;
-    scores += t * cfg.y;
-    keys += t * 2048;
-    threadgroup IndexScratch scratch;
-    uint3 choice = index_cutoff(scores, n, i, scratch);
+template <typename Score, typename Position>
+inline void emit_selected(Score score, Position position, device uint* keys, uint n, uint i,
+                          threadgroup IndexScratch& scratch, threadgroup uint2* groups) {
+    uint3 choice = index_cutoff(score, n, i, scratch);
     uint rank = choice.x, mask = choice.y, k = choice.z;
     // k keys tied at the cutoff are needed. Fill both groups in position
     // order in a single pass, with ties after the strictly higher scores.
-    threadgroup uint2 groups[8];
     uint2 base = uint2(0, 2048 - k);
     // One prefix sum per 2,048 positions. Each lane owns eight consecutive
     // positions and emits the low bits first to preserve the value-sum order.
@@ -351,22 +574,79 @@ kernel void select_keys(device const float* scores [[buffer(0)]], device uint* k
         uint2 keep = 0;
         for (uint a = 0; a < 8; ++a) {
             uint j = start + a;
-            uint s = j < n ? float_rank(scores[j]) & mask : 0u;
+            uint s = j < n ? float_rank(score(j)) & mask : 0u;
             keep |= uint2(j < n && s > rank, j < n && s == rank) << a;
         }
         uint2 sum;
         uint2 dst = base + prefix256(popcount(keep), i, groups, sum);
         while (keep.x) {
-            keys[dst.x++] = start + ctz(keep.x);
+            keys[dst.x++] = position(start + ctz(keep.x));
             keep.x &= keep.x - 1;
         }
         while (keep.y && dst.y < 2048) {
-            keys[dst.y++] = start + ctz(keep.y);
+            keys[dst.y++] = position(start + ctz(keep.y));
             keep.y &= keep.y - 1;
         }
         base += sum;
         if (base.x == 2048 - k && base.y >= 2048) return;
     }
+}
+
+kernel void select_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
+                        constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                        uint i [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x + t + 1;
+    if (n <= 2048) return;
+    scores += t * cfg.y;
+    keys += t * 2048;
+    threadgroup IndexScratch scratch;
+    threadgroup uint2 groups[8];
+    emit_selected([&](uint j) { return scores[j]; }, [](uint j) { return j; }, keys, n, i, scratch, groups);
+}
+
+// Estimate a conservative threshold from one score per complete 32-key
+// interval. The sample affects cost only: a usable shortlist contains
+// every score >= the threshold, in position order, including every tie.
+kernel void shortlist_keys(device const float* scores [[buffer(0)]], device uint* keys [[buffer(1)]],
+                           constant uint2& cfg [[buffer(2)]], uint t [[threadgroup_position_in_grid]],
+                           uint i [[thread_index_in_threadgroup]]) {
+    uint n = cfg.x + t + 1;
+    if (n <= 2048) return;
+    scores += t * cfg.y;
+    keys += t * 2048;
+    threadgroup IndexScratch scratch;
+    threadgroup uint2 groups[8];
+    constexpr uint capacity = 3712;
+    threadgroup float values[capacity];
+    threadgroup uint positions[capacity];
+    if (n > 6144) {
+        auto sample = [&](uint j) { return scores[32 * j + ((j * 13 + t) & 31)]; };
+        uint3 bound = index_cutoff(sample, n / 32, i, scratch, 90);
+        uint kept = 0;
+        for (uint block = 0; block < n; block += 2048) {
+            uint first = block + i * 8;
+            uint mask = 0;
+            for (uint j = 0; j < 8 && first + j < n; ++j)
+                if (float_rank(scores[first + j]) >= bound.x) mask |= 1u << j;
+            uint count;
+            uint dst = kept + prefix256(popcount(mask), i, scratch.counts, count);
+            kept += count;
+            if (kept > capacity) break;
+            while (mask) {
+                uint j = first + ctz(mask);
+                values[dst] = scores[j];
+                positions[dst++] = j;
+                mask &= mask - 1;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (kept >= 2048 && kept <= capacity) {
+            emit_selected([&](uint j) { return values[j]; }, [&](uint j) { return positions[j]; },
+                          keys, kept, i, scratch, groups);
+            return;
+        }
+    }
+    emit_selected([&](uint j) { return scores[j]; }, [](uint j) { return j; }, keys, n, i, scratch, groups);
 }
 
 // One query per threadgroup. Score each visible key once, retaining at
@@ -406,7 +686,7 @@ kernel void prefill_select_keys(device const float4* q [[buffer(0)]], device con
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint size = kept + count;
-        uint3 choice = index_cutoff(scores, size, i, scratch);
+        uint3 choice = index_cutoff([&](uint j) { return scores[j]; }, size, i, scratch);
         uint2 base = uint2(0, 2048 - choice.z);
         // The cutoff can only rise. Old cutoff ties either stay ties or
         // disappear, so the two stable partitions preserve position order.
@@ -578,6 +858,126 @@ kernel void prefill_mqa(device const float* queries [[buffer(0)]], device const 
                         uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
     threadgroup float4 logits[2048];
     mqa_head(queries, table, chosen, result, offset + tile.y, tile, i, logits, logits);
+}
+
+// One group evaluates all 16 heads of a prompt row. Blocks of 256 selected
+// positions share the page lookup and have independent QK matrix products.
+kernel void prefill_mqa_tiled(device float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],
+                              device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
+                              constant uint& offset [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
+                              uint i [[thread_index_in_threadgroup]], uint sg [[simdgroup_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]]) {
+    using namespace mpp::tensor_ops;
+    constexpr int block = 256, depth = 32;
+    constexpr auto score = matmul2d_descriptor(16, 32, depth, false, true, false,
+                                               matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto values = matmul2d_descriptor(16, 32, depth, false, false, false,
+                                                matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<score, execution_simdgroup> qk;
+    matmul2d<values, execution_simdgroup> pv;
+    device const float* threadgroup keys[block];
+    device const float* threadgroup vals[block];
+    threadgroup float logits[16 * block], scale[16], norm[16];
+    uint n = min(offset + t + 1, 2048u);
+    queries += t * 4096;
+    chosen += t * 2048;
+
+    auto weights = [&](uint a) {
+        return tensor(logits + a, extents<int, depth, 16>(), array<int, 2>{1, block});
+    };
+    auto query = [&](uint d) {
+        return tensor(queries + d, extents<int, depth, 16>(), array<int, 2>{1, 256});
+    };
+    auto v = pv.get_right_input_cooperative_tensor<float, float, float>();
+    auto partial = pv.get_destination_cooperative_tensor<decltype(weights(0)), decltype(v), float>();
+    #pragma unroll
+    for (ushort e = 0; e < partial.get_capacity(); ++e)
+        if (partial.is_valid_element(e)) partial[e] = 0.f;
+    float2 high = -INFINITY, sum = 0.f;
+    for (uint base = 0; base < n; base += block) {
+        uint count = min(n - base, uint(block));
+        // Keep every gather valid. Padded columns receive zero weight below.
+        uint a = base + min(i, count - 1);
+        uint j = offset + t < 2048 ? a : chosen[a];
+        device const KVLayer* page = table[j >> 8].layer;
+        keys[i] = page->k[j & 255];
+        vals[i] = page->v[j & 255];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto k = qk.get_right_input_cooperative_tensor<float, float, float>();
+        auto dots = qk.get_destination_cooperative_tensor<decltype(query(0)), decltype(k), float>();
+        #pragma unroll
+        for (ushort e = 0; e < dots.get_capacity(); ++e)
+            if (dots.is_valid_element(e)) dots[e] = 0.f;
+        #pragma clang loop unroll(disable)
+        for (uint d = 0; d < 256; d += depth) {
+            #pragma unroll
+            for (ushort e = 0; e < k.get_capacity(); ++e) {
+                if (!k.is_valid_element(e)) continue;
+                auto xy = k.get_multidimensional_index(e);
+                k[e] = keys[sg * 32 + xy[1]][d + xy[0]];
+            }
+            auto input = query(d);
+            qk.run(input, k, dots);
+        }
+        auto output = tensor(logits + sg * 32, extents<int, 32, 16>(), array<int, 2>{1, block});
+        dots.store(output);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Every SIMD group now owns two complete softmax rows. Track both
+        // sums and update the maximum before multiplying this tile by V.
+        float2 row[8], peak = high;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            uint a = lane + 32 * j;
+            uint p = sg * block + a;
+            row[j] = a < count ? float2(logits[p], logits[p + 8 * block]) * 0.0625f : float2(-INFINITY);
+            peak = max(peak, row[j]);
+        }
+        peak = simd_max(peak);
+        float2 keep = exp(high - peak), add = 0.f;
+        #pragma unroll
+        for (uint j = 0; j < 8; ++j) {
+            uint p = sg * block + lane + 32 * j;
+            float2 weight = exp(row[j] - peak);
+            logits[p] = weight.x;
+            logits[p + 8 * block] = weight.y;
+            add += weight;
+        }
+        sum = sum * keep + simd_sum(add);
+        high = peak;
+        if (!lane) {
+            scale[sg] = keep.x;
+            scale[sg + 8] = keep.y;
+            norm[sg] = sum.x;
+            norm[sg + 8] = sum.y;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        // Each SIMD group owns 32 output channels of every head. Rescale
+        // its running numerator to match the new softmax reference.
+        #pragma unroll
+        for (ushort e = 0; e < partial.get_capacity(); ++e)
+            if (partial.is_valid_element(e)) partial[e] *= scale[partial.get_multidimensional_index(e)[1]];
+        #pragma clang loop unroll(disable)
+        for (uint a = 0; a < block; a += depth) {
+            #pragma unroll
+            for (ushort e = 0; e < v.get_capacity(); ++e) {
+                if (!v.is_valid_element(e)) continue;
+                auto xy = v.get_multidimensional_index(e);
+                v[e] = vals[a + xy[1]][sg * 32 + xy[0]];
+            }
+            auto p = weights(a);
+            pv.run(p, v, partial);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    #pragma unroll
+    for (ushort e = 0; e < partial.get_capacity(); ++e) {
+        if (!partial.is_valid_element(e)) continue;
+        auto xy = partial.get_multidimensional_index(e);
+        result[t * 4096 + xy[1] * 256 + sg * 32 + xy[0]] = partial[e] / norm[xy[1]];
+    }
 }
 
 kernel void causal_mqa(device const float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],

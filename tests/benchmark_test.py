@@ -54,9 +54,14 @@ class BenchmarkTest(unittest.TestCase):
 
     def test_session_references(self):
         self.assertEqual(default_reference("sessions", None), default_reference("sessions", 2048))
+        self.assertEqual(default_reference("sessions", 4096), default_reference("sessions", 2048))
         for batch in (32, 128, 2048):
             baseline = json.loads(default_reference("sessions", batch).read_text())
             self.assertIn(f" | batch {batch} | ", baseline["engine"])
+            self.assertEqual(baseline["profile"]["suite"], "sessions")
+            self.assertEqual(baseline["score"], 100)
+            self.assertEqual(sum(len(turn["outputs"]) for case in baseline["results"].values()
+                                 for turn in case["trace"]), 17)
             self.assertEqual(default_reference("quick", batch), default_reference("quick", None))
 
     @patch("bench_prefill.stage")

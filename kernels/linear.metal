@@ -2,7 +2,7 @@
 // Load iq_tables.metal before this file. All dispatches use 128 threads.
 // P = (columns, rows, tokens, GGUF type), E = (routes per token or 0, input routed).
 // Rows in the packed bank are [expert][output][input]. Only temporaries are expanded.
-#define DOTORI_LINEAR_ABI 2
+#define DOTORI_LINEAR_ABI 3
 #if DOTORI_HOST_ABI != DOTORI_LINEAR_ABI
 #error Incompatible linear.metal ABI. Use the kernels shipped with this binary.
 #endif
@@ -42,6 +42,26 @@ inline float scale16(device const uchar *p) {
 }
 
 struct Octet { float4 lo, hi; };
+
+// Expand the IQ3 codebooks once at compile time. Every magnitude is an
+// integer below 64, exactly representable in half. Apply scales in FP32.
+template <size_t N>
+constexpr auto iq3_quads(constant uint (&grid)[N]) {
+    array<half4, N> quads{};
+    for (uint i = 0; i < N; ++i) {
+        uint x = grid[i];
+        quads[i] = half4(x & 255, (x >> 8) & 255, (x >> 16) & 255, x >> 24);
+    }
+    return quads;
+}
+constant constexpr auto iq3s = iq3_quads(dotori_iq3s_grid);
+constant constexpr auto iq3xxs = iq3_quads(dotori_iq3xxs_grid);
+
+inline Octet iq3_values(half4 lo, half4 hi, uint signs, float scale) {
+    const uint4 masks(1u, 2u, 4u, 8u);
+    return {float4(select(lo, -lo, (masks & signs) != 0u)) * scale,
+            float4(select(hi, -hi, ((masks << 4) & signs) != 0u)) * scale};
+}
 
 inline Octet signed_values(uchar4 lo, uchar4 hi, uint sign, float scale) {
     const uint4 masks(1u, 2u, 4u, 8u);
@@ -112,12 +132,11 @@ inline Octet unpack(device const uchar *row, uint col, uint cols, uint format) {
     if (format == IQ3S) {
         device const uchar *p = row + block * 110;
         const uint hi = p[66 + group] >> (2 * part);
-        const uint a = p[2 + 2*lane] | ((hi & 1) << 8);
-        const uint b = p[3 + 2*lane] | ((hi & 2) << 7);
+        const uint byte_pair = read16(p + 2 + 2*lane);
+        const uint a = (byte_pair & 255) | ((hi & 1) << 8);
+        const uint b = (byte_pair >> 8) | ((hi & 2) << 7);
         const uint factor = (p[106 + group/2] >> (4 * (group & 1))) & 15;
-        return signed_values(as_type<uchar4>(dotori_iq3s_grid[a]),
-                             as_type<uchar4>(dotori_iq3s_grid[b]),
-                             p[74 + lane], scale16(p) * float(2*factor + 1));
+        return iq3_values(iq3s[a], iq3s[b], p[74 + lane], scale16(p) * float(2*factor + 1));
     }
     if (format == IQ3XXS || format == IQ2XXS) {
         const bool three = format == IQ3XXS;
@@ -129,9 +148,8 @@ inline Octet unpack(device const uchar *row, uint col, uint cols, uint format) {
         const uint signs = seven | ((popcount(seven) & 1u) << 7u);
         const float d = scale16(p) * float(1 + 2*(bits >> 28));
         if (three) {
-            return signed_values(as_type<uchar4>(dotori_iq3xxs_grid[p[2 + lane*2]]),
-                                 as_type<uchar4>(dotori_iq3xxs_grid[p[3 + lane*2]]),
-                                 signs, d * 0.25f);
+            const uint byte_pair = read16(p + 2 + 2*lane);
+            return iq3_values(iq3xxs[byte_pair & 255], iq3xxs[byte_pair >> 8], signs, d * 0.25f);
         }
         return two_bit(dotori_iq2xxs_grid[p[2 + group*8 + part]], signs, d * 0.125f);
     }
@@ -454,21 +472,25 @@ template [[host_name("dotori_mixer2")]] kernel decltype(mixer_kernel<2>) mixer_k
 template [[host_name("dotori_mixer3")]] kernel decltype(mixer_kernel<3>) mixer_kernel<3>;
 template [[host_name("dotori_mixer4")]] kernel decltype(mixer_kernel<4>) mixer_kernel<4>;
 
-// Each record in the transient routing map holds the expert number, the
-// number of rows, and up to M original token-route indices. Assignment
-// order is intentionally unspecified. The final store restores caller order.
+// Each routing record holds an expert, a row count and M token-route slots.
+// A compact record may also consume the following record of the same expert.
+// The final store restores caller order after the unordered scatter.
 // Dispatch one group of 128 threads. Scratch (uint32 words):
 // 1 + (M + 2) * min(assignments, 512 + ceil(assignments / M)).
-template <uint M>
+// The compact record's first word packs the expert in bits 0–8, a
+// singleton flag in bit 9 and the half-row offset in the upper 22 bits.
+// Even 49,152 tokens × 10 routes × two half rows fit in 20 bits.
+template <uint M, bool compact = false>
 kernel void group_routes(constant uint4 &p [[buffer(3)]],
                          device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
                          device uint *map [[buffer(6)]], uint t [[thread_index_in_threadgroup]]) {
     threadgroup atomic_uint counts[512];
     threadgroup uint start[512];
-    threadgroup atomic_uint tiles;
+    threadgroup atomic_uint tiles, slots;
     const uint n = p.z * e.x;
     for (uint i = t; i < 512; i += 128) atomic_store_explicit(counts+i, 0u, memory_order_relaxed);
     if (t == 0) atomic_store_explicit(&tiles, 0u, memory_order_relaxed);
+    if (compact && t == 0) atomic_store_explicit(&slots, 0u, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     for (uint i = t; i < n; i += 128)
         atomic_fetch_add_explicit(counts + ids[i], 1u, memory_order_relaxed);
@@ -478,10 +500,23 @@ kernel void group_routes(constant uint4 &p [[buffer(3)]],
         if (m == 0) continue;
         uint first = atomic_fetch_add_explicit(&tiles, (m + M - 1) / M, memory_order_relaxed);
         start[id] = first;
+        // Compact tiles reserve consecutive half rows for both passes.
+        // A true singleton keeps its FP32 intermediate in two half rows.
+        uint base = 0;
+        if constexpr (compact)
+            base = atomic_fetch_add_explicit(&slots, max(2u, m), memory_order_relaxed);
         for (uint j = 0; j < m; j += M) {
             uint offset = 1 + (first + j / M) * (M + 2);
-            map[offset] = id;
-            map[offset + 1] = min(m - j, M);
+            map[offset] = id | (compact ? (uint(m == 1) << 9) | ((base + j) << 10) : 0u);
+            uint count = min(m - j, M);
+            if constexpr (compact) {
+                // Pair 32-row records when the second would also need
+                // staged weights. Its IDs stay in place for the scatter.
+                static_assert(M == 32);
+                if (j % 64 == 0 && m - j > 48) count = min(m - j, 64u);
+                if (j % 64 == 32 && count > 16) count = 0;
+            }
+            map[offset + 1] = count;
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -494,6 +529,7 @@ kernel void group_routes(constant uint4 &p [[buffer(3)]],
 }
 template [[host_name("dotori_group_routes")]] kernel decltype(group_routes<16>) group_routes<16>;
 template [[host_name("dotori_group_routes32")]] kernel decltype(group_routes<32>) group_routes<32>;
+template [[host_name("dotori_group_compact")]] kernel decltype(group_routes<32,true>) group_routes<32,true>;
 
 namespace dotlinear {
 
@@ -647,27 +683,131 @@ inline float routed_activation(float value) {
     return a * a;
 }
 
-// The 128 threads stage 16 assignments at a time. Large batches process
-// twice as many assignments and channels with the same two K32 products.
+inline auto expert_product() {
+    using namespace mpp::tensor_ops;
+    constexpr auto problem = matmul2d_descriptor(16,32,32,false,true,false,
+                                                 matmul2d_descriptor::mode::multiply_accumulate);
+    return matmul2d<problem, execution_simdgroup>();
+}
+
+// MPP owns the register layout. Check both operands and the lane exchange
+// once at startup so a different compiler or GPU can use the staged path.
+template <typename T>
+inline bool expert_layout(thread T& operand, uint col, uint row, uint half_tile) {
+    if (operand.get_capacity() != 2 * half_tile) return false;
+    for (ushort i = 0; i < operand.get_capacity(); ++i) {
+        if (!operand.is_valid_element(i)) return false;
+        auto pos = operand.get_multidimensional_index(i);
+        if (uint(pos[0]) != col + 16 * (i / half_tile) + i % 4 ||
+            uint(pos[1]) != row + 8 * ((i % half_tile) / 4)) return false;
+    }
+    return true;
+}
+
+[[host_name("dotori_expert_layout")]]
+kernel void dotori_expert_layout(device uint* result [[buffer(0)]], uint lane [[thread_index_in_simdgroup]]) {
+    auto op = expert_product();
+    auto a = op.get_left_input_cooperative_tensor<half,half,float>();
+    auto b = op.get_right_input_cooperative_tensor<half,half,float>();
+    const auto pos = a.get_multidimensional_index(ushort(0));
+    uint col = pos[0], row = pos[1];
+    uint other_col = simd_shuffle_xor(col, 1), other_row = simd_shuffle_xor(row, 1);
+    bool valid = row < 8 && (col & ~12u) == 0 && other_col == (col ^ 4) && other_row == row &&
+                 expert_layout(a, col, row, 8) && expert_layout(b, col, row, 16);
+    bool compatible = simd_all(valid);
+    if (lane == 0) result[0] = compatible;
+}
+
+// M5 assigns each lane four adjacent values in each half of K32. A pair
+// of adjacent lanes unpacks two octets and exchanges the middle two quads
+// so the multiply sees the original K order. Each SIMD group owns a
+// 16x32 result, without a shared activation or weight panel.
+template <Format F, bool Down>
+inline void register_tile(device const uchar *w, device const float *x, device float *y,
+                          device const uint *tile, uint row) {
+    using namespace mpp::tensor_ops;
+    constexpr uint K = Down ? 4096 : 768, N = Down ? 768 : 4096;
+    const uint expert = tile[0] & 511, base = tile[0] >> 10, count = tile[1];
+    auto op = expert_product();
+    auto a = op.template get_left_input_cooperative_tensor<half,half,float>();
+    auto b = op.template get_right_input_cooperative_tensor<half,half,float>();
+    auto c = op.template get_destination_cooperative_tensor<decltype(a),decltype(b),float>();
+    #pragma unroll
+    for (ushort i = 0; i < c.get_capacity(); ++i)
+        if (c.is_valid_element(i)) c[i] = 0.f;
+    const auto ij = a.get_multidimensional_index(ushort(0));
+    const uint col = ij[0], r = ij[1];
+    const bool odd = col & 4;
+    const uint step = stride(K, F);
+    w += (ulong(expert)*N + row + r)*step;
+    uint src[2];
+    for (uint i = 0; i < 2; ++i) {
+        const uint j = min(r + i*8, count - 1);
+        src[i] = (Down ? base + j : tile[2+j] / 10) * K + col;
+    }
+    #pragma clang loop unroll(disable)
+    for (uint k = 0; k < K; k += 32) {
+        #pragma unroll
+        for (uint i = 0; i < 4; ++i) {
+            const Octet v = unpack(w + i*8*step, k + (col & 8) + (col & 4)*4, K, F);
+            const half4 lo = half4(v.lo), hi = half4(v.hi);
+            const half4 other = simd_shuffle_xor(odd ? lo : hi, 1);
+            for (uint j = 0; j < 4; ++j) {
+                b[4*i+j] = odd ? other[j] : lo[j];
+                b[16+4*i+j] = odd ? hi[j] : other[j];
+            }
+        }
+        #pragma unroll
+        for (uint i = 0; i < 2; ++i) {
+            for (uint h = 0; h < 2; ++h) {
+                const uint offset = src[i] + k + h*16;
+                const half4 v = Down ? reinterpret_cast<device const half4 *>(x)[offset/4]
+                                     : half4(reinterpret_cast<device const float4 *>(x)[offset/4]);
+                for (uint j = 0; j < 4; ++j) a[h*8 + i*4 + j] = v[j];
+            }
+        }
+        op.run(a,b,c);
+    }
+    #pragma unroll
+    for (ushort i = 0; i < c.get_capacity(); ++i) {
+        if (!c.is_valid_element(i)) continue;
+        const auto pos = c.get_multidimensional_index(i);
+        if (uint(pos[1]) >= count) continue;
+        const uint channel = row + pos[0];
+        if (Down) y[ulong(tile[2 + pos[1]])*N + channel] = c[i];
+        else reinterpret_cast<device half *>(y)[ulong(base + pos[1])*N + channel] =
+            half(routed_activation(c[i]));
+    }
+}
+
+// The second half of a 64-row tile skips the next record's two header words.
+inline uint route_slot(uint i) {
+    return 2 + i + 2 * (i / 32);
+}
+
+// The staged kernels share two K32 weight panels among 16, 32 or 64 rows.
 // Only the wider tiles handle the pair of expert projections together.
-template <Format F, uint M = 16>
+template <Format F, uint M = 16, bool Compact = false>
 inline void iq_tile(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
                     device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
     using namespace mpp::tensor_ops;
-    constexpr uint N = M * 2;
-    const uint expert = tile[0];
+    constexpr uint N = M == 16 ? 32 : 64;
+    const uint expert = tile[0] & 511, base = tile[0] >> 10;
     const uint n = tile[1];
     if (single) {
         const uint flat = tile[2];
-        const uint token = e.y ? flat : flat / e.x;
+        const uint token = e.y ? (Compact ? 0 : flat) : flat / e.x;
+        const uint dest = Compact && !e.y ? 0 : flat;
+        if (Compact && e.y) x += ulong(base)*(p.x/2);
+        if (Compact && !e.y) y += ulong(base)*(p.y/2);
         // Both directions of a true singleton use FP32 inputs. Keep that
         // row in full precision even when the other experts use half panels.
         for (uint offset = 0; offset < N; offset += 32) {
             const uint first = row + offset + (tid/32)*8;
-            decode_rows<F,8,1>(w, reinterpret_cast<device const float4 *>(x), y, p, token, flat,
+            decode_rows<F,8,1>(w, reinterpret_cast<device const float4 *>(x), y, p, token, dest,
                                expert, first, tid%32);
             if (M == 32 && !e.y && tid%32 == 0) {
-                auto out = y + ulong(flat)*p.y + first;
+                auto out = y + ulong(dest)*p.y + first;
                 for (uint i = 0; i < 8; ++i) out[i] = routed_activation(out[i]);
             }
         }
@@ -680,12 +820,12 @@ inline void iq_tile(device const uchar *w, device const float *x, device float *
     uint tokens[M / 16];
     for (uint j = 0; j < M / 16; ++j) {
         const uint index = r + j * 16;
-        const uint flat = index < n ? tile[2 + index] : 0;
-        tokens[j] = e.y ? flat : flat / e.x;
+        const uint flat = index < n ? tile[route_slot(index)] : 0;
+        tokens[j] = e.y ? (Compact ? base + index : flat) : flat / e.x;
     }
     const uint step = stride(p.x, F);
     w += (ulong(expert)*p.y + row + r)*step;
-    // Two panels occupy 6 KiB for M=16, 12 KiB for M=32.
+    // Two panels occupy 6, 12 or 16 KiB respectively.
     auto scratch = reinterpret_cast<threadgroup half *>(arena);
     constexpr uint weight_count = N * 32;
     constexpr uint span = weight_count + M * 32;
@@ -709,10 +849,10 @@ inline void iq_tile(device const uchar *w, device const float *x, device float *
             dst[j*half_rows + 1] = half4(v.hi);
         }
         for (uint j = 0; j < M / 16; ++j) {
-            auto src = x + ulong(tokens[j])*p.x;
+            auto src = x + ulong(tokens[j])*(Compact && e.y ? p.x/2 : p.x);
             auto dest = input + j*half_rows;
             const bool valid = r + j*16 < n;
-            if (M == 32 && e.y) {
+            if (M >= 32 && e.y) {
                 auto in = reinterpret_cast<device const half4 *>(src) + col/4;
                 dest[0] = valid ? in[0] : half4(0);
                 dest[1] = valid ? in[1] : half4(0);
@@ -727,16 +867,16 @@ inline void iq_tile(device const uchar *w, device const float *x, device float *
         op.run(a1, b1, partial);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if constexpr (M == 32) {
-        // Scatter the accumulator directly. The down projection always
-        // consumes these activations as half. Round at the producer, after
-        // the FP32 nonlinearity, and retain the original row stride.
+    if constexpr (M >= 32) {
+        // Only the compact path keeps activated rows in expert order.
+        // Both paths restore the caller's order in the down projection.
         #pragma clang loop unroll(full)
         for (ushort i = 0; i < partial.get_capacity(); ++i) {
             if (!partial.is_valid_element(i)) continue;
             auto ij = partial.get_multidimensional_index(i);
             if (uint(ij[1]) >= n) continue;
-            auto out = y + ulong(tile[2 + ij[1]])*p.y;
+            const uint dest = Compact && !e.y ? base + ij[1] : tile[route_slot(ij[1])];
+            auto out = y + ulong(dest)*(Compact && !e.y ? p.y/2 : p.y);
             const uint channel = row + ij[0];
             if (e.y) out[channel] = partial[i];
             else reinterpret_cast<device half *>(out)[channel] = half(routed_activation(partial[i]));
@@ -749,6 +889,45 @@ inline void iq_tile(device const uchar *w, device const float *x, device float *
             y[ulong(tile[2+j])*p.y + row + tid%32] = arena[j*32 + tid%32];
     }
 }
+
+// For short tails two SIMD groups suffice. Larger tiles benefit from
+// sharing operands across all four SIMD groups in the staged kernel.
+template <bool Down>
+kernel void register_experts(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                             device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                             device const uint *map [[buffer(6)]], uint2 g [[threadgroup_position_in_grid]],
+                             uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= map[0]) return;
+    // Visit adjacent records for the same 64 output channels before
+    // advancing to the next channels. Leave the partial band in row order.
+    constexpr uint group = 8;
+    const uint begin = (g.y/group)*group;
+    if (begin + group <= map[0]) {
+        const uint linear = (g.y - begin)*(p.y / 64) + g.x;
+        g.x = linear/group;
+        g.y = begin + linear%group;
+    }
+    alignas(8) threadgroup float arena[4096];
+    device const uint *tile = map + 1 + 34*g.y;
+    const uint row = 64*g.x;
+    if (!tile[1]) return; // Already processed by its paired record.
+    const bool single = tile[0] & 512;
+    const bool small = !single && tile[1] <= 16;
+    if (small && tid >= 64) return;
+    #define REGISTER(F) case F: \
+        if (small) return register_tile<F,Down>(w,x,y,tile,row+32*(tid/32)); \
+        if (tile[1] > 32) return iq_tile<F,64,true>(w,x,y,p,uint2(10,Down),tile,row,tid,false,arena); \
+        return iq_tile<F,32,true>(w,x,y,p,uint2(10,Down),tile,row,tid,single,arena)
+    switch (p.w) {
+        REGISTER(IQ3S);
+        REGISTER(IQ3XXS);
+        REGISTER(IQ2S);
+        REGISTER(IQ2XXS);
+    }
+    #undef REGISTER
+}
+template [[host_name("dotori_register_up")]] kernel decltype(register_experts<false>) register_experts<false>;
+template [[host_name("dotori_register_down")]] kernel decltype(register_experts<true>) register_experts<true>;
 
 // Give the compiler constant strides, loop bounds and routing mode for Nano's
 // two expert projections. Other shapes use the same arithmetic with runtime sizes.
@@ -765,7 +944,7 @@ inline void routed_iq(device const uchar *w, device const float *x, device float
 } // namespace dotlinear
 
 // Expand a quantized weight matrix once for the whole prompt chunk. Store the
-// activations directly after it with the same precision used by full_tile.
+// activations directly after it. Q4_K uses FP16 here and FP32 in full_tile.
 kernel void dotori_pack_dense(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
                               device half4 *out [[buffer(2)]], constant uint4 &p [[buffer(3)]],
                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {

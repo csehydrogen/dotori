@@ -1,0 +1,247 @@
+{
+  "profile": {
+    "suite": "sessions",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+    "model_bytes": 39965122144,
+    "weights": {
+      "conversation": 0.2,
+      "coding": 0.35,
+      "long_session": 0.2,
+      "subagents": 0.15,
+      "background": 0.1
+    }
+  },
+  "utc": "20270102T145131.410589Z",
+  "mtp": null,
+  "chip": "Apple M5 Max",
+  "memory_bytes": 68719476736,
+  "macos": "27.3.1",
+  "commit": "6a88882ce359ea3cc73dd62a37af3ce81dee5f8f",
+  "dirty": false,
+  "engine": "Metal: Apple M5 Max | 1048 tensors | context 1048576 | batch 32 | slots 3 | MTP off",
+  "results": {
+    "conversation": {
+      "wall_s": 5.6023170839762315,
+      "samples_s": [
+        5.6023170839762315
+      ],
+      "trace": [
+        {
+          "inputs": [
+            1012
+          ],
+          "outputs": [
+            230
+          ],
+          "sha256": "6dc7fb1366932b6d138327becda7c261913ac9c7bb95a79cd112eef6cafdb0db"
+        },
+        {
+          "inputs": [
+            1081
+          ],
+          "outputs": [
+            154
+          ],
+          "sha256": "5c5ce158fa105cbf9a8e6dd610b64647de2d5bffcfd2afee2963b7887a9ab80b"
+        },
+        {
+          "inputs": [
+            1126
+          ],
+          "outputs": [
+            21
+          ],
+          "sha256": "afc855c3063632524702ccd5c19a54bbb37cbb426f08afa6c4ec603964990a7e"
+        }
+      ],
+      "input_tokens": 3219,
+      "output_tokens": 405,
+      "cache_fraction": 0.6362224293258776,
+      "first_text_s": 1.4241142919636331,
+      "first_tool_s": null,
+      "peak_batch": 1,
+      "prefill_tps": 609.163,
+      "decode_tps": 101.775,
+      "acceptance": null
+    },
+    "coding": {
+      "wall_s": 16.79985116701573,
+      "samples_s": [
+        16.79985116701573
+      ],
+      "trace": [
+        {
+          "inputs": [
+            6255
+          ],
+          "outputs": [
+            49
+          ],
+          "sha256": "857321b2b42e49eef28297efdf6b61a45a8514da631a14e5964c95d2470d113d"
+        },
+        {
+          "inputs": [
+            6288
+          ],
+          "outputs": [
+            13
+          ],
+          "sha256": "36b1c5c1dcefdc89e822e8aad8c92167a7136c802ca3d69735dcb35802030541"
+        },
+        {
+          "inputs": [
+            9396
+          ],
+          "outputs": [
+            153
+          ],
+          "sha256": "c85424a7e7fd0b2406936afb02f6f68cf2b0ffd3152f0c4097c3de12765b847c"
+        },
+        {
+          "inputs": [
+            9483
+          ],
+          "outputs": [
+            112
+          ],
+          "sha256": "e96adcac894e194ea6ccd28d6d2c392af5a417f419a151dfea5fb4697f8992ff"
+        }
+      ],
+      "input_tokens": 31422,
+      "output_tokens": 327,
+      "cache_fraction": 0.6965820126026351,
+      "first_text_s": 3.2129168754909188,
+      "first_tool_s": 4.749451270530699,
+      "peak_batch": 1,
+      "prefill_tps": 640.4775,
+      "decode_tps": 96.29390000000001,
+      "acceptance": null
+    },
+    "long_session": {
+      "wall_s": 79.98488624900347,
+      "samples_s": [
+        79.98488624900347
+      ],
+      "trace": [
+        {
+          "inputs": [
+            44450
+          ],
+          "outputs": [
+            28
+          ],
+          "sha256": "70fb732962a80c569c03e565d37539e73a8e1bc057e8dae431b12a367663f29d"
+        },
+        {
+          "inputs": [
+            51450
+          ],
+          "outputs": [
+            26
+          ],
+          "sha256": "fea309e1b7465e0cc693f1e01060037961b6a66fdd61c0a1b4af0682af8d173a"
+        },
+        {
+          "inputs": [
+            51468
+          ],
+          "outputs": [
+            41
+          ],
+          "sha256": "911818803e1cb3ed1831ffb6fa283f0e8ff95c22cf45bdd60345d075e1a0ab73"
+        }
+      ],
+      "input_tokens": 147368,
+      "output_tokens": 95,
+      "cache_fraction": 0.6505618587481679,
+      "first_text_s": 11.819891458027996,
+      "first_tool_s": null,
+      "peak_batch": 1,
+      "prefill_tps": 605.424,
+      "decode_tps": 86.8023,
+      "acceptance": null
+    },
+    "subagents": {
+      "wall_s": 5.2045684170443565,
+      "samples_s": [
+        5.2045684170443565
+      ],
+      "trace": [
+        {
+          "inputs": [
+            115
+          ],
+          "outputs": [
+            26
+          ],
+          "sha256": "c2e9197838943b0b9b33bdf320fcfaa6c4653d5a5b0d10d7b102565f43164099"
+        },
+        {
+          "inputs": [
+            1527,
+            1527,
+            1628
+          ],
+          "outputs": [
+            17,
+            17,
+            15
+          ],
+          "sha256": "67339905cfe1e97634579a94e314bb6788ed0b550047df817982e3fa648ceb90"
+        },
+        {
+          "inputs": [
+            1642
+          ],
+          "outputs": [
+            32
+          ],
+          "sha256": "1d95a80f998beafe3aab52235d92384bedf78a0d94e6767b3b1a06cb1a0e6148"
+        }
+      ],
+      "input_tokens": 6439,
+      "output_tokens": 107,
+      "cache_fraction": 0.4969715794378009,
+      "first_text_s": 4.3739499999792315,
+      "first_tool_s": 2.397718166495906,
+      "peak_batch": 3,
+      "prefill_tps": 385.502,
+      "decode_tps": 58.1495,
+      "acceptance": null
+    },
+    "background": {
+      "wall_s": 9.453877582971472,
+      "samples_s": [
+        9.453877582971472
+      ],
+      "trace": [
+        {
+          "inputs": [
+            2912,
+            29
+          ],
+          "outputs": [
+            515,
+            24
+          ],
+          "sha256": "c0b08485f6536ea786713e9e209f872b6377193a894e967c4288b8f2aa86624c"
+        }
+      ],
+      "input_tokens": 2941,
+      "output_tokens": 539,
+      "cache_fraction": 0.0,
+      "first_text_s": 3.6605864584853407,
+      "first_tool_s": null,
+      "peak_batch": 2,
+      "prefill_tps": 572.107,
+      "decode_tps": 78.5891,
+      "acceptance": null,
+      "foreground_s": 0.43468525004573166
+    }
+  },
+  "request_p50_s": 3.6278562920051627,
+  "request_p95_s": 67.54886116599664,
+  "score": 100.0,
+  "duration_s": 128.3233604580164,
+  "peak_child_rss_bytes": 998277120
+}

@@ -91,6 +91,22 @@ void residual(GPU& g) {
         for (U j = 0; j < d; ++j)
             check("hc_read", t * d + j, out[t * d + j], ref[j] * gamma[j] / std::sqrt(sum / d + 1e-5));
     }
+    Array other(g, 3), scale(g, d), aux(g, n), stream(g, 3 * n), result(g, n), second(g, n);
+    g.launch("hc_read", {rows}, 256, {s, other, scale, aux});
+    g.finish();
+    for (U dual : {0u, 1u}) {
+        std::copy(before.begin(), before.end(), stream.data);
+        std::fill_n(second.data, second.size, -1.f);
+        g.launch("hc_transition", {rows}, 256,
+                 {stream, mix, w, update, w, gamma, result, other, scale, second, dual});
+        g.finish();
+        for (U i = 0; i < stream.size; ++i)
+            check("hc_transition.state", i, stream[i], s[i], 0);
+        for (U i = 0; i < n; ++i) {
+            check("hc_transition.normalized", i, result[i], out[i], 0);
+            check("hc_transition.shortcut", i, second[i], dual ? aux[i] : -1.f, 0);
+        }
+    }
     Array concat(g, 2 * n);
     g.launch("concat_pair", {n / 256}, 256, {x, update, concat});
     g.launch("sum_rows2", {n / 256}, 256, {x, update, out});
@@ -254,6 +270,51 @@ void tiled_conv(GPU& g) {
     }
 }
 
+void delta_blocks(GPU& g) {
+    // Two full scans, one block, then a partial block on the serial path.
+    constexpr U full = 264, n = full + 7;
+    Array f(g, n * width), decay(g, n * heads), beta(g, n * 3 * heads), a(g, heads), dt(g, heads);
+    Array gate(g, n * channels), out(g, n * channels), ref(g, n * channels);
+    Array state(g, state_size), serial(g, state_size), scratch(g, full * 2328);
+    for (U h = 0; h < heads; ++h)
+        a[h] = -std::abs(a[h]);
+    a[0] = 0.f;
+    a[1] = -1.e-6f;
+    a[2] = -1.f;
+    for (U t = 0; t < n; ++t) {
+        // A hard reset inside some blocks and three coincident keys in
+        // another head stress both the decay factors and the update order.
+        decay[t * heads + 2] = t % 13 == 5 ? 200.f : -200.f;
+        auto key = f.data + t * width + 3072;
+        std::copy_n(key, 128, key + 3072);
+        std::copy_n(key, 128, key + 6144);
+    }
+    std::fill_n(state.data, state_size, std::numeric_limits<float>::quiet_NaN());
+    g.launch("head_l2", {n * 96 * 32 / 256}, 256, {f, decay, beta, a, dt});
+    constexpr Grid grid{state_size / (4 * 256)};
+    for (U pos : {0u, n}) {
+        g.launch("delta_product", grid, 256,
+                 {f, decay, beta, serial, gate, ref, Arg(n, pos, 0, 0), serial, serial, serial});
+        auto run = [&](U begin, U end, U solves) {
+            U scans = begin == end ? 0 : 8;
+            g.launch("delta_block", {scans + solves, heads}, 128,
+                     {f, decay, beta, scratch, state, gate, out, Arg(begin, end, pos + begin, scans)});
+        };
+        run(0, 0, 16);
+        run(0, 128, 16);
+        run(128, 256, 1);
+        run(256, full, 0);
+        g.launch("delta_product", grid, 256,
+                 {f.row(full, n, 7), decay.row(full, n, 7), beta.row(full, n, 7), state, gate.row(full, n, 7),
+                  out.row(full, n, 7), Arg(7, pos + full, 0, 0), state, state, state});
+        g.finish();
+        for (U i = 0; i < out.size; ++i)
+            check("delta_block.out", i, out[i], ref[i]);
+        for (U i = 0; i < state_size; ++i)
+            check("delta_block.state", i, state[i], serial[i]);
+    }
+}
+
 void delta(GPU& g, U n) {
     Array f(g, n * width), alpha(g, n * heads), beta(g, n * 3 * heads), a(g, heads), dt(g, heads);
     Array gate(g, n * channels), state(g, state_size), step(g, state_size);
@@ -371,8 +432,20 @@ void long_selection(GPU& g) {
     constexpr U stride = 1u << 20, offset = stride - rows;
     Array score(g, rows * stride);
     Array<U> chosen(g, rows * 2048);
+    Array<U> shortlist(g, rows * 2048);
+    auto compare = [&](U pos) {
+        g.launch("shortlist_keys", {rows}, 256, {score, shortlist, Arg(pos, stride)});
+        select_keys(g, pos, stride, score, chosen);
+        for (U i = 0; i < chosen.size; ++i)
+            check("shortlist_keys", i, shortlist[i], chosen[i], 0);
+    };
     // Random rows just past 32K, with spare capacity after each row.
-    select_keys(g, 32768, stride, score, chosen);
+    compare(32768);
+    // The sample overestimates the cutoff. There are too few candidates.
+    for (U t = 0; t < rows; ++t)
+        for (U j = 0; j < 1024; ++j)
+            score[t * stride + 32 * j + ((j * 13 + t) & 31)] = 2.f + j;
+    compare(32768);
     for (U k = 0; k < stride; ++k) {
         score[k] = k % 2 ? 0.f : -0.f;                       // Equal scores must prefer earlier positions.
         score[stride + k] = float((k * 11) % 1021) - 1021.f; // Negative cutoff with ties.
@@ -381,7 +454,7 @@ void long_selection(GPU& g) {
     for (U t = 0; t < rows; ++t)
         for (U k = offset + t + 1; k < stride; ++k)
             score[t * stride + k] = std::numeric_limits<float>::infinity();
-    select_keys(g, offset, stride, score, chosen);
+    compare(offset);
 }
 
 // Interleave logical pages in reverse order across independently allocated
@@ -401,6 +474,52 @@ Buffer page_table(GPU& g, U tokens, std::vector<Buffer>& segments, std::vector<B
         entries[i] = g.address(page);
     }
     return table;
+}
+
+void tiled_index(GPU& g) {
+    // A partial SIMD tile in both dimensions, with the final key alone in a new page.
+    constexpr U n = 19, end = 8193, offset = end - n, stride = end + 3;
+    Array iq(g, n * 512), gates(g, n * 4), score(g, n * stride), ref(g, n * stride);
+    Array<U> chosen(g, n * 2048), shortlist(g, n * 2048);
+    std::vector<Buffer> segments, pages;
+    auto table = page_table(g, end, segments, pages);
+    for (auto page : pages)
+        std::generate_n(static_cast<float*>(g.host(page)) + 256 * 512, 256 * 128, sample);
+    g.use_segments(segments);
+    std::fill_n(score.data, score.size, -999.f);
+    g.launch("index_scores", {(end + 7) / 8, n}, 256, {iq, table, gates, ref, Arg(offset, stride)});
+    g.launch("index_tiles", {(end + 127) / 128, (n + 15) / 16}, 128,
+             {iq, table, gates, score, Arg(offset, stride, n, 0)});
+    g.launch("select_keys", {n}, 256, {score, chosen, Arg(offset, stride)});
+    g.launch("shortlist_keys", {n}, 256, {score, shortlist, Arg(offset, stride)});
+    g.finish();
+    for (U j = 0; j < score.size; ++j) {
+        if (j % stride <= offset + j / stride)
+            check("index_tiles", j, score[j], ref[j]);
+        else
+            check("index_tiles.future", j, score[j], -999., 0);
+    }
+    for (U j = 0; j < chosen.size; ++j)
+        check("shortlist.order", j, shortlist[j], chosen[j], 0);
+
+    // Exactly representable scores with a wide tie across the kth key.
+    // Compare both scoring and selection against the single-query path.
+    std::fill_n(iq.data, iq.size, 0.f);
+    for (U t = 0; t < n; ++t) {
+        iq[t * 512] = 1;
+        gates[t * 4] = t % 2 ? -1.f : 1.f;
+    }
+    for (U j = 0; j < end; ++j)
+        static_cast<float*>(g.host(pages[j / 256]))[256 * 512 + (j % 256) * 128] = j % 31;
+    g.launch("index_scores", {(end + 7) / 8, n}, 256, {iq, table, gates, ref, Arg(offset, stride)});
+    g.launch("index_tiles", {(end + 127) / 128, (n + 15) / 16}, 128,
+             {iq, table, gates, score, Arg(offset, stride, n, 0)});
+    g.launch("select_keys", {n}, 256, {ref, chosen, Arg(offset, stride)});
+    g.launch("shortlist_keys", {n}, 256, {score, shortlist, Arg(offset, stride)});
+    g.finish();
+    for (U j = 0; j < chosen.size; ++j)
+        check("index_tiles.tie", j, shortlist[j], chosen[j], 0);
+    g.use_segments({});
 }
 
 void fused_selection(GPU& g) {
@@ -511,8 +630,10 @@ void attention(GPU& g, U offset) {
     Array<U> chosen(g, rows * 2048);
     auto selected = select_keys(g, offset, stride, score, chosen);
     Array prefilled(g, q.size), decoded(g, q.size), scores(g, rows * 16 * 2048);
+    Array tiled(g, q.size);
     g.launch("causal_mqa", {16, rows}, 256, {q, table, chosen, out, offset});
     g.launch("prefill_mqa", {4, rows}, 256, {q, table, chosen, prefilled, offset});
+    g.launch("prefill_mqa_tiled", {rows}, 256, {q, table, chosen, tiled, offset});
     g.launch("decode_scores", {(std::min(stride, 2048u) + 7) / 8, rows}, 256,
              {q, table, chosen, scores, offset});
     g.launch("decode_values", {16, rows}, 256, {scores, table, chosen, decoded, offset});
@@ -540,9 +661,59 @@ void attention(GPU& g, U offset) {
                 for (U j = 0; j < 256; ++j)
                     accum[j] += weight * v[j];
             }
-            for (U j = 0; j < 256; ++j)
+            for (U j = 0; j < 256; ++j) {
                 check("causal_mqa", base + j, out[base + j], accum[j] / denom);
+                check("prefill_mqa_tiled", base + j, tiled[base + j], accum[j] / denom, 2e-6);
+            }
         }
+}
+
+void tiled_attention_limits(GPU& g) {
+    // Spread the 2048 selected rows across the entire context, including
+    // the last slot. Only eight physical pages are needed for this pattern.
+    constexpr U context = 1u << 20;
+    Array<uint64_t> table(g, context / 256);
+    Array<U> chosen(g, 2048);
+    Array q(g, 16 * 256), out(g, q.size);
+    std::vector<Buffer> segments, pages;
+    page_table(g, 2048, segments, pages);
+    std::fill_n(table.data, table.size, g.address(pages.front()));
+    for (U p = 0; p < 8; ++p) {
+        U logical = p * (table.size - 1) / 7;
+        table[logical] = g.address(pages[p]);
+        std::iota(chosen.data + p * 256, chosen.data + (p + 1) * 256, logical * 256);
+    }
+
+    // Opposite query signs move the maximum to different tiles. A naive
+    // exp(logit) would overflow in both cases.
+    constexpr double logits[] = {-128, -127, 0, 126, 124, 125, 128, 127};
+    for (U p = 0; p < 8; ++p) {
+        auto k = static_cast<float*>(g.host(pages[p]));
+        std::fill_n(k, 256 * 256, 0.f);
+        for (U r = 0; r < 256; ++r)
+            k[r * 256] = float(logits[p]);
+        std::fill_n(k + 256 * 256, 256 * 256, float(p) / 8.f);
+    }
+    std::fill_n(q.data, q.size, 0.f);
+    for (U h = 0; h < 16; ++h)
+        q[h * 256] = h % 2 ? -16.f : 16.f;
+    g.use_segments(segments);
+    g.launch("prefill_mqa_tiled", {1}, 256, {q, table, chosen, out, context - 1});
+    g.finish();
+    g.use_segments({});
+    for (auto& segment : segments)
+        g.resize(segment, 0);
+
+    for (U h = 0; h < 16; ++h) {
+        double total = 0, denom = 0;
+        for (U p = 0; p < 8; ++p) {
+            double w = std::exp((h % 2 ? -logits[p] : logits[p]) - 128.);
+            total += w * p / 8.;
+            denom += w;
+        }
+        for (U j = 0; j < 256; ++j)
+            check("prefill_mqa_tiled.limits", h * 256 + j, out[h * 256 + j], total / denom);
+    }
 }
 
 void batched_attention(GPU& g) {
@@ -906,11 +1077,13 @@ int main(int argc, char** argv) try {
         conv(gpu, n);
         delta(gpu, n);
     }
+    delta_blocks(gpu);
     tiled_conv(gpu);
     attention(gpu, 0);
     attention(gpu, 510);
     attention(gpu, 2047);
     attention(gpu, 4097);
+    tiled_attention_limits(gpu);
     head_norm(gpu);
     greedy(gpu);
     draft_verification();
@@ -923,6 +1096,7 @@ int main(int argc, char** argv) try {
     remap_page(gpu);
     long_selection(gpu);
     fused_selection(gpu);
+    tiled_index(gpu);
     pool_lifecycle(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;

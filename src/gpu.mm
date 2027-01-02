@@ -59,7 +59,8 @@ struct GPU::Impl {
         const std::string_view name(op);
         const bool paged = name == "store_kv" || name == "index_scores" || name == "decode_scores" ||
                            name == "decode_values" || name == "causal_mqa" || name == "prefill_mqa" ||
-                           name == "batched_mqa" || name == "prefill_select_keys";
+                           name == "batched_mqa" || name == "prefill_select_keys" ||
+                           name == "prefill_mqa_tiled" || name == "index_tiles";
         return pipelines.emplace(op, Pipeline{p, paged}).first->second;
     }
 };
@@ -72,7 +73,7 @@ GPU::GPU(const std::string& source) : impl(std::make_unique<Impl>()) {
         opts.languageVersion = MTLLanguageVersion4_0;
         opts.mathMode = MTLMathModeSafe;
         // Bump with the shader versions when bindings or dispatch layouts change.
-        opts.preprocessorMacros = @{@"DOTORI_HOST_ABI" : @2};
+        opts.preprocessorMacros = @{@"DOTORI_HOST_ABI" : @3};
         NSError* err = nil;
         NSString* code = [[NSString alloc] initWithBytes:source.data()
                                                   length:source.size()

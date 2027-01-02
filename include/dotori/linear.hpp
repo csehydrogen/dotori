@@ -96,14 +96,20 @@ inline Buffer exact_bf16(GPU& gpu, Buffer f32) {
 
 constexpr uint32_t packed_min_rows = 512;
 
+// Probe the actual cooperative matrix layout before relying on lane shuffles.
+inline bool register_experts(GPU& gpu, Buffer workspace) {
+    gpu.launch("dotori_expert_layout", {1}, 32, {workspace});
+    gpu.finish();
+    return *static_cast<const uint32_t*>(gpu.host(workspace)) == 1;
+}
+
 // Reuse an idle activation buffer for one dense projection. Quantized
 // weights are normally unpacked by every 32-token tile. With enough rows
 // it pays to unpack once and let MPP stream both matrices from device memory.
 inline bool packed_projection(GPU& gpu, Buffer weights, Buffer x, Buffer y, Buffer scratch, uint32_t cols,
                               uint32_t rows, uint32_t n, uint32_t type) {
-    // Q4_K and unquantized formats retain their existing precision.
-    if (n < packed_min_rows || cols % 256 || rows % 64 || type == 12 || (type != 8 && !decode_format(type)))
-        return false;
+    // Q4_K uses the same FP16 inputs and FP32 accumulation as IQ and Q8.
+    if (n < packed_min_rows || cols % 256 || rows % 64 || (type != 8 && !decode_format(type))) return false;
     const size_t bytes = size_t(rows + n) * cols * sizeof(uint16_t);
     if (bytes > scratch.bytes) return false;
     if (x.bytes < 4ull * n * cols || y.bytes < 4ull * n * rows)

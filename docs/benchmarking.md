@@ -24,7 +24,7 @@ The 2,048-token default reached 99.6% of the fastest measured long-prompt throug
 
 The [general dense kernel](../kernels/linear.metal) multiplies 32×32 tiles. For chunks wider than 1,024 rows it groups the input into bands of 32 token tiles. Within each band, neighboring threadgroups process successive token tiles for the same output block. This limits the active input region to 12 MiB for a 3,072-column FP32 projection, even when its full input spans hundreds of MiB.
 
-The sweep below predates the [64×64 path](metal-comparison.md#what-changed-in-dotori) for eligible projections of at least 512 tokens.
+The sweep below predates the [64×64 path](metal-comparison.md#previous-kernel-changes) for eligible projections of at least 512 tokens.
 
 The last band can be shorter. Only live tiles participate in the permutation. The [GPU tests](../tests/linear.cpp) compare every output bit with the original order on slices of up to 1,024 rows. They include partial rows and columns, padded grids and a 49,152-row projection.
 
@@ -90,7 +90,7 @@ python3 tests/bench_prefill.py build/dotori "$MODEL" --batches 128 8192 256 512 
 
 The sweep accepts multiples of 32 to preserve the same prompt checkpoints. Use `--repeat 2` to rotate the starting size and check that each size reproduces its own traces. Use `--no-interruption` to skip the concurrent stream.
 
-The [prefill kernel](../kernels/nano.metal) computes FP32 scores for up to 5,120 visible keys per query. It keeps 2,048 winners, adds up to 3,072 new scores and repeats until it reaches the query position. Each merge uses the same radix cutoff and tie rules as decode. Only the final key positions leave the threadgroup.
+The [prefill kernel](../kernels/nano.metal) used in this sweep computes FP32 scores for up to 5,120 visible keys per query. It keeps 2,048 winners, adds up to 3,072 new scores and repeats until it reaches the query position. Each merge uses the same radix cutoff and tie rules as decode. Only the final key positions leave the threadgroup. This kernel remains available when the [tiled indexer](../README.md#memory-budget) cannot use the feed-forward workspace.
 
 The old score matrix grew with both context length and chunk size. At 8,192 rows and 262,144 keys, a single FP32 matrix would take 8 GiB. Fusion removes that allocation. The remaining score reservation covers decode and verification, including buffer growth. Other activations still grow with the chunk limit.
 
@@ -181,6 +181,20 @@ Scratch is the maximum reservation for two index score buffers during resizing. 
 
 ### Session references
 
+The [current 2,048-token reference](../benchmarks/sessions-tiled-2048.json) uses three target-only trials from `make bench BENCH_ARGS="--batch 2048 --record --repeat 3"`.
+All 17 requests matched across the three trials.
+The [128-token](../benchmarks/sessions-tiled-128.json) and [32-token](../benchmarks/sessions-tiled-32.json) references each use one target-only trial.
+Select them with `make bench BENCH_ARGS="--batch 128"` or `make bench BENCH_ARGS="--batch 32"`.
+Other chunk sizes use the 2,048-token trace by default. Use `--record` to measure a different trace.
+
+Packed Q4_K projections now round operands to FP16 and accumulate in FP32.
+Tiled attention, index scoring and recurrent updates also change the order of FP32 sums.
+These changes affected greedy generation in four sessions, so the tiled engine has separate references.
+Each reference starts at 100. Compare scores only within a reference.
+The [timing comparison](metal-comparison.md#tiled-prefill-on-the-m5-max) uses the matching long session and the unchanged quick benchmark.
+
+#### Historical references
+
 The [2,048-token reference](../benchmarks/sessions-2048.json) comes from `make bench BENCH_ARGS="--batch 2048 --record --repeat 3"`. All 17 requests matched across three target-only trials. The conversation and long-session traces also matched the 128-token reference. Coding, subagent and background responses passed their content checks with different output lengths.
 
 | Matched workload | 128 tokens | 2,048 tokens | Time saved |
@@ -194,7 +208,8 @@ Larger chunks can group more assignments to the same expert, changing which proj
 
 The [128-token reference](../benchmarks/sessions-128.json) uses three target-only trials at the previous default. All 51 requests matched across trials. Median cold prefill took 48.70 seconds. The full long session took 58.38 seconds. A separate replay with three MTP proposals matched all 17 requests and scored 106.60.
 
-The session score starts at 100 for each reference. Compare scores only within the same reference. For the [original 32-token reference](../benchmarks/sessions.json), run `make bench BENCH_ARGS="--batch 32"`. Use `--batch 128` for the previous reference and `--record` for chunk sizes with different traces.
+We retained these two files and the [original 32-token reference](../benchmarks/sessions.json) for earlier engines.
+Use `--baseline` with the corresponding file and chunk size when replaying them.
 
 ## Quick measurements
 
@@ -622,7 +637,7 @@ Each invocation saves a timestamped directory under `build/bench/`. It contains 
 
 ## Comparing a change
 
-The default references are [quick.json](../benchmarks/quick.json) and [sessions-2048.json](../benchmarks/sessions-2048.json). See [session references](#session-references) for the 32-token and 128-token comparisons. The benchmark writes new results under `build/` and leaves the references intact.
+The default references are [quick.json](../benchmarks/quick.json) and [sessions-tiled-2048.json](../benchmarks/sessions-tiled-2048.json). See [session references](#session-references) for the 32-token and 128-token comparisons. The benchmark writes new results under `build/` and leaves the references intact.
 
 ```sh
 # Measure a fresh reference, for example before changing a kernel.

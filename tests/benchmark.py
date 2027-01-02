@@ -156,13 +156,11 @@ def score(results, reference, weights):
 
 
 def default_reference(suite, batch):
-    # Prefill grouping affects greedy output lengths. Keep each session
-    # score tied to its own checked trace, including the original 32 run.
+    # Grouping affects greedy output lengths. Check custom batches against
+    # the current default trace unless the caller supplies a reference.
     if suite == "sessions":
-        if batch is None:
-            batch = 2048
-        if batch in (128, 2048):
-            return ROOT / "benchmarks" / f"sessions-{batch}.json"
+        batch = batch if batch in (32, 128) else 2048
+        return ROOT / "benchmarks" / f"sessions-tiled-{batch}.json"
     return ROOT / "benchmarks" / f"{suite}.json"
 
 

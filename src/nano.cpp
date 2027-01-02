@@ -39,6 +39,7 @@ constexpr U checkpoint_step = 32;
 constexpr size_t memory_budget = 56ull << 30;
 constexpr size_t host_reserve = 1ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
+constexpr U compact_min_rows = 128;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
     return (a + b - 1) / b;
@@ -259,6 +260,7 @@ struct Nano::Impl {
     std::unique_ptr<GGUF> draft;
     Tokenizer tokenizer;
     GPU gpu;
+    bool compact_experts = false;
     KvPool pool{gpu};
     Weights target;
     std::unique_ptr<Weights> auxiliary;
@@ -407,6 +409,7 @@ struct Nano::Impl {
         probs = floats(b * routes);
         merged = floats(b * 768);
         grouped = floats(1 + std::max(18 * tile_cap(b), 34 * tile_cap(b, 32)));
+        compact_experts = opt.batch >= compact_min_rows && register_experts(gpu, grouped);
         decode_scores = floats(verify_rows * 16 * 2048);
         logits = floats(vocab * outputs);
         blocks = floats(1024 * outputs);
@@ -591,6 +594,10 @@ struct Nano::Impl {
         if (n < (r ? 32u : 8u)) {
             auto dispatch = vector_projection(w.cols, w.rows, n, w.type, r);
             gpu.launch(dispatch.kernel, dispatch.groups, 128, {w.data, x, y, p, id, e});
+        } else if (paired && compact_experts) {
+            if (!per_expert) gpu.launch("dotori_group_compact", {1}, 128, {id, id, id, p, id, e, grouped});
+            gpu.launch(per_expert ? "dotori_register_down" : "dotori_register_up",
+                       {w.rows / 64, tile_cap(n, 32)}, 128, {w.data, x, y, p, id, e, grouped});
         } else if (r) {
             const U width = paired ? 32 : 16;
             if (!per_expert)
@@ -617,10 +624,24 @@ struct Nano::Impl {
             "hc_read", {n}, 256,
             {streams, w.floats("hc_" + name + "_read.weight", 3), w.floats(scale + ".weight", D), dest});
     }
-    void write(const Weights& w, const std::string& name, U n) {
-        map("hc_write", n * D,
-            {streams, w.floats("hc_" + name + "_mix.weight", 3, 3),
-             w.floats("hc_" + name + "_write.weight", 3), update});
+    // Carry a residual write directly into the next normalized input(s).
+    // The optional MoE shortcut is a read before the next attention update.
+    void transition(const Weights& w, const std::string& name, const Weights& next, const std::string& input,
+                    const std::string& scale, Buffer dest, U n, bool dual = false) {
+        auto mix = w.floats("hc_" + name + "_mix.weight", 3, 3);
+        auto gain = w.floats("hc_" + name + "_write.weight", 3);
+        if (n < 8) {
+            map("hc_write", n * D, {streams, mix, gain, update});
+            read(next, input, scale, dest, n);
+            if (dual) read(next, "moe", "ffn_pre_exp_norm", shortcut, n);
+            return;
+        }
+        auto weights = next.floats("hc_" + input + "_read.weight", 3);
+        auto norm = next.floats(scale + ".weight", D);
+        gpu.launch("hc_transition", {n}, 256,
+                   {streams, mix, gain, update, weights, norm, dest,
+                    dual ? next.floats("hc_moe_read.weight", 3) : weights,
+                    dual ? next.floats("ffn_pre_exp_norm.weight", D) : norm, shortcut, U(dual)});
     }
     // The linear layers see one packed tensor. A stateful kernel sees either
     // one contiguous prompt/verification span or a single row per sequence.
@@ -671,6 +692,25 @@ struct Nano::Impl {
         auto a = w.floats("ssm_a.weight", 24), dt = w.floats("ssm_dt.bias", 24);
         map("head_l2", n * 96 * 32, {conv, alpha, beta, a, dt});
         segments(batch, layer, n, [&](LayerState& s, U pos, U row, U count) {
+            if (!checkpoint && count >= 32) {
+                // Pipeline independent eight-token solves with the previous
+                // run's scan. The transforms use 2328 of wide's 12288 floats
+                // per token, dead until the output projection.
+                constexpr U run = 128;
+                const U full = count / 8 * 8;
+                for (U first = 0; first < full + run; first += run) {
+                    const U begin = first ? first - run : 0, end = std::min(first, full);
+                    const U scans = first ? 8 : 0, solves = std::min(full - end, run) / 8;
+                    gpu.launch("delta_block", {scans + solves, 24}, 128,
+                               {rows(conv, row, full, 16896), rows(alpha, row, full, 24),
+                                rows(beta, row, full, 72), wide, s.memory, rows(gate, row, full, 1536),
+                                rows(attn, row, full, 1536), Arg(begin, end, pos + begin, scans)});
+                }
+                if (full == count) return;
+                row += full;
+                pos += full;
+                count -= full;
+            }
             map("delta_product", 24 * 64 * 32,
                 {rows(conv, row, count, 16896), rows(alpha, row, count, 24), rows(beta, row, count, 72),
                  s.memory, rows(gate, row, count, 1536), rows(attn, row, count, 1536),
@@ -714,7 +754,22 @@ struct Nano::Impl {
                 linear(w.matrix("indexer.proj", D, 4), input, index_gate, n);
             });
             auto out = rows(selected, row, n, 2048);
-            if (n > verify_rows) {
+            // Reuse the entire FFN workspace, including the idle down view.
+            // A stripe of 16 queries is the minimum for matrix scoring.
+            U stride = div_up(pos + n, 32) * 32;
+            U stripe = U(wide.bytes / sizeof(float) / stride) / 16 * 16;
+            if (n >= 64 && stripe) {
+                for (U start = 0; start < n; start += stripe) {
+                    U count = std::min(n - start, stripe);
+                    U base = pos + start;
+                    if (base + count <= 2048) continue;
+                    gpu.launch("index_tiles", {div_up(base + count, 128), div_up(count, 16)}, 128,
+                               {rows(index_q, start, count, 512), s.table, rows(index_gate, start, count, 4),
+                                wide, Arg(base, stride, count, 0)});
+                    gpu.launch(base + count > 6144 ? "shortlist_keys" : "select_keys", {count}, 256,
+                               {wide, rows(out, start, count, 2048), Arg(base, stride)});
+                }
+            } else if (n > verify_rows) {
                 gpu.launch("prefill_select_keys", {n}, 256, {index_q, s.table, index_gate, out, pos});
             } else {
                 Arg shape(pos, index_stride);
@@ -732,6 +787,8 @@ struct Nano::Impl {
                 gpu.launch("decode_scores", {div_up(std::min(pos + n, 2048u), 8), n}, 256,
                            {q, first.table, selected, decode_scores, pos});
                 gpu.launch("decode_values", {16, n}, 256, {decode_scores, first.table, selected, attn, pos});
+            } else if (n >= 16) {
+                gpu.launch("prefill_mqa_tiled", {n}, 256, {q, first.table, selected, attn, pos});
             } else {
                 const bool four_heads = n >= 8;
                 gpu.launch(four_heads ? "prefill_mqa" : "causal_mqa", {four_heads ? 4u : 16u, n}, 256,
@@ -765,15 +822,23 @@ struct Nano::Impl {
         const auto first = w.matrix("ffn_up_exps", 768, 4096, banks);
         const auto second = w.matrix("ffn_down_exps", 4096, 768, banks);
         // The paired kernels share the routing map and activation format.
-        const bool paired = n >= 512 && routed_iq(first.type) && routed_iq(second.type);
+        const U minimum = compact_experts ? compact_min_rows : 512;
+        const bool paired = n >= minimum && routed_iq(first.type) && routed_iq(second.type);
         linear(first, latent, up, n, false, paired);
         if (!paired) map("sqrelu", n * routes * 4096, {up});
         map("sqrelu", n * 4096, {wide});
         // The routed up projection has already built the map for the down projection.
-        gpu.parallel(n >= 8, [&] {
-            linear(w.matrix("ffn_down_shexp", 4096, D), wide, shared, n);
+        const auto shared_down = w.matrix("ffn_down_shexp", 4096, D);
+        if (n >= packed_min_rows) {
             linear(second, up, down, n, true, paired);
-        });
+            // Large chunks finish routed down before reusing up for packing.
+            dense(shared_down, wide, shared, n, up);
+        } else {
+            gpu.parallel(n >= 8, [&] {
+                linear(shared_down, wide, shared, n);
+                linear(second, up, down, n, true, paired);
+            });
+        }
         map("merge10", n * 768, {down, probs, merged});
         norm(merged, w.floats("ffn_routed_norm.weight", 768), merged, n, 768);
         dense(w.matrix("ffn_latent_up", 768, D), merged, update, n, up);
@@ -835,32 +900,32 @@ struct Nano::Impl {
             if (seq->pos + n / batch.size() > opt.context) throw std::logic_error("invalid target position");
         embed(target, ids, normed);
         map("hc_init", n * D, {normed, streams});
+        read(target.layer(0), "attn", "attn_norm", normed, n);
+        auto hidden = draft ? batch.front()->state->hidden : normed;
         for (U l = 0; l < layers; l++) {
             // Keep a wide prefill from spending several seconds in one Metal command buffer.
             if (n > 1024 && l && l % std::max(1u, 32768 / n) == 0) gpu.finish();
             const auto w = target.layer(l);
-            bool routed = routed_layer(l);
-            read(w, "attn", "attn_norm", normed, n);
-            if (routed) read(w, "moe", "ffn_pre_exp_norm", shortcut, n);
             if (mqa(l))
                 attention(w, batch, l, n, batch.front()->pos);
             else
                 gdp(w, batch, l, n, verify);
-            write(w, "attn", n);
-            if (mixer_only(l)) continue;
-            read(w, "ffn", "ffn_norm", normed, n);
-            if (routed)
-                moe(w, n, n <= max_drafts + 1 && (!mqa(l) || batch.size() == 1));
-            else {
-                dense(w.matrix("ffn_up", D, 12288), normed, wide, n, up);
-                map("sqrelu", n * 12288, {wide});
-                dense(w.matrix("ffn_down", 12288, D), wide, update, n, up);
+            if (!mixer_only(l)) {
+                transition(w, "attn", w, "ffn", "ffn_norm", normed, n);
+                if (routed_layer(l))
+                    moe(w, n, n <= max_drafts + 1 && (!mqa(l) || batch.size() == 1));
+                else {
+                    dense(w.matrix("ffn_up", D, 12288), normed, wide, n, up);
+                    map("sqrelu", n * 12288, {wide});
+                    dense(w.matrix("ffn_down", 12288, D), wide, update, n, up);
+                }
             }
-            write(w, "ffn", n);
+            const char* last = mixer_only(l) ? "attn" : "ffn";
+            if (l + 1 < layers)
+                transition(w, last, target.layer(l + 1), "attn", "attn_norm", normed, n, routed_layer(l + 1));
+            else
+                transition(w, last, target, "head", "output_norm", hidden, n);
         }
-        // Only the draft needs hidden states after the output projection.
-        auto hidden = draft ? batch.front()->state->hidden : normed;
-        read(target, "head", "output_norm", hidden, n);
         if (outputs) project(target, rows(hidden, n - outputs, outputs), outputs, batch, seeds, winners);
         gpu.finish();
     }
