@@ -18,6 +18,13 @@ from model_test import server
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def batch_size(value):
+    batch = int(value)
+    if not 1 <= batch <= 49152:
+        raise argparse.ArgumentTypeError("batch size must be 1..49152")
+    return batch
+
+
 def normalize(output, group):
     # Preserve the original baseline's prompt lengths and call IDs by
     # excluding reasoning before numbering the items that will be replayed.
@@ -85,14 +92,18 @@ class Replay:
         return {"wall_s": sum(g["wall_s"] for g in self.groups), "groups": self.groups, "trace": self.trace}
 
 
+def warmup(port, log):
+    print("Warming the model and sparse attention kernels…", flush=True)
+    warm = turn(user("Ignore this padding:" + " blue" * 2050 + "\nWhat is 6 times 7? Answer briefly."))
+    _, replies = stage(port, log, [warm])
+    if replies[0]["status"] != "completed":
+        raise ValueError("Warm-up failed")
+
+
 def trial(args, reference, log):
     cases = {}
-    with server(args, bool(args.mtp), log, cache=not args.quick) as port:
-        print("Warming the model and sparse attention kernels…", flush=True)
-        warm = turn(user("Ignore this padding:" + " blue" * 2050 + "\nWhat is 6 times 7? Answer briefly."))
-        _, replies = stage(port, log, [warm])
-        if replies[0]["status"] != "completed":
-            raise ValueError("Warm-up failed")
+    with server(args, bool(args.mtp), log, cache=not args.quick, batch=args.batch) as port:
+        warmup(port, log)
         if args.quick:
             for name, size, bodies in bench_quick.scenarios():
                 run = Replay(port, log, name, reference[name] if reference else None, size)
@@ -144,6 +155,17 @@ def score(results, reference, weights):
                               for name, w in weights.items()))
 
 
+def default_reference(suite, batch):
+    # Prefill grouping affects greedy output lengths. Keep each session
+    # score tied to its own checked trace, including the original 32 run.
+    if suite == "sessions":
+        if batch is None:
+            batch = 2048
+        if batch in (128, 2048):
+            return ROOT / "benchmarks" / f"sessions-{batch}.json"
+    return ROOT / "benchmarks" / f"{suite}.json"
+
+
 def report(args):
     suite = "quick" if args.quick else "sessions"
     weights = {} if args.quick else {fn.__name__: w for fn, w in SESSIONS}
@@ -151,7 +173,7 @@ def report(args):
     profile = {"suite": suite, "model": model.name, "model_bytes": model.stat().st_size, "weights": weights}
     reference = None
     if not args.record:
-        path = args.baseline or ROOT / "benchmarks" / f"{suite}.json"
+        path = args.baseline or default_reference(suite, args.batch)
         baseline = json.loads(path.read_text())
         if baseline["profile"] != profile:
             raise ValueError(f"Incompatible profile in {path}")
@@ -207,6 +229,7 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--mtp")
+    parser.add_argument("--batch", type=batch_size, help="Override the server's maximum prefill chunk size.")
     parser.add_argument("--repeat", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", type=Path, help="Use a previous summary.json for comparison.")

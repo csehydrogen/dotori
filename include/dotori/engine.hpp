@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <optional>
 #include <stdexcept>
@@ -64,6 +65,8 @@ struct Sink {
     std::function<bool(ToolMarker)> marker = {};
     // One completed leading THINK block, separate from visible output.
     std::function<bool(std::string_view)> reasoning = {};
+    // Optional deadline for an empty text callback while the worker is silent.
+    std::function<std::chrono::steady_clock::time_point()> next_poll = {};
 
     Sink() = default;
     template <class F>

@@ -15,8 +15,16 @@ def fingerprint(value):
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def signature(replies):
+    # Keep completed reasoning, visible output, stop status and token counts.
+    return fingerprint([(r["status"], r["usage"],
+                         [{k: v for k, v in item.items() if k != "id"} for item in r["output"]])
+                        for r in replies])
+
+
 def read_stream(stream, start, visible):
     text_at = tool_at = None
+    previous_text = max_gap = None
     done = []
     deltas = {}
     terminal = None
@@ -36,6 +44,9 @@ def read_stream(stream, start, visible):
             if text_at is None:
                 text_at = elapsed
                 visible.set()
+            if previous_text is not None:
+                max_gap = max(max_gap or 0, elapsed - previous_text)
+            previous_text = elapsed
         elif kind == "response.output_item.done":
             item = event["item"]
             if event["output_index"] != len(done):
@@ -55,7 +66,7 @@ def read_stream(stream, start, visible):
         raise ValueError("Missing terminal event or inconsistent output items")
     if deltas:
         raise ValueError("Unexpected text deltas outside completed output parts")
-    return terminal, text_at, tool_at
+    return terminal, text_at, tool_at, max_gap
 
 
 def send(port, payload, ready, visible, wait):
@@ -69,8 +80,8 @@ def send(port, payload, ready, visible, wait):
             with conn.getresponse() as stream:
                 if stream.status != 200 or stream.getheader("Content-Type") != "text/event-stream":
                     raise RuntimeError(f"HTTP {stream.status}: {stream.read(512)!r}")
-                result, text_at, tool_at = read_stream(stream, start, visible)
-            return start, perf_counter(), result, text_at, tool_at
+                result = read_stream(stream, start, visible)
+            return start, perf_counter(), *result
         finally:
             # Also unblock a staggered peer if this request fails.
             visible.set()
@@ -111,14 +122,14 @@ def stage(port, log, requests, stagger=False):
     # The log is in completion order, which need not match submission order.
     rows = engine_rows(log, offset)
     records, outputs = [], []
-    for begin, end, response, text_at, tool_at in replies:
+    for begin, end, response, text_at, tool_at, max_gap in replies:
         usage = response["usage"]
         prompt, generated = usage["input_tokens"], usage["output_tokens"]
         cached = usage["input_tokens_details"]["cached_tokens"]
         if not (0 <= cached < prompt and generated > 0 and usage["total_tokens"] == prompt + generated):
             raise ValueError(f"Invalid usage: {usage}")
         records.append({"start_s": begin - start, "elapsed_s": end - begin,
-                        "first_text_s": text_at, "first_tool_s": tool_at,
+                        "first_text_s": text_at, "first_tool_s": tool_at, "max_text_gap_s": max_gap,
                         "prompt": prompt, "cached": cached, "generated": generated,
                         "reasoning": usage["output_tokens_details"]["reasoning_tokens"]})
         outputs.append(response)

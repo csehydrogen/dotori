@@ -67,6 +67,7 @@ class GPU {
     void finish();
     std::string name() const;
     size_t allocated_bytes() const;
+    size_t recommended_working_set() const;
     static size_t allocation_size(size_t bytes);
     size_t buffer_bytes() const;
 };

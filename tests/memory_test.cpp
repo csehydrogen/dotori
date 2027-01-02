@@ -1,3 +1,4 @@
+#include "../src/kv_pool.hpp"
 #include "dotori/memory.hpp"
 #include <iostream>
 #include <random>
@@ -12,6 +13,19 @@ using Claims = std::array<KvClaim, 3>;
 
 void check(bool ok, const char* why) {
     if (!ok) throw std::runtime_error(why);
+}
+
+void prefill_segments() {
+    // A 32,000-token MTP prompt checkpoints at 31,968. Its six snapshot
+    // pages and the copied tail cross the 128-page segment boundary.
+    check(KvPool::prefill_resident(125, 31968, 6, 256) == 144, "missed MTP checkpoint segment");
+    check(KvPool::prefill_resident(125, 0, 6, 256) == 128, "charged checkpoint with caching disabled");
+    check(KvPool::prefill_resident(125, 31968, 6, 130) == 130, "ignored short final segment");
+    check(KvPool::prefill_resident(125, 31968, 6, 8) == 8, "exceeded a constrained pool");
+    // Ten live pages and six snapshot pages fit exactly until a partial
+    // checkpoint forces the live request to copy its last page.
+    check(KvPool::prefill_resident(10, 2304, 6, 256) == 16, "copied a complete checkpoint page");
+    check(KvPool::prefill_resident(10, 2336, 6, 256) == 32, "missed the private checkpoint tail");
 }
 
 void memory_claims() {
@@ -112,6 +126,7 @@ void compare_orders() {
 } // namespace
 
 int main() try {
+    prefill_segments();
     memory_claims();
     shared_pages();
     ranking();

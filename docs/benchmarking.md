@@ -10,7 +10,187 @@ make bench BENCH_ARGS="--repeat 3"
 
 Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Both suites start with the main model alone, even with an adjacent draft. Adding `MTP=/path/to/draft.gguf` repeats the suite with speculative decoding.
 
-The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
+The historical measurements below use the original 32-token reference unless specified. The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
+
+## Prefill chunk size
+
+Dotori defaults to 2,048 prompt tokens per step. Use `--batch` to change the limit up to 49,152, subject to [available memory](../README.md#memory-budget). The number of decode slots is independent of this limit.
+
+The 2,048-token default reached 99.6% of the fastest measured long-prompt throughput. An 8,192-token arrival paused another stream for up to 1.70 seconds, compared with 6.54 seconds at the fastest size. Use `--batch 128` to favor shorter pauses.
+
+### Dense projection tile order
+
+The [dense kernel](../kernels/linear.metal) still multiplies 32×32 tiles. For chunks wider than 1,024 rows it groups the input into bands of 32 token tiles. Within each band, neighboring threadgroups process successive token tiles for the same output block. This limits the active input region to 12 MiB for a 3,072-column FP32 projection, even when its full input spans hundreds of MiB.
+
+The last band can be shorter. Only live tiles participate in the permutation. The [GPU tests](../tests/linear.cpp) compare every output bit with the original order on slices of up to 1,024 rows. They include partial rows and columns, padded grids and a 49,152-row projection.
+
+To repeat the [sweep](../tests/bench_prefill.py), start with the sizes that fit the selected model and device.
+
+```sh
+python3 tests/bench_prefill.py build/dotori "$MODEL" --batches 128 8192 256 512 1024 2048 4096 16384 24576 32768 44448
+```
+
+We ran one trial per size on a 64 GB M5 Max with IQ3_S, greedy decoding, three slots and MTP disabled. Each trial used a fresh server and excluded an unrelated warm-up. We measured engine seconds to the first generated token. The long prompt contained 44,450 uncached tokens. Dotori saved a checkpoint at 44,448 and processed the last two tokens separately.
+
+| Chunk limit | 4,096 tokens | 44,450 tokens | Long prompt tok/s | Throughput change at same size | Longest text gap |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 3.47 s | 48.59 s | 915 | +0.9% | 128 ms |
+| 256 | 3.28 s | 44.00 s | 1,010 | −0.2% | 229 ms |
+| 512 | 3.23 s | 41.34 s | 1,075 | −0.5% | 441 ms |
+| 1,024 | 3.22 s | 40.23 s | 1,105 | +0.3% | 871 ms |
+| 2,048 | 3.17 s | 38.60 s | 1,151 | +5.9% | 1,698 ms |
+| 4,096 | 3.19 s | 38.56 s | 1,153 | +10.2% | 3,369 ms |
+| **8,192** | **3.18 s** | **38.46 s** | **1,156** | **+15.5%** | **6,537 ms** |
+| 16,384 | 3.19 s | 38.78 s | 1,146 | — | 6,516 ms |
+| 24,576 | 3.23 s | 39.28 s | 1,132 | — | 6,516 ms |
+| 32,768 | 3.19 s | 39.34 s | 1,130 | — | 6,540 ms |
+| 44,448 | 3.20 s | 39.93 s | 1,113 | — | 6,510 ms |
+
+The percentage column compares long-prompt throughput against the [previous sweep](#fused-index-scoring-and-selection), which stopped at 8,192. The four smallest limits kept the original order. Their timings changed by less than 1%. All seven overlapping sizes reproduced their earlier request and output traces.
+
+The fastest observed prefill saved 10.13 seconds over the previous 128-token limit. Limits from 2,048 through 8,192 finished within 0.15 seconds of each other. A single trial cannot reliably separate them.
+
+The last column measures pauses in another stream during an 8,192-token arrival. For larger chunk limits this test cannot measure the delay of a full chunk. Every size recovered both failure names in order and reused 44,448 then 51,424 tokens. The second reply used 26 or 39 tokens depending on size, so the table compares only the identical cold prompt.
+
+#### Isolating tile order
+
+We repeated the first long turn immediately after warm-up, using the same binary and activation layout for both orders. Only the Metal kernels changed. Each pair had identical memory accounting and matched the same 28-token response trace.
+
+| Chunk limit | Original order | Reordered | Throughput gain |
+| ---: | ---: | ---: | ---: |
+| 8,192 | 44.01 s | 38.38 s | +14.7% |
+| 32,768 | 45.48 s | 39.05 s | +16.5% |
+
+At the previous 128-token limit, `make bench` matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The score was 99.61 against 100. The full long session took 58.30 seconds.
+
+#### Memory limits
+
+The largest useful chunk for this replay was 44,448 tokens. At that limit, fixed buffers used 50.12 GiB and left room for 255,744 raw KV positions. Moving from 128 to 2,048 reduced capacity from 920,576 to 891,648 positions. With three draft tokens, moving from 2,048 to 8,192 reduced capacity from 629,760 to 534,784 positions.
+
+We separately tested the largest multiple of 32 admitted at startup with and without MTP. Each test warmed a fresh server, disabled caching and retrieved a secret word from a single full chunk. Both returned the expected word. Prompt lengths differed, so the times below do not compare MTP performance.
+
+| Model | Full chunk | Prefill | Fixed buffers | Raw KV positions |
+| --- | ---: | ---: | ---: | ---: |
+| Main only | 45,440 | 41.02 s | 50.40 GiB | 240,896 |
+| Three draft tokens | 29,664 | 25.86 s | 50.64 GiB | 203,008 |
+
+During testing, a 47,168-token chunk exhausted Metal memory before decode. A 46,080-token run stalled during decode. The [startup check](../README.md#memory-budget) now reserves 512 MiB within Metal's recommended working set for command submission. This margin is empirical and covers one chunk. Cached sessions and simultaneous requests need additional space.
+
+### Fused index scoring and selection
+
+This earlier comparison used the original dense tile order and separate activation buffers. Each limit started a fresh server and warmed it with an unrelated prompt.
+
+```sh
+python3 tests/bench_prefill.py build/dotori "$MODEL" --batches 128 8192 256 512 1024 2048 4096
+```
+
+The sweep accepts multiples of 32 to preserve the same prompt checkpoints. Use `--repeat 2` to rotate the starting size and check that each size reproduces its own traces. Use `--no-interruption` to skip the concurrent stream.
+
+The [prefill kernel](../kernels/nano.metal) computes FP32 scores for up to 5,120 visible keys per query. It keeps 2,048 winners, adds up to 3,072 new scores and repeats until it reaches the query position. Each merge uses the same radix cutoff and tie rules as decode. Only the final key positions leave the threadgroup.
+
+The old score matrix grew with both context length and chunk size. At 8,192 rows and 262,144 keys, a single FP32 matrix would take 8 GiB. Fusion removes that allocation. The remaining score reservation covers decode and verification, including buffer growth. Other activations still grow with the chunk limit.
+
+We ran one trial per size on a 64 GB Apple M5 Max with IQ3_S, greedy decoding, three slots and MTP disabled. The first three timing columns show engine seconds to the first generated token from a cold prompt. The last two columns measure the effect of an 8,192-token arrival on a separate 384-token counting stream.
+
+| Limit | 512 tokens | 4,096 tokens | 44,450 tokens | Long prompt tok/s | Counter with arrival | Longest text gap |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 0.411 | 3.50 | 49.01 | 907 | 11.20 s | 129 ms |
+| 256 | 0.384 | 3.26 | 43.92 | 1,012 | 10.82 s | 232 ms |
+| 512 | 0.378 | 3.22 | 41.13 | 1,081 | 10.75 s | 438 ms |
+| **1,024** | **0.373** | **3.20** | **40.35** | **1,102** | **10.82 s** | **865 ms** |
+| 2,048 | 0.379 | 3.31 | 40.89 | 1,087 | 10.98 s | 1,769 ms |
+| 4,096 | 0.384 | 3.51 | 42.49 | 1,046 | 11.33 s | 3,673 ms |
+| 8,192 | 0.373 | 3.49 | 44.44 | 1,000 | 11.80 s | 7,602 ms |
+
+At 1,024, cold prefill took 8.66 seconds less than at 128, increasing throughput by 21.5%. The 512 and 2,048 timings were within 2% of the fastest run. A single trial cannot reliably rank those three. The counter alone took 3.77–3.80 seconds. The 128-token limit kept pauses short when a second request arrived.
+
+All seven sizes returned the expected failure names and reused 44,448 then 51,424 tokens. Only the second turn's trace varied. Limits of 512, 1,024 and 4,096 produced 26 tokens there, compared with 39 elsewhere. The comparison uses the identical cold turn.
+
+#### Isolating the effect of fusion
+
+For a control, we raised only the previous engine's batch cap and replayed the same workloads with its two-pass selector. At 512 and 1,024, each control matched the corresponding fused outputs, reasoning token counts and requests. Both controls reproduced the shorter second turn. The 128 and 256 runs also matched their earlier traces.
+
+| Limit | Two-pass cold prefill | Fused cold prefill | Two-pass scratch | Fused scratch |
+| ---: | ---: | ---: | ---: | ---: |
+| 512 | 42.17 s | 41.13 s | 2,957 MiB | 6.94 MiB |
+| 1,024 | 41.12 s | 40.35 s | 4,990 MiB | 6.84 MiB |
+
+At 1,024, fusion saved about 1.9% of the cold prefill time at the same chunk size. The larger gain came from increasing the chunk size. Scratch here is the maximum reservation during resizing. The 44,450-token prompt used only part of it.
+
+The [kernel tests](../tests/core.cpp) compare all 2,048 key positions in order against the two-pass path and a CPU reference. They cover negative cutoffs, ties, adjacent FP32 scores, page boundaries and a 1,048,576-position scan with repeated read-only pages.
+
+At 128, a separate `make bench` replay matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The session score was 99.76 against 100. The full long session took 58.09 seconds.
+
+#### Capacity with fused selection
+
+The [56 GiB budget](../README.md#memory-budget) includes the weights, fixed buffers, host allowance, scratch reservation and shared KV pool. The last column comes from separate startup measurements with the MXFP4 draft and three proposals.
+
+| Limit | Main only, weights and fixed buffers | Main only, index scratch | Main only, KV positions | With MTP, KV positions |
+| ---: | ---: | ---: | ---: | ---: |
+| 128 | 37.46 GiB | 7.03 MiB | 918,784 | 658,176 |
+| 256 | 37.53 GiB | 7.00 MiB | 915,200 | 655,104 |
+| 512 | 37.67 GiB | 6.94 MiB | 908,288 | 648,704 |
+| 1,024 | 37.94 GiB | 6.84 MiB | 893,952 | 635,904 |
+| 2,048 | 38.49 GiB | 6.63 MiB | 865,280 | 610,560 |
+| 4,096 | 39.58 GiB | 6.19 MiB | 808,192 | 559,872 |
+| 8,192 | 41.76 GiB | 5.31 MiB | 693,760 | 458,240 |
+
+As larger chunks increase fixed allocations, the pool holds fewer keys. This also reduces the maximum score reservation for decode.
+
+### Before fusion
+
+The original [chunk comparison](../tests/bench_prefill.py) used the two-pass indexer and a maximum chunk size of 256.
+
+```sh
+python3 tests/bench_prefill.py build/dotori "$MODEL" --repeat 2
+```
+
+We ran two trials per size on a 64 GB M5 Max with IQ3_S, greedy decoding, three slots and no MTP. An unrelated prompt warmed each fresh server. Every timed cold prompt reported zero cache hits. The 512-token and 4,096-token prompts use the quick grid's writing task. The 44,450-token prompt starts the three-turn CI log session from `make bench`.
+
+Each cell reports **mean engine time to first token** in seconds and **prefill tokens/s** across both runs. The first generated token can be a reasoning token. Time to visible text also includes time spent reasoning.
+
+| Chunk limit | 512 tokens | 4,096 tokens | 44,450 tokens |
+| ---: | ---: | ---: | ---: |
+| 32 | 0.582 / 879 | 5.13 / 798 | 78.41 / 567 |
+| 64 | 0.471 / 1,086 | 3.96 / 1,033 | 58.77 / 756 |
+| **128** | **0.414 / 1,236** | **3.48 / 1,178** | **49.02 / 907** |
+| 256 | 0.383 / 1,337 | 3.27 / 1,254 | 44.32 / 1,003 |
+
+All four sizes identified both failed tests in order. The two follow-ups reused 44,448 and 51,424 tokens respectively. Moving from 32 to 128 reduced the full session time from 92.89 to 58.80 seconds. Both 64-token runs used one additional reasoning token on the final turn, so the table compares cold prefill alone.
+
+### Streaming and memory tradeoffs
+
+We timed a 384-token counting response alone and again with a second request. We sent the 8,192-token prompt after the first visible text from the counter. The counter had to produce the same answer, reasoning and usage both times. The new request had to recover the secret word and share at least one decode step with the counter.
+
+The first trial used separate servers for cold prefill and the streaming test. The second ran both tests on one server per size. Times are means and gaps are maxima across both trials.
+
+| Chunk limit | Counter alone | With arrival | Longest text gap with arrival | Index scratch budget | KV positions | KV positions with MTP |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 3.76 s | 14.26 s | 71 ms | 222 MiB | 910,592 | 654,080 |
+| 64 | 3.76 s | 12.11 s | 85 ms | 439 MiB | 898,560 | 646,400 |
+| **128** | **3.76 s** | **11.22 s** | **133 ms** | **855 MiB** | **875,520** | **631,040** |
+| 256 | 3.78 s | 10.83 s | 234 ms | 1,626 MiB | 832,512 | 602,368 |
+
+Each decode round can wait for a whole prefill chunk. The longest gap between visible text deltas was 10–11 ms when counting alone. At 128, the long cold prompt finished prefill 37.5% sooner than at 32. Doubling again to 256 saved another 4.7 seconds but nearly doubled the longest gap between text deltas. That tradeoff favors 128 for a mix of interactive requests and long prefills.
+
+Scratch is the maximum reservation for two index score buffers during resizing. Actual allocations grow with live context. Fixed memory rose from 37.41 to 37.46 GiB at 128. The last column uses separate startup measurements with the MXFP4 draft and three proposals. All configurations keep the [56 GiB budget](../README.md#memory-budget).
+
+### Session references
+
+The [2,048-token reference](../benchmarks/sessions-2048.json) comes from `make bench BENCH_ARGS="--batch 2048 --record --repeat 3"`. All 17 requests matched across three target-only trials. The conversation and long-session traces also matched the 128-token reference. Coding, subagent and background responses passed their content checks with different output lengths.
+
+| Matched workload | 128 tokens | 2,048 tokens | Time saved |
+| --- | ---: | ---: | ---: |
+| Cold prefill, 44,450 tokens | 48.70 s | 38.70 s | 20.5% |
+| All three long-session turns | 58.38 s | 46.71 s | 20.0% |
+
+Each time is the median across three trials. Both sizes reused 44,448 and 51,424 tokens on the follow-ups. A separate `make bench` replay at the new default matched all 17 requests and scored 99.29. Cold prefill took 38.61 seconds and the full long session took 46.57 seconds.
+
+Larger chunks can group more assignments to the same expert, changing which projections use tiled arithmetic. Small rounding differences can change subsequent greedy choices. The 128-token run matched the original quick, conversation and long-session traces. It also changed the output lengths for coding, subagents and background work.
+
+The [128-token reference](../benchmarks/sessions-128.json) uses three target-only trials at the previous default. All 51 requests matched across trials. Median cold prefill took 48.70 seconds. The full long session took 58.38 seconds. A separate replay with three MTP proposals matched all 17 requests and scored 106.60.
+
+The session score starts at 100 for each reference. Compare scores only within the same reference. For the [original 32-token reference](../benchmarks/sessions.json), run `make bench BENCH_ARGS="--batch 32"`. Use `--batch 128` for the previous reference and `--record` for chunk sizes with different traces.
 
 ## Quick measurements
 
@@ -438,7 +618,7 @@ Each invocation saves a timestamped directory under `build/bench/`. It contains 
 
 ## Comparing a change
 
-The default references are [quick.json](../benchmarks/quick.json) and [sessions.json](../benchmarks/sessions.json). The benchmark writes new results under `build/` and leaves the references intact.
+The default references are [quick.json](../benchmarks/quick.json) and [sessions-2048.json](../benchmarks/sessions-2048.json). See [session references](#session-references) for the 32-token and 128-token comparisons. The benchmark writes new results under `build/` and leaves the references intact.
 
 ```sh
 # Measure a fresh reference, for example before changing a kernel.

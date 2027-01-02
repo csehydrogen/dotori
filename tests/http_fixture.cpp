@@ -12,9 +12,11 @@ dotori::Stats generate(const dotori::Request& request, const dotori::Sink& sink)
     if (prompt == "too-long") throw dotori::ContextWindowExceeded("Prompt exceeds the context.");
     if (prompt == "fail") throw std::runtime_error("Private engine details");
     if (prompt == "silent") {
-        // Model prefill polls the sink without emitting text.
-        for (int i = 0; i < 35; ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        // A silent worker produces no output. Only the stream's own deadlines
+        // wake its caller, even after the first progress event.
+        if (!sink.next_poll) throw std::runtime_error("Missing stream deadline");
+        for (int i = 0; i < 5; ++i) {
+            std::this_thread::sleep_until(sink.next_poll());
             if (!sink("")) {
                 std::cout << "cancelled" << std::endl;
                 return {i, 0, false};

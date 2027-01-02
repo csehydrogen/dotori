@@ -251,6 +251,39 @@ static void check(GPU& gpu, Format f) {
     std::cout << "GGUF type " << f.type << " OK, max normalized absolute error " << peak << "\n";
 }
 
+// Slices of at most 1024 tokens use the original dense tile order. Align each
+// split to a tile so both launches take the same arithmetic path at the edges.
+static void check_dense_bands(GPU& gpu, Format f, U k, U channels, U tokens, U padding = 0) {
+    constexpr U band = 1024, guard = 32, poison = 0x7fc00001u;
+    const U input = k * sizeof(float), output = channels * sizeof(float);
+    auto w = gpu.allocate(k * channels / f.span * f.bytes), x = gpu.allocate(tokens * input);
+    auto ref = gpu.allocate(tokens * output);
+    auto storage = gpu.allocate(ref.bytes + 2 * guard * sizeof(U));
+    auto y = storage.slice(guard * sizeof(U), ref.bytes);
+    make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, k * channels);
+    auto* a = static_cast<float*>(gpu.host(x));
+    auto* b = static_cast<U*>(gpu.host(storage));
+    for (U i = 0; i < tokens * k; ++i)
+        a[i] = (int(randbyte(i + 713)) - 128) / 127.f;
+    std::fill_n(b, tokens * channels + 2 * guard, poison);
+    auto project = [&](Buffer dest, U start, U n, U extra = 0) {
+        gpu.launch("dotori_gemm", {(channels + 31) / 32 + extra, (n + 31) / 32 + extra}, 128,
+                   {w, x.slice(start * input, n * input), dest.slice(start * output, n * output),
+                    Arg(k, channels, n, f.type), x, Arg(0, 0)});
+    };
+    for (U t = 0; t < tokens; t += band)
+        project(ref, t, std::min(band, tokens - t));
+    // A padded dispatch must still transpose only the live tiles.
+    project(y, 0, tokens, padding);
+    gpu.finish();
+    for (U i = 0; i < guard; ++i)
+        if (b[i] != poison || b[guard + tokens * channels + i] != poison)
+            throw std::runtime_error("dense projection exceeded output");
+    if (std::memcmp(gpu.host(ref), gpu.host(y), ref.bytes))
+        throw std::runtime_error("dense projection differs from slices for type " + std::to_string(f.type) +
+                                 " at " + std::to_string(tokens) + " tokens");
+}
+
 // Compare each single-token specialization with the original GEMV, including
 // partially occupied threadgroups and dimensions used by the latent projections.
 static void check_single(GPU& gpu, Format f) {
@@ -467,7 +500,7 @@ static void check_expert_shape(GPU& gpu, Format f, bool down) {
 // Exercise all 512 expert indices, a partial K tile, a four-row projection,
 // both sides of the 16-vector tile boundary, and an overprovisioned grid.
 static void check_routing(GPU& gpu) {
-    constexpr U k = 24, r = 4, n = 512, top = 10, limit = 64;
+    constexpr U k = 24, r = 4, n = 512, top = 10, limit = 49152;
     constexpr U words = 1 + 18 * (n + (limit * top + 15) / 16);
     auto w = gpu.allocate(n * r * k * 4), x = gpu.allocate(limit * k * 4),
          y = gpu.allocate(limit * top * r * 4);
@@ -483,7 +516,7 @@ static void check_routing(GPU& gpu) {
         inputs[i] = (int(randbyte(i + 713)) - 128) / 256.f;
     for (U i = 0; i < limit * top; i++)
         routes_in[i] = (i + 511) % n;
-    for (U tokens : {1u, 2u, 32u, 64u}) {
+    for (U tokens : {1u, 2u, 32u, 64u, 128u, 256u, 512u, 832u, 8192u, limit}) {
         const U cap = std::min(tokens * top, n + (tokens * top + 15) / 16);
         const Arg p(k, r, tokens, 0u), e(top, 0u);
         std::fill(scratch, scratch + words + 1, 0xfeedfaceu);
@@ -491,7 +524,9 @@ static void check_routing(GPU& gpu) {
         gpu.launch("dotori_group_routes", {1}, 128, {w, x, y, p, ids, e, map});
         gpu.launch("dotori_gemm_routed", {1, cap}, 128, {w, x, y, p, ids, e, map});
         gpu.finish();
-        if (scratch[0] != std::min(tokens * top, n) || scratch[1 + 18 * cap] != 0xfeedfaceu)
+        // Round-robin assignments fill a tile per expert every 16 rounds.
+        const U tiles = n * (tokens * top / (16 * n)) + std::min(tokens * top % (16 * n), n);
+        if (scratch[0] != tiles || scratch[1 + 18 * cap] != 0xfeedfaceu)
             throw std::runtime_error("routing map exceeded its capacity or lost a tile");
         for (U i = 0; i < tokens * top; i++)
             for (U j = 0; j < r; j++) {
@@ -511,6 +546,15 @@ int main(int argc, char** argv) try {
     std::cout << gpu.name() << "\n";
     for (auto f : formats) {
         check(gpu, f);
+        if (f.type == 21) {
+            check_dense_bands(gpu, f, 256, 1057, 1025, 1); // 34 output tiles and a single-token tail.
+            check_dense_bands(gpu, f, 256, 65, 2115);      // Three token tiles in the last band.
+        }
+        if (f.type == 30) {
+            check_dense_bands(gpu, f, 64, 67, 1087);
+            check_dense_bands(gpu, f, 32, 65, 49152);
+        }
+        if (f.type == 8) check_dense_bands(gpu, f, 96, 96, 8192);
         check_single(gpu, f);
         check_verify(gpu, f, 3072, 24);
         // Use a narrower fixture for large outputs, including the Q4_K vocabulary grid.

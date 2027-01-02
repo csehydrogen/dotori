@@ -720,9 +720,19 @@ kernel void dotori_gemm(device const uchar *w [[buffer(0)]], device const float 
                         device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
                         uint3 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     alignas(16) threadgroup float arena[2048];
+    if (g.x * 32 >= p.y || g.y * 32 >= p.z) return;
+    if (!e.x && p.z > 1024) {
+        // Visit token tiles first within each 1024-token band. Successive
+        // output tiles can then reuse the same band of input activations.
+        // Transpose only the live grid, including a shorter final band.
+        const uint band = g.y / 32 * 32;
+        const uint height = min(32u, (p.z + 31) / 32 - band);
+        const uint tile = (g.y - band) * ((p.y + 31) / 32) + g.x;
+        g.x = tile / height;
+        g.y = band + tile % height;
+    }
     const uint row = g.x * 32;
     const uint first = g.y * 32;
-    if (row >= p.y || first >= p.z) return;
     const uint n = min(32u, p.z - first);
     if (e.x) {
         for (uint i = 0; i < n; i++) {

@@ -36,7 +36,9 @@ constexpr U max_slots = 3;
 constexpr U max_drafts = 3;
 constexpr auto draft_filename = "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
 constexpr U checkpoint_interval = 16384;
+constexpr U checkpoint_step = 32;
 constexpr size_t memory_budget = 56ull << 30;
+constexpr size_t host_reserve = 1ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
@@ -294,8 +296,8 @@ struct Nano::Impl {
 
     explicit Impl(const Options& o)
         : opt(o), file(o.model), tokenizer(file), gpu(shaders(o.kernels)), target{file, {}, {}} {
-        if (!opt.batch || opt.batch > 256 || opt.context < 2 || opt.context > max_context_tokens)
-            throw std::invalid_argument("context must be 2..1048576 and batch 1..256");
+        if (!opt.batch || opt.batch > 49152 || opt.context < 2 || opt.context > max_context_tokens)
+            throw std::invalid_argument("context must be 2..1048576 and batch 1..49152");
         if (!o.slots || o.slots > max_slots) throw std::invalid_argument("slots must be 1..3");
         if (o.mtp_tokens > max_drafts || (!o.mtp_tokens && !o.mtp.empty()))
             throw std::invalid_argument("invalid MTP depth or conflicting draft options");
@@ -354,7 +356,7 @@ struct Nano::Impl {
             }
         }
         for (auto& state : std::span(states).first(opt.slots)) {
-            state.hidden = floats(b * D);
+            if (draft) state.hidden = floats(b * D);
             if (draft && auxiliary->matrix("output", D, vocab).type == 8)
                 state.draft_ranks = floats(verify_rows * vocab);
             U page_layer = 0;
@@ -377,29 +379,42 @@ struct Nano::Impl {
         normed = floats(b * D);
         shortcut = floats(b * D);
         update = floats(b * D);
-        q = floats(b * 4096);
-        k = floats(b * 9216);
-        v = floats(b * 4608);
-        gate = floats(b * 1536);
-        alpha = floats(b * 24);
-        beta = floats(b * 72);
-        conv = floats(b * 16896);
-        attn = floats(b * 4096);
-        draft_hidden = floats(b * D);
+        // The mixer finishes before the routed up projection starts. Give
+        // concurrent mixer outputs disjoint views of the same workspace.
+        up = floats(size_t(b) * routes * 4096);
+        auto take = [b](Buffer& space, U width) {
+            const size_t bytes = sizeof(float) * b * width;
+            auto view = space.slice(0, bytes);
+            space = space.slice(bytes, space.bytes - bytes);
+            return view;
+        };
+        auto mixer = up;
+        q = take(mixer, 4096);
+        k = take(mixer, 9216);
+        v = take(mixer, 4608);
+        gate = take(mixer, 1536);
+        alpha = take(mixer, 24);
+        beta = take(mixer, 72);
+        conv = take(mixer, 16896);
+        attn = take(mixer, 4096);
+        // Attention and recurrent layers are mutually exclusive.
+        auto index = conv;
+        index_q = take(index, 512);
+        index_gate = take(index, 4);
+        index_norm = take(index, D);
+        selected = take(index, 2048);
+        if (draft) draft_hidden = floats(b * D);
         shared = floats(b * D);
         wide = floats(b * 12288);
+        // Only dense FFNs use all 12288 columns. The shared expert uses
+        // 4096, leaving a disjoint tail for the parallel routed projection.
+        down = wide.slice(4ull * b * 4096, 4ull * b * routes * 768);
         latent = floats(b * 768);
         router = floats(b * banks);
         id = floats(b * routes);
         probs = floats(b * routes);
-        up = floats(b * routes * 4096);
-        down = floats(b * routes * 768);
         merged = floats(b * 768);
         grouped = floats(1 + 18 * tile_cap(b));
-        index_q = floats(b * 512);
-        index_gate = floats(b * 4);
-        index_norm = floats(b * D);
-        selected = floats(b * 2048);
         decode_scores = floats(verify_rows * 16 * 2048);
         logits = floats(vocab * outputs);
         blocks = floats(1024 * outputs);
@@ -414,20 +429,28 @@ struct Nano::Impl {
         changed.notify_one();
         worker.join();
     }
-    Buffer floats(size_t n) { return gpu.allocate(n * sizeof(float)); }
+    Buffer floats(size_t n) {
+        const size_t bytes = n * sizeof(float);
+        if (gpu.buffer_bytes() + GPU::allocation_size(bytes) + host_reserve > memory_budget)
+            throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
+        return gpu.allocate(bytes);
+    }
+    static U snapshot_pages(U key_size, size_t page_bytes) {
+        constexpr size_t recurrent_bytes = 32ull * (state_size + conv_size) * sizeof(float);
+        return U((recurrent_bytes + key_size * sizeof(int) + page_bytes - 1) / page_bytes);
+    }
     void configure_memory() {
         // The model, tables, chunk-sized activations and live recurrent buffers
         // are already allocated. Snapshots compete directly with KV for pages.
         const auto fixed = std::max(gpu.buffer_bytes(), gpu.allocated_bytes());
-        constexpr size_t host_reserve = 1ull << 30;
         const U attention_layers = draft ? 9 : 8;
         const size_t bytes = KvPool::layer_bytes * attention_layers;
-        // Only one sequence uses score scratch at a time. Allow both
-        // page-rounded allocations to coexist while the score buffer grows.
+        // Prefill selects on chip. Only one sequence's decode or verification
+        // rows need global scores. Allow both allocations during a resize.
         auto scratch = [&](U pages) -> size_t {
             const U tokens = std::min(pages, pages_for(opt.context)) * KvPool::tokens;
             if (tokens <= 2048) return 0;
-            return 2 * GPU::allocation_size(tokens * sizeof(float) * std::max(opt.batch, verify_rows));
+            return 2 * GPU::allocation_size(tokens * sizeof(float) * verify_rows);
         };
         if (fixed + host_reserve >= memory_budget)
             throw std::invalid_argument("fixed allocations exceed 56 GiB budget");
@@ -437,12 +460,27 @@ struct Nano::Impl {
         while (pages && pages * bytes + scratch(pages) > available)
             --pages;
         if (!pages) throw std::invalid_argument("no KV space in 56 GiB budget");
+        // Allocation can succeed even when Metal cannot submit the first
+        // decode after a full chunk. Leave room for command submission:
+        // 324 MiB free in the recommended working set stalled on M5 Max.
+        constexpr size_t submission_reserve = 512ull << 20;
+        const U rows = std::min(opt.batch, opt.context);
+        const U chunk = pages_for(rows);
+        const U checkpoint = opt.cache ? checkpoint_span(rows - 1) : 0;
+        // A scoped checkpoint can key on the entire prompt. Only live KV
+        // pages need index score scratch.
+        const U resident = KvPool::prefill_resident(chunk, checkpoint, snapshot_pages(rows, bytes), pages);
+        const size_t recommended = gpu.recommended_working_set();
+        const size_t required = fixed + resident * bytes + scratch(std::min(chunk, pages));
+        if (recommended && required + submission_reserve > recommended)
+            throw std::invalid_argument("prefill chunk leaves too little space in Metal's recommended "
+                                        "working set, lower --batch");
         pool.configure(pages, attention_layers);
         kv_limit = pages * KvPool::tokens;
         std::cerr << "Memory: budget=" << memory_budget << " fixed=" << fixed
-                  << " host_reserve=" << host_reserve << " index_scratch=" << scratch(pages)
-                  << " kv_bytes=" << pages * bytes << " kv_pages=" << pages << " kv_positions=" << kv_limit
-                  << '\n';
+                  << " host_reserve=" << host_reserve << " recommended_working_set=" << recommended
+                  << " index_scratch=" << scratch(pages) << " kv_bytes=" << pages * bytes
+                  << " kv_pages=" << pages << " kv_positions=" << kv_limit << '\n';
     }
     U generation_limit() const { return std::min(opt.context, kv_limit); }
 
@@ -530,9 +568,7 @@ struct Nano::Impl {
         pool.bind();
         const U capacity = U(slot.pages.size()) * KvPool::tokens;
         if (capacity > 2048 && capacity > index_stride) {
-            allocate_live([&] {
-                gpu.resize(index_scores, sizeof(float) * capacity * std::max(opt.batch, verify_rows));
-            });
+            allocate_live([&] { gpu.resize(index_scores, sizeof(float) * capacity * verify_rows); });
             index_stride = capacity;
         }
         return true;
@@ -673,10 +709,15 @@ struct Nano::Impl {
                 linear(w.matrix("indexer.attn_q_b", D, 512), index_norm, index_q, n);
                 linear(w.matrix("indexer.proj", D, 4), input, index_gate, n);
             });
-            Arg shape(pos, index_stride);
-            gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
-                       {index_q, s.table, index_gate, index_scores, shape});
-            gpu.launch("select_keys", {n}, 256, {index_scores, rows(selected, row, n, 2048), shape});
+            auto out = rows(selected, row, n, 2048);
+            if (n > verify_rows) {
+                gpu.launch("prefill_select_keys", {n}, 256, {index_q, s.table, index_gate, out, pos});
+            } else {
+                Arg shape(pos, index_stride);
+                gpu.launch("index_scores", {div_up(pos + n, 8), n}, 256,
+                           {index_q, s.table, index_gate, index_scores, shape});
+                gpu.launch("select_keys", {n}, 256, {index_scores, out, shape});
+            }
         }
     }
     void attention(const Weights& w, Batch batch, U layer, U n, U pos) {
@@ -786,6 +827,8 @@ struct Nano::Impl {
         embed(target, ids, normed);
         map("hc_init", n * D, {normed, streams});
         for (U l = 0; l < layers; l++) {
+            // Keep a wide prefill from spending several seconds in one Metal command buffer.
+            if (n > 1024 && l && l % std::max(1u, 32768 / n) == 0) gpu.finish();
             const auto w = target.layer(l);
             bool routed = routed_layer(l);
             read(w, "attn", "attn_norm", normed, n);
@@ -806,7 +849,8 @@ struct Nano::Impl {
             }
             write(w, "ffn", n);
         }
-        auto hidden = batch.front()->state->hidden;
+        // Only the draft needs hidden states after the output projection.
+        auto hidden = draft ? batch.front()->state->hidden : normed;
         read(target, "head", "output_norm", hidden, n);
         if (outputs) project(target, rows(hidden, n - outputs, outputs), outputs, batch, seeds, winners);
         gpu.finish();
@@ -937,9 +981,7 @@ struct Nano::Impl {
                 return;
             }
         }
-        constexpr size_t recurrent_bytes = 32ull * (state_size + conv_size) * sizeof(float);
-        const U count =
-            U((recurrent_bytes + key_size * sizeof(int) + pool.page_bytes() - 1) / pool.page_bytes());
+        const U count = snapshot_pages(key_size, pool.page_bytes());
         if (count + pages_for(pos) > pool.capacity()) return;
         while (pool.free_pages() < count && !prefixes.empty())
             evict();
@@ -984,8 +1026,16 @@ struct Nano::Impl {
         KvCandidate rank;
     };
 
-    // Defer a sibling outside the active slots until a useful common batch
-    // boundary. If the prompts diverge early, save the branch point itself.
+    // Run full chunks, then checkpoint the last whole 32-row tile before
+    // the prompt ends or siblings diverge. Smaller batches keep their own
+    // boundaries. Even a short tool catalog needs a reusable checkpoint.
+    U checkpoint_span(U available) const {
+        const U tail = available % opt.batch;
+        return available - tail % checkpoint_step;
+    }
+    bool final_chunk(U remaining) const { return remaining <= std::min(opt.batch, checkpoint_step); }
+
+    // Defer a sibling outside the active slots until a useful common checkpoint.
     bool wait_for_branch(std::span<const int> prompt, bool speculate, U cached) {
         if (!opt.cache) return false;
         for (auto& peer : active) {
@@ -993,10 +1043,11 @@ struct Nano::Impl {
             const auto common = std::ranges::mismatch(peer->prompt, prompt).in1 - peer->prompt.begin();
             if (common <= unsigned(speculate)) continue;
             const U start = peer->pos;
-            const U final = start + (U(peer->prompt.size()) - 1 - start) / opt.batch * opt.batch;
-            const U end = std::min({U(common) - unsigned(speculate), U(prompt.size()) - 1, final});
+            const U last = U(peer->prompt.size()) - 1;
+            const U end = std::min({U(common) - unsigned(speculate), U(prompt.size()) - 1, last});
             if (end <= start) continue;
-            const U pos = start + (end - start) / opt.batch * opt.batch;
+            const U final = start + checkpoint_span(last - start);
+            const U pos = start + checkpoint_span(end - start);
             if (pos <= std::max(cached, peer->pos) || (pos < final && pos < KvPool::tokens)) continue;
             if (!peer->branch || pos < peer->branch) peer->branch = pos;
             return true;
@@ -1060,7 +1111,7 @@ struct Nano::Impl {
         recurrent(slot, prefix, false);
         seq.pos = prefix.pos;
         seq.stats.cached_tokens = int(seq.pos);
-        if (!p.catalog && seq.has_catalog() && seq.pos + opt.batch >= seq.prompt.size())
+        if (!p.catalog && seq.has_catalog() && final_chunk(U(seq.prompt.size()) - seq.pos))
             save_prefix(seq, true);
     }
 
@@ -1080,8 +1131,11 @@ struct Nano::Impl {
 
     void prefill(Sequence& s) {
         const std::span<const int> prompt = s.prompt;
-        const U n = std::min(opt.batch, U(prompt.size()) - s.pos);
-        const bool final = s.pos + n == prompt.size();
+        const U left = U(prompt.size()) - s.pos;
+        const U boundary = opt.cache ? checkpoint_span(left - 1) : 0;
+        U n = std::min(opt.batch, boundary ? boundary : left);
+        if (s.branch) n = std::min(n, s.branch - s.pos);
+        const bool final = n == left;
         if (!reserve_kv(s, s.pos + n)) throw std::logic_error("missing KV reservation for prefill");
         advance(std::array{&s}, upload(prompt.subspan(s.pos, n)), unsigned(final));
         if (s.speculate && n > unsigned(final))
@@ -1095,9 +1149,9 @@ struct Nano::Impl {
             s.feedback_rows = 1;
             s.hidden_row = n - 1;
         } else {
-            const bool boundary = prompt.size() - s.pos <= opt.batch;
-            if (opt.cache && (boundary || s.pos == s.branch || s.pos % checkpoint_interval < n))
-                save_prefix(s, boundary);
+            const bool last = final_chunk(left - n);
+            if (opt.cache && (last || s.pos == s.branch || s.pos % checkpoint_interval < n))
+                save_prefix(s, last);
             if (s.branch <= s.pos) s.branch = 0;
             s.send(-1);
         }
@@ -1421,22 +1475,36 @@ struct Nano::Impl {
         };
 
         try {
+            Stats delivered;
             while (true) {
+                // A single prefill can outlast a stream's heartbeat interval.
+                // Only the caller touches the sink, always outside the lock.
+                const auto deadline = sink.next_poll ? sink.next_poll() : Clock::time_point::max();
                 std::unique_lock lock(s->mutex);
-                s->changed.wait(lock, [&] { return s->done || !s->output.empty(); });
-                if (s->output.empty()) {
+                auto ready = [&] { return s->done || !s->output.empty(); };
+                if (deadline != Clock::time_point::max())
+                    s->changed.wait_until(lock, deadline, ready);
+                else
+                    s->changed.wait(lock, ready);
+                if (s->done && s->output.empty()) {
                     if (s->error) std::rethrow_exception(s->error);
                     auto stats = s->stats;
                     stats.reasoning_tokens = reasoning;
                     return stats;
                 }
-                auto [token, stats] = s->output.front();
-                s->output.pop_front();
+                // A timeout polls the sink without advancing usage or reading
+                // the worker's in-flight stats.
+                int token = -1;
+                if (!s->output.empty()) {
+                    token = s->output.front().token;
+                    delivered = s->output.front().stats;
+                    s->output.pop_front();
+                }
                 lock.unlock();
                 if (!deliver(token)) {
                     s->cancelled = true;
-                    stats.reasoning_tokens = reasoning;
-                    return stats;
+                    delivered.reasoning_tokens = reasoning;
+                    return delivered;
                 }
             }
         } catch (...) {

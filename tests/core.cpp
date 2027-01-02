@@ -380,6 +380,59 @@ Buffer page_table(GPU& g, U tokens, std::vector<Buffer>& segments, std::vector<B
     return table;
 }
 
+void fused_selection(GPU& g) {
+    constexpr U stride = 1u << 20, distinct = 65536 + 13;
+    Array iq(g, rows * 4 * 128), gates(g, rows * 4), score(g, rows * stride);
+    Array<U> chosen(g, rows * 2048), fused(g, rows * 2048);
+    std::vector<Buffer> segments, pages;
+    Buffer table = page_table(g, distinct, segments, pages);
+    for (U p = 0; p < pages.size(); ++p) {
+        auto index = static_cast<float*>(g.host(pages[p])) + 256 * 512;
+        std::generate_n(index, 256 * 128, sample);
+        for (U j = 0; j < 256; ++j) {
+            U pos = p * 256 + j;
+            index[j * 128] = 1.f + pos % 23;
+            index[j * 128 + 1] = 1.f + pos * std::numeric_limits<float>::epsilon();
+        }
+    }
+    g.use_segments(segments);
+    auto compare = [&](U offset) {
+        std::fill_n(chosen.data, chosen.size, UINT32_MAX);
+        std::fill_n(fused.data, fused.size, UINT32_MAX);
+        g.launch("index_scores", {(offset + rows + 7) / 8, rows}, 256,
+                 {iq, table, gates, score, Arg(offset, stride)});
+        g.launch("prefill_select_keys", {rows}, 256, {iq, table, gates, fused, offset});
+        // Check the two-pass result against the scalar reference, including
+        // the order in which attention later sums values.
+        select_keys(g, offset, stride, score, chosen);
+        for (U i = 0; i < chosen.size; ++i)
+            check("prefill_select_keys", i, fused[i], chosen[i], 0);
+    };
+    compare(2047); // The dense first row must stay untouched.
+    compare(4094); // Cross a page boundary with a one-key tail.
+    compare(5118); // First merge with just one new candidate in the last row.
+    compare(distinct - rows);
+
+    // All ties, a negative cutoff with ties, and strictly increasing scores
+    // one FP32 step apart. The last row must select keys beyond position 65535.
+    std::fill_n(iq.data, iq.size, 0.f);
+    std::fill_n(gates.data, gates.size, 0.f);
+    iq[512] = iq[1024 + 1] = 1.f;
+    gates[4] = -1.f;
+    gates[8] = 1.f;
+    compare(distinct - rows);
+
+    // Reuse read-only pages to exercise a full 1M scan without 2.5 GiB of KV.
+    table = g.allocate(stride / 256 * sizeof(uint64_t));
+    auto entries = static_cast<uint64_t*>(g.host(table));
+    for (U i = 0; i < stride / 256; ++i)
+        entries[i] = g.address(pages[i % pages.size()]);
+    compare(stride - rows);
+    g.use_segments({});
+    for (auto& segment : segments)
+        g.resize(segment, 0);
+}
+
 // Check the lightning indexer independently of top-k so floating-point
 // differences near the cutoff cannot conceal a tie-breaking error.
 void attention(GPU& g, U offset) {
@@ -847,6 +900,7 @@ int main(int argc, char** argv) try {
     batched_attention(gpu);
     remap_page(gpu);
     long_selection(gpu);
+    fused_selection(gpu);
     pool_lifecycle(gpu);
     std::cout << gpu.name() << " core kernels passed, max normalized error " << worst << "\n";
     return 0;

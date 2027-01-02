@@ -1,5 +1,6 @@
 #include "dotori/nano.hpp"
 #include <algorithm>
+#include <chrono>
 #include <future>
 #include <iostream>
 #include <stdexcept>
@@ -136,6 +137,33 @@ static void text_only_after_tools(Nano& model) {
         throw std::runtime_error("missing tools in short summary");
 }
 
+void idle_cancellation(Options options) {
+    // Hold the first request before admission. Only the sink's deadline
+    // can trigger callbacks while the worker waits for the second slot.
+    options.slots = 2;
+    options.wait_for_first_batch = true;
+    Nano model(options);
+    Request request;
+    request.messages = {{"user", "Hello"}};
+    request.max_tokens = 1;
+    int polls = 0;
+    Sink sink = [&](std::string_view piece) {
+        if (!piece.empty()) throw std::runtime_error("unexpected text before admission");
+        return ++polls < 2;
+    };
+    sink.next_poll = [] { return std::chrono::steady_clock::now() + std::chrono::milliseconds(10); };
+    auto pending = std::async(std::launch::async, [&] { return model.generate(request, sink); });
+    if (pending.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        // Release the worker so a regression fails instead of hanging.
+        model.generate(request, [](std::string_view) { return true; });
+        throw std::runtime_error("no progress while the worker was silent");
+    }
+    const auto stats = pending.get();
+    if (polls != 2 || stats.prompt_tokens || stats.cached_tokens || stats.completion_tokens ||
+        stats.reasoning_tokens || stats.stopped)
+        throw std::runtime_error("incorrect usage on idle cancellation");
+}
+
 void cancellation(Nano& model) {
     Request request;
     request.temperature = 0;
@@ -226,7 +254,7 @@ auto paged_prefix(Options options) {
         return text + "\nReply with the secret word only.";
     };
 
-    // The 2,176-token prompt ends on a batch boundary. Appending a few tokens
+    // The 2,176-token prompt ends on a 32-token checkpoint boundary. Appending a few tokens
     // must advance the checkpoint, even after an exact replay.
     auto original = prompt("MAPLE", 2142);
     auto cold = turn(original, 0, 256);
@@ -314,11 +342,11 @@ void branch_and_retry(Options options) {
     options.slots = 2;
     options.wait_for_first_batch = true;
     Nano model(options);
-    // The prompts diverge after the first page, well before either final
-    // prompt chunk. Only an in-flight branch checkpoint can cover both.
+    // The prompts diverge one tile past the first page. Stop inside a
+    // larger prefill chunk to save the shared partial page.
     auto branch = [](std::string color) {
         std::string text;
-        for (int i = 0; i < 256; ++i)
+        for (int i = 0; i < 288; ++i)
             text += " gold";
         for (int i = 0; i < 192; ++i)
             text += color;
@@ -328,7 +356,7 @@ void branch_and_retry(Options options) {
         return r;
     };
     auto [a, b] = first_pair(model, branch(" blue"), branch(" green"));
-    if (std::min(a.cached_tokens, b.cached_tokens) != 0 || std::max(a.cached_tokens, b.cached_tokens) != 256)
+    if (std::min(a.cached_tokens, b.cached_tokens) != 0 || std::max(a.cached_tokens, b.cached_tokens) != 288)
         throw std::runtime_error("missed the common branch checkpoint");
 
     // Eight pages keep an unrelated session warm. Nine hold the committed
@@ -447,6 +475,7 @@ int main(int argc, char** argv) try {
     Options options;
     options.model = argv[1];
     options.mtp_tokens = 0;
+    idle_cancellation(options);
     {
         auto shared = options;
         shared.batch = 16;
