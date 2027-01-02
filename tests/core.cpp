@@ -1,8 +1,10 @@
 // Scalar references for the fixed NemoChonk Nano graph. No GGUF file needed.
 #include "../src/kv_pool.hpp"
+#include "../src/verification.hpp"
 #include "dotori/gpu.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <fstream>
@@ -593,6 +595,29 @@ void greedy(GPU& g) {
     if (tokens[0] != UINT32_MAX) throw std::runtime_error("invalid logits became a valid token");
 }
 
+void draft_verification() {
+    constexpr U vocab = 100, invalid = UINT32_MAX;
+    auto verify = [](std::array<U, 4> target, std::array<U, 3> proposals) {
+        return verify_draft(target, proposals, vocab, [](U token) { return token == 0; });
+    };
+    // Neither the invalid draft nor the invalid target in a discarded suffix matters.
+    auto mismatch = verify({7, invalid, invalid, invalid}, {8, invalid, invalid});
+    if (mismatch.committed != 1 || mismatch.tested != 1 || mismatch.accepted || mismatch.invalid_draft)
+        throw std::runtime_error("checked an invalid row after a mismatch");
+    auto stop = verify({7, 0, invalid, invalid}, {7, 0, invalid});
+    if (stop.committed != 2 || stop.tested != 2 || stop.accepted != 2 || stop.invalid_draft)
+        throw std::runtime_error("checked an invalid row after EOS");
+    auto fallback = verify({7, 9, invalid, invalid}, {7, invalid, invalid});
+    if (fallback.committed != 2 || fallback.tested != 2 || fallback.accepted != 1 || !fallback.invalid_draft)
+        throw std::runtime_error("lost the target token at an invalid proposal");
+    try {
+        verify({7, invalid, 9, 10}, {7, invalid, 9});
+    } catch (const std::runtime_error&) {
+        return;
+    }
+    throw std::runtime_error("invalid target was accepted");
+}
+
 void parallel_projections(GPU& g) {
     Array x(g, 256), input(g, 256), left(g, 256), right(g, 256), output(g, 256);
     std::iota(x.data, x.data + x.size, 1.f);
@@ -813,6 +838,7 @@ int main(int argc, char** argv) try {
     attention(gpu, 4097);
     head_norm(gpu);
     greedy(gpu);
+    draft_verification();
     sampling(gpu);
     parallel_projections(gpu);
     failed_batch(gpu);

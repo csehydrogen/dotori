@@ -400,12 +400,13 @@ def context_limits(args, draft=False):
         # Restore the 20-token catalog if explicit limits still fit. Omitted
         # limits use the context remaining after catalog restoration.
         history = [dict(role="user", content="Hello.")]
-        summary = history + [dict(role="assistant", content="Hi."), dict(role="user", content="Summarize.")]
 
-        def run(kind, limit=None):
+        def run(kind, limit=None, extra=0):
             scope = dict(installation_id="app", session_id="s", thread_id="t", context_window_id="w",
                          request_kind=kind)
             tools = [dict(type="function", name="lookup")] if kind == "turn" else []
+            summary = history + [dict(role="assistant", content="Hi."),
+                                 dict(role="user", content="Summarize." + " red" * extra)]
             body = response(history if tools else summary, tools=tools,
                             client_metadata={"x-codex-turn-metadata": json.dumps(scope)})
             if limit is not None:
@@ -414,17 +415,22 @@ def context_limits(args, draft=False):
             assert status == 200, data[:512]
             return json.loads(data)["usage"]
 
-        assert run("turn", 1)["input_tokens"] == 37
         available = context - 45
-        assert run("compaction", available + 1)["input_tokens"] == 25
-        assert run("compaction", available)["input_tokens"] == 45
-        # At context 47 the restored prompt leaves only two tokens, then one.
-        # Both summaries should reuse the target-only turn's checkpoint.
-        for extra in (0, 1):
-            summary[-1]["content"] = "Summarize." + " red" * extra
-            usage = run("compaction")
-            assert usage["input_tokens"] == 45 + extra and usage["total_tokens"] <= context, usage
-            assert usage["input_tokens_details"]["cached_tokens"] == DEFAULT_BATCH, usage
+        # Start with a speculative turn before any target-only checkpoints exist.
+        # Its short summary must build fresh KV without replacing the turn's catalog.
+        turn_limits = (4, 1) if draft else (1,)
+        for limit in turn_limits:
+            assert run("turn", limit)["input_tokens"] == 37
+            assert run("compaction", available + 1)["input_tokens"] == 25
+            first = run("compaction", available)
+            assert first["input_tokens"] == 45, first
+            expected_cache = 0 if limit == 4 else DEFAULT_BATCH
+            assert first["input_tokens_details"]["cached_tokens"] == expected_cache, first
+            # At context 47 the restored prompt leaves only two tokens, then one.
+            for extra in (0, 1):
+                usage = run("compaction", extra=extra)
+                assert usage["input_tokens"] == 45 + extra and usage["total_tokens"] <= context, usage
+                assert usage["input_tokens_details"]["cached_tokens"] == DEFAULT_BATCH, usage
 
         status, _, data = request(port, RESPONSES, response(COUNT_PROMPT, temperature=0), timeout=300)
         result = json.loads(data)

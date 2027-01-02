@@ -93,7 +93,7 @@ Dotori reads the JSON string in `client_metadata["x-codex-turn-metadata"]` on th
 - The earlier tokenized prompt matches in full after accounting for the omitted catalog, including the final batch beyond the checkpoint.
 - The restored tokens leave room for the explicit output budget. Without an explicit limit, generation uses the space remaining after restoration, up to 262,144 tokens.
 
-Dotori chooses the decoding mode after restoring the catalog. If only one or two tokens remain, the summary runs on the main model alone. KV reuse also requires a matching decoding mode and an exact token prefix. A summary can recover the catalog even when it cannot reuse the KV cache.
+Dotori chooses the decoding mode after restoring the catalog. If only one or two tokens remain, the summary runs on the main model alone. KV reuse also requires a matching decoding mode and an exact token prefix. A summary can recover the catalog even when it cannot reuse the KV cache. Saving a summary checkpoint leaves the catalog linked to the original turn, so retries can change the summary instructions.
 
 The historical definitions are visible to the model during summarization. The server masks tool markers and authorizes no calls. Explicitly supplied definitions take precedence. If the catalog checkpoint was evicted or the history checks fail, Dotori uses the request as supplied.
 

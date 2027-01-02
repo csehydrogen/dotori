@@ -221,8 +221,9 @@ kernel void dotori_embed(device const uchar *w [[buffer(0)]], device const uint 
                          uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
     uint col = (g.x*128 + tid) * 8;
     if (col >= p.x || g.y >= p.z) return;
-    const uint id = ids[g.y];
-    if (id >= p.y) return;
+    // Verification is queued before the host can see a failed proposal.
+    // Embed a valid placeholder for discarded rows and keep the sentinel in ids.
+    const uint id = ids[g.y] < p.y ? ids[g.y] : 0;
     auto v = dotlinear::unpack(w + ulong(id)*dotlinear::stride(p.x, p.w), col, p.x, p.w);
     out += ulong(g.y)*p.x + col;
     for (uint i = 0; i < 8 && col+i < p.x; ++i) out[i] = i < 4 ? v.lo[i] : v.hi[i-4];

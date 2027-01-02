@@ -104,6 +104,16 @@ static void check(GPU& gpu, Format f) {
         throw std::runtime_error("embedding disagrees with dequantization reference");
     }
 
+    // Downstream draft and target kernels run before the host checks for
+    // invalid proposals. They need a defined embedding and the original ID.
+    index[0] = UINT32_MAX;
+    auto placeholder = gpu.allocate(width * sizeof(float));
+    std::fill_n(static_cast<float*>(gpu.host(placeholder)), width, std::numeric_limits<float>::quiet_NaN());
+    gpu.launch("dotori_embed", {1, 1}, 128, {w, ids, placeholder, Arg(width, rows * experts, 1, f.type)});
+    gpu.finish();
+    if (index[0] != UINT32_MAX || std::memcmp(gpu.host(placeholder), weights, placeholder.bytes))
+        throw std::runtime_error("invalid draft ID did not preserve the sentinel and embed row zero");
+
     constexpr U dense_size = 65;
     const U output_size = std::max(cap * rows, dense_size * dense_size) + 1;
     Buffer x = gpu.allocate(cap * width * sizeof(float));

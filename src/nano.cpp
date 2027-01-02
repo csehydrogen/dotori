@@ -4,6 +4,7 @@
 #include "dotori/linear.hpp"
 #include "dotori/tokenizer.hpp"
 #include "kv_pool.hpp"
+#include "verification.hpp"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -1043,10 +1044,9 @@ struct Nano::Impl {
         seq.speculate = p.speculate;
         seq.queue_s = std::chrono::duration<double>(Clock::now() - seq.begin).count();
         if (seq.scope && !seq.compaction) clear_catalog(*seq.scope, &seq);
-        if (!p.expanded.empty()) {
-            seq.prompt = std::move(p.expanded);
-            seq.tools = p.catalog->tools;
-        }
+        // Borrow the catalog only for the prompt. A checkpoint saved by this
+        // summary must not replace the original turn's catalog binding.
+        if (!p.expanded.empty()) seq.prompt = std::move(p.expanded);
         slot.held = p.claim.held;
         slot.limit = p.claim.limit;
         if (p.hit == prefixes.end()) return;
@@ -1130,24 +1130,24 @@ struct Nano::Impl {
         s.proposals += n - 1;
         ++s.verified_steps;
         advance(std::array{&s}, draft_ids.slice(0, n * sizeof(U)), n, std::span(seeds).first(n));
-        for (U i = 1; i < n; ++i)
-            if (ids[i] >= vocab) throw std::runtime_error("non-finite draft logits");
+        const auto* target_ids = static_cast<const U*>(gpu.host(winners));
+        const auto verified = verify_draft({target_ids, n}, {ids + 1, n - 1}, vocab,
+                                           [&](U token) { return tokenizer.is_stop(int(token)); });
+        if (verified.invalid_draft) {
+            std::cerr << "Warning: non-finite draft logits, disabling MTP for this request\n";
+            s.speculate = false;
+        }
+        if (verified.committed < n) reject(*s.state, verified.committed - 1);
+        s.tested += verified.tested;
+        s.accepted += verified.accepted;
+        s.verified_tokens += verified.committed;
         s.hidden_row = 0;
-        for (U i = 0; i < n; ++i) {
-            const int token = winner(i);
-            const bool match = i + 1 < n && U(token) == ids[i + 1];
-            if (i + 1 < n) ++s.tested;
-            if (match) ++s.accepted;
-            s.feedback[i] = token;
-            s.feedback_rows = i + 1;
-            ++s.verified_tokens;
+        s.feedback_rows = verified.committed;
+        for (U i = 0; i < verified.committed; ++i) {
+            s.feedback[i] = int(target_ids[i]);
             ++s.pos;
             if (s.temperature > 0) rng.discard(1);
-            emit(s, token);
-            if (!match || !s.remaining) {
-                if (i + 1 < n) reject(*s.state, i);
-                break;
-            }
+            emit(s, s.feedback[i]);
         }
     }
 

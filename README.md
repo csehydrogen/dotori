@@ -146,6 +146,8 @@ Both `run` and `serve` look for `mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf` 
 
 For sampling, both models use the same random draw at each position, after applying their own tool mask and min-p filter. Dotori emits only the target's choice. A matching draft lets verification continue to the next row. The first mismatch discards the remaining rows and restores the recurrent state and convolution history at that point. Discarded rows consume no sampling draws.
 
+If a proposal has no valid token, Dotori emits the target's choice and finishes the request with the target alone. Invalid proposals after an earlier mismatch or end token have no effect. A missing valid target token still fails generation.
+
 Dotori scores 31,744 candidates for each proposal when the draft has a Q8_0 output matrix. It includes the first 16,384 token IDs and one token from each remaining group of 16. Recent target logits rank the candidates, with older scores losing half a logit per position. Only committed rows contribute to the next round. This shortcut can miss good proposals. Other draft formats and the target always score the full vocabulary.
 
 Logs report the number of draft tokens generated (`proposals`) and matches over proposals actually compared (`accepted`). Divide `verified_tokens` by `verified_steps` for the mean number of committed tokens per verification, including any extra target token. This excludes the first token from prefill and ordinary decode steps.
