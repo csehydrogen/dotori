@@ -575,6 +575,27 @@ def run_model(args, draft):
     return answers
 
 
+def kernel_compatibility(args):
+    # A stale file can still export the expected kernel names with different
+    # buffer bindings. Reject it during compilation, even on the decode path.
+    with TemporaryDirectory() as directory:
+        root = Path(directory)
+        cmd = [args.binary, "run", "--model", args.model, "--prompt", "Hi", "--max-tokens", "1",
+               "--batch", "1", "--no-mtp", "--kernels", directory]
+        for name in ("iq_tables.metal", "linear.metal", "nano.metal"):
+            (root / name).write_bytes((Path("kernels") / name).read_bytes())
+        for name in ("linear", "nano"):
+            path = root / f"{name}.metal"
+            source = path.read_text()
+            marker = f"DOTORI_{name.upper()}_ABI"
+            for version in ("", f"#define {marker} 999"):
+                path.write_text(f"{source}\n#undef {marker}\n{version}\n")
+                result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+                assert result.returncode == 1 and f"Incompatible {path.name} ABI" in result.stderr, result
+                assert "Metal:" not in result.stderr and not result.stdout, result
+            path.write_text(source)
+
+
 def draft_options(args):
     # A metadata-compatible GGUF with an empty tensor table must fail before
     # the first generation. This fixture also works with only the main model.
@@ -633,6 +654,7 @@ if __name__ == "__main__":
     choice.add_argument("--mtp")
     choice.add_argument("--no-mtp", action="store_true")
     args = parser.parse_args()
+    kernel_compatibility(args)
     draft_options(args)
     expected = run_model(args, False)
     context_limits(args)

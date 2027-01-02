@@ -4,6 +4,7 @@
 #include "dotori/linear.hpp"
 #include "dotori/tokenizer.hpp"
 #include "kv_pool.hpp"
+#include "shaders.hpp"
 #include "verification.hpp"
 #include <algorithm>
 #include <array>
@@ -15,7 +16,6 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
-#include <fstream>
 #include <iostream>
 #include <limits>
 #include <list>
@@ -23,7 +23,6 @@
 #include <optional>
 #include <random>
 #include <span>
-#include <sstream>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
@@ -59,16 +58,6 @@ constexpr bool mixer_only(U l) {
 }
 constexpr bool routed_layer(U l) {
     return l >= 3 && l < 38 && !mixer_only(l);
-}
-std::string shaders(const std::string& dir) {
-    std::ostringstream s;
-    for (auto name : {"iq_tables.metal", "linear.metal", "nano.metal"}) {
-        auto path = dir + "/" + name;
-        std::ifstream f(path);
-        if (!f) throw std::runtime_error("cannot open " + path + " (use --kernels DIR)");
-        s << f.rdbuf() << '\n';
-    }
-    return s.str();
 }
 struct Matrix {
     Buffer data;

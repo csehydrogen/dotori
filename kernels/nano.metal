@@ -1,5 +1,9 @@
 // NemoChonk Nano text graph. All sequence and activation tensors are token-major.
 // A reduction here always uses 256 threads, eight SIMD groups on Apple GPUs.
+#define DOTORI_NANO_ABI 2
+#if DOTORI_HOST_ABI != DOTORI_NANO_ABI
+#error Incompatible nano.metal ABI. Use the kernels shipped with this binary.
+#endif
 #include <metal_stdlib>
 using namespace metal;
 

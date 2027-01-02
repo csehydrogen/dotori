@@ -17,6 +17,8 @@ make test
 
 The first build downloads two checksum-pinned headers, cpp-httplib and nlohmann/json. The Metal driver compiles the shaders at runtime. Run from this directory or pass `--kernels /path/to/dotori/kernels`. The test suite also uses Python 3 for its HTTP client.
 
+If startup reports an incompatible shader ABI, run `make` and use the `kernels` directory from the same checkout as the binary.
+
 ## Get the model
 
 Choose a location with at least 44 GB of free storage plus working space. Use a local SSD for faster loading. Review [Mistral's model terms](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) and the [quantization notes](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF).

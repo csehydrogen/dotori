@@ -1,15 +1,14 @@
 // Compile with src/gpu.mm and run from the repository root or pass the kernel directory.
 // Fixtures cover the target, its draft, and f16, with no model download.
-#include "dotori/linear.hpp"
+#include "../src/shaders.hpp"
 #include "dotori/gpu.hpp"
+#include "dotori/linear.hpp"
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -37,12 +36,6 @@ static unsigned char randbyte(U i) {
     U v = (i + 13u) * 0x77777777u;
     v = (v ^ (v >> 16)) * 0x7414aca3u;
     return static_cast<unsigned char>(v ^ (v >> 12));
-}
-
-static std::string read_file(const std::string& path) {
-    std::ifstream f(path);
-    if (!f) throw std::runtime_error("cannot read " + path);
-    return std::string(std::istreambuf_iterator<char>(f), {});
 }
 
 static void make_fixture(unsigned char* data, Format f, U size) {
@@ -608,9 +601,7 @@ static void check_routing(GPU& gpu) {
 }
 
 int main(int argc, char** argv) try {
-    std::string dir = argc > 1 ? argv[1] : "kernels";
-    GPU gpu("#include <metal_stdlib>\nusing namespace metal;\n" + read_file(dir + "/iq_tables.metal") + "\n" +
-            read_file(dir + "/linear.metal") + "\n" + read_file(dir + "/nano.metal"));
+    GPU gpu(shaders(argc > 1 ? argv[1] : "kernels"));
     std::cout << gpu.name() << "\n";
     check_expert_pair(gpu, formats[6], formats[5]); // IQ3_S, IQ3_XXS
     check_expert_pair(gpu, formats[5], formats[7]); // IQ3_XXS, IQ2_S

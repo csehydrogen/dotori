@@ -1,5 +1,6 @@
 // Scalar references for the fixed NemoChonk Nano graph. No GGUF file needed.
 #include "../src/kv_pool.hpp"
+#include "../src/shaders.hpp"
 #include "../src/verification.hpp"
 #include "dotori/gpu.hpp"
 
@@ -7,9 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -899,9 +898,7 @@ void sampling(GPU& g) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    std::ifstream source(argc > 1 ? argv[1] : "kernels/nano.metal");
-    if (!source) throw std::runtime_error("Cannot open nano.metal");
-    GPU gpu(std::string(std::istreambuf_iterator<char>(source), {}));
+    GPU gpu(nano_shader(argc > 1 ? argv[1] : "kernels/nano.metal"));
     residual(gpu);
     norm(gpu);
     moe(gpu);

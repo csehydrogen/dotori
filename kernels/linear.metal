@@ -2,6 +2,10 @@
 // Load iq_tables.metal before this file. All dispatches use 128 threads.
 // P = (columns, rows, tokens, GGUF type), E = (routes per token or 0, input routed).
 // Rows in the packed bank are [expert][output][input]. Only temporaries are expanded.
+#define DOTORI_LINEAR_ABI 2
+#if DOTORI_HOST_ABI != DOTORI_LINEAR_ABI
+#error Incompatible linear.metal ABI. Use the kernels shipped with this binary.
+#endif
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
