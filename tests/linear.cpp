@@ -284,6 +284,34 @@ static void check_dense_bands(GPU& gpu, Format f, U k, U channels, U tokens, U p
                                  " at " + std::to_string(tokens) + " tokens");
 }
 
+// Exercise a partial input panel, a partial token tile and a short workspace.
+static void check_packed(GPU& gpu, Format f) {
+    constexpr U k = 1536, channels = 192, n = 537;
+    auto w = gpu.allocate(k * channels / f.span * f.bytes), x = gpu.allocate(n * k * 4);
+    auto y = gpu.allocate(n * channels * 4), ref = gpu.allocate(y.bytes);
+    auto work = gpu.allocate((channels + n) * k * 2);
+    make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, k * channels);
+    auto* a = static_cast<float*>(gpu.host(x));
+    for (U i = 0; i < n * k; ++i)
+        a[i] = (int(randbyte(i + 21)) - 128) / 127.f;
+    auto run = [&](Buffer b, U tokens) {
+        return packed_projection(gpu, w, x, y, b, k, channels, tokens, f.type);
+    };
+    if (run(work.slice(0, work.bytes - 1), n)) throw std::runtime_error("packed workspace overrun");
+    if (run(work, 511)) throw std::runtime_error("packed projection below threshold");
+    const bool eligible = f.type == 8 || f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22 ||
+                          f.type == 23 || f.type == 39;
+    for (U tokens : {512u, 513u, n}) {
+        if (run(work, tokens) != eligible) throw std::runtime_error("wrong packed projection dispatch");
+        if (!eligible) continue;
+        gpu.launch("dotori_gemm", {channels / 32, (tokens + 31) / 32}, 128,
+                   {w, x, ref, Arg(k, channels, tokens, f.type), x, Arg(0, 0)});
+        gpu.finish();
+        if (std::memcmp(gpu.host(y), gpu.host(ref), tokens * channels * sizeof(float)))
+            throw std::runtime_error("packed projection changed type " + std::to_string(f.type));
+    }
+}
+
 // Compare each single-token specialization with the original GEMV, including
 // partially occupied threadgroups and dimensions used by the latent projections.
 static void check_single(GPU& gpu, Format f) {
@@ -497,6 +525,46 @@ static void check_expert_shape(GPU& gpu, Format f, bool down) {
         throw std::runtime_error("specialized expert projection differs from GEMV");
 }
 
+// Compare both expert projections together. One true singleton keeps its
+// FP32 input. A one-row remainder, full tile and partial tile use FP16.
+static void check_expert_pair(GPU& gpu, Format up, Format down) {
+    constexpr U top = 10, tokens = 8, assignments = top * tokens, cap = 5;
+    constexpr U dim = 768, hidden = 4096, samples = 4 * dim * hidden;
+    auto weights = [&](Format f) {
+        auto w = gpu.allocate(samples / f.span * f.bytes);
+        make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, samples);
+        return w;
+    };
+    auto w1 = weights(up), w2 = weights(down);
+    auto x = gpu.allocate(tokens * dim * sizeof(float)), ids = gpu.allocate(assignments * sizeof(U));
+    auto h = gpu.allocate(assignments * hidden * sizeof(float));
+    auto y = gpu.allocate(assignments * dim * sizeof(float));
+    auto map = gpu.allocate((1 + 34 * cap) * sizeof(U));
+    auto inputs = static_cast<float*>(gpu.host(x));
+    auto experts = static_cast<U*>(gpu.host(ids));
+    for (U i = 0; i < tokens * dim; ++i)
+        inputs[i] = (int(randbyte(i)) - 128) / 503.f;
+    for (U i = 0; i < assignments; ++i)
+        experts[(i * 13) % assignments] = i == 0 ? 0 : i < 34 ? 1 : i < 66 ? 2 : 3;
+    const Arg p(dim, hidden, tokens, up.type), q(hidden, dim, tokens, down.type);
+    const Arg a(top, 0u), b(top, 1u);
+    gpu.launch("dotori_group_routes", {1}, 128, {w1, x, h, p, ids, a, map});
+    gpu.launch("dotori_gemm_routed", {hidden / 32, 7}, 128, {w1, x, h, p, ids, a, map});
+    gpu.launch("sqrelu", {assignments * hidden / 256}, 256, {h});
+    gpu.launch("dotori_gemm_routed", {dim / 32, 7}, 128, {w2, h, y, q, ids, b, map});
+    gpu.finish();
+    auto output = static_cast<float*>(gpu.host(y));
+    const std::vector<float> expected(output, output + assignments * dim);
+    std::memset(gpu.host(h), 0xff, h.bytes);
+    std::memset(output, 0xff, y.bytes);
+    gpu.launch("dotori_group_routes32", {1}, 128, {w1, x, h, p, ids, a, map});
+    gpu.launch("dotori_expert_pair", {hidden / 64, cap}, 128, {w1, x, h, p, ids, a, map});
+    gpu.launch("dotori_expert_pair", {dim / 64, cap}, 128, {w2, h, y, q, ids, b, map});
+    gpu.finish();
+    if (std::memcmp(output, expected.data(), y.bytes))
+        throw std::runtime_error("paired routed projections changed the result");
+}
+
 // Exercise all 512 expert indices, a partial K tile, a four-row projection,
 // both sides of the 16-vector tile boundary, and an overprovisioned grid.
 static void check_routing(GPU& gpu) {
@@ -542,10 +610,14 @@ static void check_routing(GPU& gpu) {
 int main(int argc, char** argv) try {
     std::string dir = argc > 1 ? argv[1] : "kernels";
     GPU gpu("#include <metal_stdlib>\nusing namespace metal;\n" + read_file(dir + "/iq_tables.metal") + "\n" +
-            read_file(dir + "/linear.metal"));
+            read_file(dir + "/linear.metal") + "\n" + read_file(dir + "/nano.metal"));
     std::cout << gpu.name() << "\n";
+    check_expert_pair(gpu, formats[6], formats[5]); // IQ3_S, IQ3_XXS
+    check_expert_pair(gpu, formats[5], formats[7]); // IQ3_XXS, IQ2_S
+    check_expert_pair(gpu, formats[4], formats[6]); // IQ2_XXS, IQ3_S
     for (auto f : formats) {
         check(gpu, f);
+        check_packed(gpu, f);
         if (f.type == 21) {
             check_dense_bands(gpu, f, 256, 1057, 1025, 1); // 34 output tiles and a single-token tail.
             check_dense_bands(gpu, f, 256, 65, 2115);      // Three token tiles in the last band.
