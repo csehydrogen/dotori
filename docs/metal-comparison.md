@@ -119,7 +119,8 @@ The Splash column uses its default precision settings.
 
 The total includes smaller operations and time outside the measured GPU intervals.
 The expert layers account for 3.13 seconds of the 6.81-second gap between the two instrumented engines.
-Splash uses INT8 on eligible activations, KV and index scores.
+Splash uses INT8 for eligible activations, cached keys and values, and sparse index queries and keys.
+The [indexer](https://github.com/incoai/splash/blob/1.9.3/runtime/metal/kernels/shared/token_indexer.metal) accumulates integer dot products in INT32 and computes final ranking scores in FP32.
 Dotori retains FP32 KV and index scoring, with FP16 operands and FP32 accumulation for packed Q4_K projections.
 The [projection tests](../tests/linear.cpp) check Q4_K against FP32 with 0.1% bounds on relative RMS and peak error.
 The routed expert fixtures require bitwise agreement.
