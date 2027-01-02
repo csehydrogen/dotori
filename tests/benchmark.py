@@ -148,6 +148,14 @@ def score(results, reference, weights):
                               for name, w in weights.items()))
 
 
+def default_reference(suite, batch):
+    # Prefill grouping affects greedy output lengths. Keep each session
+    # score tied to its own checked trace, including the original 32 run.
+    if suite == "sessions" and batch in (None, 128):
+        return ROOT / "benchmarks" / "sessions-128.json"
+    return ROOT / "benchmarks" / f"{suite}.json"
+
+
 def report(args):
     suite = "quick" if args.quick else "sessions"
     weights = {} if args.quick else {fn.__name__: w for fn, w in SESSIONS}
@@ -155,7 +163,7 @@ def report(args):
     profile = {"suite": suite, "model": model.name, "model_bytes": model.stat().st_size, "weights": weights}
     reference = None
     if not args.record:
-        path = args.baseline or ROOT / "benchmarks" / f"{suite}.json"
+        path = args.baseline or default_reference(suite, args.batch)
         baseline = json.loads(path.read_text())
         if baseline["profile"] != profile:
             raise ValueError(f"Incompatible profile in {path}")

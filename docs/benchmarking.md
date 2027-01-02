@@ -10,7 +10,55 @@ make bench BENCH_ARGS="--repeat 3"
 
 Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Both suites start with the main model alone, even with an adjacent draft. Adding `MTP=/path/to/draft.gguf` repeats the suite with speculative decoding.
 
-The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
+The historical measurements below use the original 32-token reference unless specified. The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
+
+## Prefill chunk size
+
+Dotori now defaults to 128 prompt tokens per step. Use `--batch 256` for the fastest cold prefill we measured or `--batch 64` for smoother streaming during a second request. All sizes support the same three decode slots.
+
+Reproduce the [chunk comparison](../tests/bench_prefill.py) on an idle GPU.
+
+```sh
+python3 tests/bench_prefill.py build/dotori "$MODEL" --repeat 2
+```
+
+We ran two trials per size on a 64 GB M5 Max with IQ3_S, greedy decoding, three slots and no MTP. An unrelated prompt warmed each fresh server. Every timed cold prompt reported zero cache hits. The 512-token and 4,096-token prompts use the quick grid's writing task. The 44,450-token prompt starts the three-turn CI log session from `make bench`.
+
+Each cell reports **mean engine time to first token** in seconds and **prefill tokens/s** across both runs. The first generated token can be a reasoning token. Time to visible text also includes time spent reasoning.
+
+| Chunk limit | 512 tokens | 4,096 tokens | 44,450 tokens |
+| ---: | ---: | ---: | ---: |
+| 32 | 0.582 / 879 | 5.13 / 798 | 78.41 / 567 |
+| 64 | 0.471 / 1,086 | 3.96 / 1,033 | 58.77 / 756 |
+| **128** | **0.414 / 1,236** | **3.48 / 1,178** | **49.02 / 907** |
+| 256 | 0.383 / 1,337 | 3.27 / 1,254 | 44.32 / 1,003 |
+
+All four sizes identified both failed tests in order. The two follow-ups reused 44,448 and 51,424 tokens respectively. Moving from 32 to 128 reduced the full session time from 92.89 to 58.80 seconds. Both 64-token runs used one additional reasoning token on the final turn, so the table compares cold prefill alone.
+
+### Streaming and memory tradeoffs
+
+We timed a 384-token counting response alone and again with a second request. We sent the 8,192-token prompt after the first visible text from the counter. The counter had to produce the same answer, reasoning and usage both times. The new request had to recover the secret word and share at least one decode step with the counter.
+
+The first trial used separate servers for cold prefill and the streaming test. The second ran both tests on one server per size. Times are means and gaps are maxima across both trials.
+
+| Chunk limit | Counter alone | With arrival | Longest text gap with arrival | Index scratch budget | KV positions | KV positions with MTP |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32 | 3.76 s | 14.26 s | 71 ms | 222 MiB | 910,592 | 654,080 |
+| 64 | 3.76 s | 12.11 s | 85 ms | 439 MiB | 898,560 | 646,400 |
+| **128** | **3.76 s** | **11.22 s** | **133 ms** | **855 MiB** | **875,520** | **631,040** |
+| 256 | 3.78 s | 10.83 s | 234 ms | 1,626 MiB | 832,512 | 602,368 |
+
+Each decode round can wait for a whole prefill chunk. The longest gap between visible text deltas was 10–11 ms when counting alone. At 128, the long cold prompt finished prefill 37.5% sooner than at 32. Doubling again to 256 saved another 4.7 seconds but nearly doubled the longest gap between text deltas. That tradeoff favors 128 for a mix of interactive requests and long prefills.
+
+Scratch is the maximum reservation for two index score buffers during resizing. Actual allocations grow with live context. Fixed memory rose from 37.41 to 37.46 GiB at 128. The last column uses separate startup measurements with the MXFP4 draft and three proposals. All configurations keep the [56 GiB budget](../README.md#memory-budget).
+
+### Session references
+
+Larger chunks can group more assignments to the same expert, changing which projections use tiled arithmetic. Small rounding differences can change subsequent greedy choices. The 128-token run matched the original quick, conversation and long-session traces. Coding, subagent and background responses passed their content checks with different output lengths.
+
+The [128-token reference](../benchmarks/sessions-128.json) uses three target-only trials from `make bench BENCH_ARGS="--record --repeat 3"`. All 51 requests matched across trials. Median cold prefill took 48.70 seconds. The full long session took 58.38 seconds. A separate replay with three MTP proposals matched all 17 requests and scored 106.60.
+
+The session score starts at 100 for each reference. Compare scores only within the same reference. For the [original 32-token reference](../benchmarks/sessions.json), run `make bench BENCH_ARGS="--batch 32"`. Use `--record` for chunk sizes with different traces.
 
 ## Quick measurements
 
@@ -438,7 +486,7 @@ Each invocation saves a timestamped directory under `build/bench/`. It contains 
 
 ## Comparing a change
 
-The default references are [quick.json](../benchmarks/quick.json) and [sessions.json](../benchmarks/sessions.json). The benchmark writes new results under `build/` and leaves the references intact.
+The default references are [quick.json](../benchmarks/quick.json) and [sessions-128.json](../benchmarks/sessions-128.json). See [session references](#session-references) for the original 32-token comparison. The benchmark writes new results under `build/` and leaves the references intact.
 
 ```sh
 # Measure a fresh reference, for example before changing a kernel.

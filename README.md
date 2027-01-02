@@ -37,7 +37,7 @@ With the files under `models/`, use `make serve`. Dotori automatically enables [
 
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
-build/dotori serve --model "$MODEL" --ctx 1048576 --batch 32 --port 8080
+build/dotori serve --model "$MODEL" --ctx 1048576 --batch 128 --port 8080
 ```
 
 In another terminal
@@ -126,7 +126,7 @@ Reasoning is plaintext. Clients and request logs may retain sensitive content. D
 
 During [Codex compaction](docs/sessions.md#context-and-compaction), Dotori can restore omitted definitions from a matching checkpoint. This preserves the prompt prefix while keeping the summary text-only. Restored tokens count toward input usage. Ordinary requests without tools never inherit a catalog.
 
-Dotori saves the recurrent state and convolution history before the final prompt chunk. A matching request restores the longest available checkpoint and processes the remaining tokens for fresh logits. Speculative decoding matches one extra input token already consumed by the draft.
+Dotori saves the recurrent state and convolution history before the final prompt chunk. With caching enabled, Dotori can shorten a chunk to leave at most 32 tokens for the final step. This keeps short tool catalogs and partial pages reusable even with a larger prefill limit. A matching request restores the longest available checkpoint and processes the remaining tokens for fresh logits. Speculative decoding matches one extra input token already consumed by the draft.
 
 Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. Repeating the same continuation refreshes its existing checkpoint. Before saving a speculative continuation, Dotori updates draft KV using the verified target states. A shared decode produces a target-only continuation.
 
@@ -158,6 +158,8 @@ Both API routes share three active slots by default. Use `--slots 1` for serial 
 
 Each iteration processes at most one prompt chunk per prefilling request, then decodes ready sequences together. Requests can join or leave between iterations. Slots have separate page tables and recurrent state. They share model weights, projection scratch space and the page pool.
 
+The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 128 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 256`, independently of `--slots`. Larger chunks improve cold throughput but increase scratch memory and can lengthen pauses in another stream.
+
 The scheduler considers requests that fit and prefers the longest reusable prefix, then the fewest additional pages, then arrival order. A sibling can wait for a common checkpoint. After four bypasses, an older request gets priority over later arrivals. Requests sharing a tool catalog scope stay ordered.
 
 Server logs show `queue_s` through admission, `batched_steps` for shared decode steps and `peak_batch` for the largest decode group. `kv_capacity` counts mapped positions per request and `kv_copies` counts its partial page copies. `kv_stalls` counts pauses while waiting for safe KV growth. `kv_used` and `kv_committed` count occupied and allocated pool pages before release. `kv_evictions` counts checkpoint evictions since startup. Request times overlap, so use wall time for the entire workload.
@@ -170,14 +172,14 @@ Dotori reserves 1 GiB for the host and allows both old and new index score buffe
 
 Each page holds 256 positions across all attention layers, including index keys. A page costs 5 MiB, or 5.625 MiB with MTP. Dotori allocates Metal buffers in segments of up to 16 pages on demand and releases empty segments when requests finish. Growing the pool leaves existing pages in place.
 
-Measured with IQ3_S, three slots and a 32-token prefill chunk on the development Mac.
+Measured with IQ3_S, three slots and the default 128-token prefill limit on the development Mac.
 
 | Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Main only | 37.41 GiB | 20 KiB | 17.37 GiB | 3,557 | 910,592 |
-| MTP, one proposal | 40.74 GiB | 22.5 KiB | 14.10 GiB | 2,567 | 657,152 |
-| MTP, two proposals | 40.77 GiB | 22.5 KiB | 14.07 GiB | 2,562 | 655,872 |
-| MTP, three proposals | 40.80 GiB | 22.5 KiB | 14.04 GiB | 2,555 | 654,080 |
+| Main only | 37.46 GiB | 20 KiB | 16.70 GiB | 3,420 | 875,520 |
+| MTP, one proposal | 40.79 GiB | 22.5 KiB | 13.61 GiB | 2,477 | 634,112 |
+| MTP, two proposals | 40.82 GiB | 22.5 KiB | 13.57 GiB | 2,471 | 632,576 |
+| MTP, three proposals | 40.85 GiB | 22.5 KiB | 13.54 GiB | 2,465 | 631,040 |
 
 These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even during shared decoding. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
 
@@ -192,13 +194,13 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 - A single Metal command buffer runs all proposals and target verification for one round. Each draft winner feeds the next embedding directly on the GPU. When refreshing draft state, earlier verified rows need only their attention keys and values.
 - At 32 or more tokens, routed projections group assignments by expert and reuse their route map for up and down projections. The IQ2 and IQ3 kernels specialize Nano's 768×4096 and 4096×768 projections. Full tiles stage 64 input columns at a time and accumulate two consecutive 16×32 products. Single assignments and shorter chunks use vector products. An expert with 17 assignments uses the same tiled arithmetic for all 17, including the last row.
 - [Other kernels](kernels/nano.metal) handle normalization, convolution, recurrence, sparse selection, attention, expert routing, residual mixing and token selection. During prefill, pairs of query heads share key and value loads for chunks of eight or more tokens. For a single token, each SIMD group scores one key against all 16 heads. A second kernel accumulates values in the same order as prefill. The GPU keeps active sequence state and intermediate activations. The host copies checkpoints through shared memory and detokenizes the selected token IDs.
-- `--batch` controls the maximum prompt chunk (1–256), independently of request concurrency. Use `--batch 1` to compare the vector path against tiled prefill.
+- Use `--batch 1` to compare the vector path against tiled prefill.
 
 ## Benchmarks
 
 Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both start a temporary target-only server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
 
-The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the reference machine. Higher scores mean faster sessions with matching outputs.
+The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the [128-token reference](docs/benchmarking.md#session-references). Higher scores mean faster sessions with matching outputs. Use `make bench BENCH_ARGS="--batch 32"` for the original reference.
 
 See [benchmarking](docs/benchmarking.md) for the measurements, score calculation, workload checks and instructions for comparing builds.
 

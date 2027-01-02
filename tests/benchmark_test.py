@@ -8,7 +8,7 @@ from bench_client import read_stream
 from bench_mtp import check_decode, workloads
 from bench_prefill import interruption
 from bench_sessions import background, long_session, subagents
-from benchmark import Replay, normalize, score, validate
+from benchmark import Replay, default_reference, normalize, score, validate
 
 
 def stream(*events):
@@ -21,6 +21,13 @@ def reply(text):
 
 
 class BenchmarkTest(unittest.TestCase):
+    def test_session_references(self):
+        self.assertEqual(default_reference("sessions", None), default_reference("sessions", 128))
+        for batch in (32, 128):
+            baseline = json.loads(default_reference("sessions", batch).read_text())
+            self.assertIn(f" | batch {batch} | ", baseline["engine"])
+            self.assertEqual(default_reference("quick", batch), default_reference("quick", None))
+
     @patch("bench_prefill.stage")
     def test_prefill_during_decode(self, stage):
         count = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},

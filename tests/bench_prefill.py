@@ -50,9 +50,11 @@ def trial(args, batch, path):
             raise ValueError(f"Long-session checkpoint coverage changed: {cached}")
         solo, pair = interruption(port, log)
     lines = path.read_text().splitlines()
+    engine = next(line for line in lines if line.startswith("Metal:"))
+    if f" | batch {batch} | slots 3 | MTP off" not in engine:
+        raise ValueError(f"Unexpected server configuration for batch {batch}: {engine}")
     memory = next(line for line in lines if line.startswith("Memory:"))
-    return {"engine": next(line for line in lines if line.startswith("Metal:")),
-            "memory": {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", memory)},
+    return {"engine": engine, "memory": {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", memory)},
             "cases": cases, "solo": solo, "overlap": pair}
 
 
@@ -69,6 +71,8 @@ def report(args):
             path = folder / f"trial-{i+1}-batch-{batch}"
             result = trial(args, batch, path.with_suffix(".log"))
             path.with_suffix(".json").write_text(json.dumps(result, indent=2) + "\n")
+            memory = result["memory"]
+            print(f"  Index scratch {memory['index_scratch'] / 2**20:.1f} MiB · {memory['kv_positions']:,} KV positions")
             for name, case in result["cases"].items():
                 first = case["groups"][0]["engine"][0]
                 print(f"  {name:<14} {first['prefill_s']:7.3f}s to first token  {first['prefill_tps']:7.1f} tok/s")
