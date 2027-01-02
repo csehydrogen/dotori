@@ -1,5 +1,6 @@
 // Scalar references for the fixed NemoChonk Nano graph. No GGUF file needed.
 #include "../src/kv_pool.hpp"
+#include "../src/shaders.hpp"
 #include "../src/verification.hpp"
 #include "dotori/gpu.hpp"
 
@@ -7,9 +8,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
-#include <fstream>
 #include <iostream>
-#include <iterator>
 #include <limits>
 #include <numeric>
 #include <random>
@@ -175,10 +174,10 @@ void conv(GPU& g, U n) {
     for (U t = n - 1; t < 3; ++t)
         std::fill_n(saved[t].data, history, -123.f);
     g.launch("causal_conv", {width / 256}, 256,
-             {q, k, v, filter, state, outputs, Arg(n, 0, 1, 0), saved[0], saved[1], saved[2]});
+             {q, k, v, filter, state, outputs, Arg(n, 0, 1, n), saved[0], saved[1], saved[2]});
     for (U t = 0; t < n; ++t) {
         g.launch("causal_conv", {width / 256}, 256,
-                 {q.row(t, n), k.row(t, n), v.row(t, n), filter, step, split.row(t, n), Arg(1, t, 0, 0),
+                 {q.row(t, n), k.row(t, n), v.row(t, n), filter, step, split.row(t, n), Arg(1, t, 0, 1),
                   saved[0], saved[1], saved[2]});
     }
     g.finish();
@@ -208,7 +207,7 @@ void conv(GPU& g, U n) {
         std::swap(step, saved[t - 1]);
         g.launch("causal_conv", {width / 256}, 256,
                  {q.row(t, n, n - t), k.row(t, n, n - t), v.row(t, n, n - t), filter, step,
-                  split.row(t, n, n - t), Arg(n - t, t, 0, 0), saved[0], saved[1], saved[2]});
+                  split.row(t, n, n - t), Arg(n - t, t, 0, n), saved[0], saved[1], saved[2]});
     }
     g.finish();
     for (U i = 0; i < history; ++i) {
@@ -220,7 +219,8 @@ void conv(GPU& g, U n) {
     for (U j = 0; j < 128; ++j)
         outputs[j] = split[j] = 1.e-4f;
     // Only the Q and K heads get normalized. V must not be touched.
-    g.launch("head_l2", {n * 96 * 32 / 256}, 256, {outputs});
+    Array alpha(g, n * heads), beta(g, n * 3 * heads), a(g, heads), dt(g, heads);
+    g.launch("head_l2", {n * 96 * 32 / 256}, 256, {outputs, alpha, beta, a, dt});
     g.finish();
     for (U t = 0; t < n; ++t)
         for (U h = 0; h < width / 128; ++h) {
@@ -234,6 +234,26 @@ void conv(GPU& g, U n) {
         }
 }
 
+void tiled_conv(GPU& g) {
+    // The last tile has just one row, so its output and final history both
+    // need projected inputs from the preceding tile.
+    constexpr U tile = 128, n = 2 * tile + 1;
+    Array q(g, n * 3072), k(g, n * 9216), v(g, n * 4608), filter(g, 4 * width);
+    Array state(g, 3 * width), reference(g, 3 * width), out(g, n * width), serial(g, n * width);
+    std::copy_n(state.data, state.size, reference.data);
+    for (U pos : {0u, n}) {
+        g.launch("causal_conv", {width / 256, 3}, 256,
+                 {q, k, v, filter, state, out, Arg(n, pos, 0, tile), state, state, state});
+        g.launch("causal_conv", {width / 256}, 256,
+                 {q, k, v, filter, reference, serial, Arg(n, pos, 0, n), reference, reference, reference});
+        g.finish();
+        for (U i = 0; i < out.size; ++i)
+            check("causal_conv.tiled", i, out[i], serial[i], 0);
+        for (U i = 0; i < state.size; ++i)
+            check("causal_conv.tiled.state", i, state[i], reference[i], 0);
+    }
+}
+
 void delta(GPU& g, U n) {
     Array f(g, n * width), alpha(g, n * heads), beta(g, n * 3 * heads), a(g, heads), dt(g, heads);
     Array gate(g, n * channels), state(g, state_size), step(g, state_size);
@@ -241,32 +261,35 @@ void delta(GPU& g, U n) {
     Array out(g, n * channels), split(g, n * channels);
     for (U h = 0; h < heads; ++h)
         a[h] = -std::abs(a[h]);
-    // Normalize the synthetic keys and queries independently of head_l2.
-    for (U t = 0; t < n; ++t)
-        for (U h = 0; h < 96; ++h) {
-            auto p = f.data + t * width + h * 128;
-            double norm = std::sqrt(std::inner_product(p, p + 128, p, 0.));
-            for (U j = 0; j < 128; ++j)
-                p[j] /= norm;
-        }
+    alpha[0] = 100.f;
+    alpha[1] = -100.f;
+    std::vector<float> raw_alpha(alpha.data, alpha.data + alpha.size);
+    std::vector<float> raw_beta(beta.data, beta.data + beta.size);
     constexpr Grid grid{state_size / (4 * 256)};
     std::vector<double> ref(state.data, state.data + state_size);
     std::copy_n(state.data, state_size, step.data);
     for (U t = n - 1; t < 3; ++t)
         std::fill_n(saved[t].data, state_size, -123.f);
+    g.launch("head_l2", {n * 96 * 32 / 256}, 256, {f, alpha, beta, a, dt});
     g.launch("delta_product", grid, 256,
-             {f, alpha, beta, a, dt, state, gate, out, Arg(n, 1, 1, 0), saved[0], saved[1], saved[2]});
+             {f, alpha, beta, state, gate, out, Arg(n, 1, 1, 0), saved[0], saved[1], saved[2]});
     for (U t = 0; t < n; ++t) {
         g.launch("delta_product", grid, 256,
-                 {f.row(t, n), alpha.row(t, n), beta.row(t, n), a, dt, step, gate.row(t, n), split.row(t, n),
+                 {f.row(t, n), alpha.row(t, n), beta.row(t, n), step, gate.row(t, n), split.row(t, n),
                   Arg(1, 1, 0, 0), saved[0], saved[1], saved[2]});
     }
     g.finish();
+    for (U i = 0; i < alpha.size; ++i) {
+        double z = raw_alpha[i] + double(dt[i % heads]);
+        check("head_l2.decay", i, alpha[i], std::exp(a[i % heads] * std::log1p(std::exp(z))));
+    }
+    for (U i = 0; i < beta.size; ++i)
+        check("head_l2.beta", i, beta[i], sigmoid(raw_beta[i]));
     auto advance = [&](U t, const float* output, const float* snapshot) {
         for (U r = 0; r < channels; ++r) {
             U h = r / 64;
             double* s = ref.data() + r * 128;
-            double z = alpha[t * heads + h] + double(dt[h]);
+            double z = raw_alpha[t * heads + h] + double(dt[h]);
             double decay = std::exp(a[h] * std::log1p(std::exp(z)));
             for (U j = 0; j < 128; ++j)
                 s[j] *= decay;
@@ -275,7 +298,7 @@ void delta(GPU& g, U n) {
                 auto key = f.data + t * width + 3072 + head * 128;
                 double value = f[t * width + 12288 + head * 64 + r % 64];
                 double error = value - std::inner_product(s, s + 128, key, 0.);
-                double correction = sigmoid(beta[t * 72 + head]) * error;
+                double correction = sigmoid(raw_beta[t * 72 + head]) * error;
                 for (U j = 0; j < 128; ++j)
                     s[j] += key[j] * correction;
             }
@@ -299,7 +322,7 @@ void delta(GPU& g, U n) {
     for (U t = 1; t < n; ++t) {
         std::swap(step, saved[t - 1]);
         g.launch("delta_product", grid, 256,
-                 {f.row(t, n, n - t), alpha.row(t, n, n - t), beta.row(t, n, n - t), a, dt, step,
+                 {f.row(t, n, n - t), alpha.row(t, n, n - t), beta.row(t, n, n - t), step,
                   gate.row(t, n, n - t), split.row(t, n, n - t), Arg(n - t, 1, 0, 0), saved[0], saved[1],
                   saved[2]});
     }
@@ -313,7 +336,7 @@ void delta(GPU& g, U n) {
     // Fresh context with poisoned state, exactly one update.
     std::fill(ref.begin(), ref.end(), 0.);
     g.launch("delta_product", grid, 256,
-             {f, alpha, beta, a, dt, state, gate, out, Arg(1, 0, 0, 0), saved[0], saved[1], saved[2]});
+             {f, alpha, beta, state, gate, out, Arg(1, 0, 0, 0), saved[0], saved[1], saved[2]});
     g.finish();
     advance(0, out.data, state.data);
 }
@@ -487,9 +510,9 @@ void attention(GPU& g, U offset) {
     }
     Array<U> chosen(g, rows * 2048);
     auto selected = select_keys(g, offset, stride, score, chosen);
-    Array paired(g, q.size), decoded(g, q.size), scores(g, rows * 16 * 2048);
+    Array prefilled(g, q.size), decoded(g, q.size), scores(g, rows * 16 * 2048);
     g.launch("causal_mqa", {16, rows}, 256, {q, table, chosen, out, offset});
-    g.launch("prefill_mqa", {8, rows}, 256, {q, table, chosen, paired, offset});
+    g.launch("prefill_mqa", {4, rows}, 256, {q, table, chosen, prefilled, offset});
     g.launch("decode_scores", {(std::min(stride, 2048u) + 7) / 8, rows}, 256,
              {q, table, chosen, scores, offset});
     g.launch("decode_values", {16, rows}, 256, {scores, table, chosen, decoded, offset});
@@ -498,7 +521,7 @@ void attention(GPU& g, U offset) {
     for (auto& segment : segments)
         g.resize(segment, 0);
     for (U i = 0; i < q.size; ++i) {
-        check("prefill_mqa", i, paired[i], out[i], 0);
+        check("prefill_mqa", i, prefilled[i], out[i], 0);
         check("decode_mqa", i, decoded[i], out[i], 0);
     }
     for (U t = 0; t < rows; ++t)
@@ -875,9 +898,7 @@ void sampling(GPU& g) {
 } // namespace
 
 int main(int argc, char** argv) try {
-    std::ifstream source(argc > 1 ? argv[1] : "kernels/nano.metal");
-    if (!source) throw std::runtime_error("Cannot open nano.metal");
-    GPU gpu(std::string(std::istreambuf_iterator<char>(source), {}));
+    GPU gpu(nano_shader(argc > 1 ? argv[1] : "kernels/nano.metal"));
     residual(gpu);
     norm(gpu);
     moe(gpu);
@@ -885,6 +906,7 @@ int main(int argc, char** argv) try {
         conv(gpu, n);
         delta(gpu, n);
     }
+    tiled_conv(gpu);
     attention(gpu, 0);
     attention(gpu, 510);
     attention(gpu, 2047);

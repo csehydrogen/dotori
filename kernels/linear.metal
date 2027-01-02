@@ -2,6 +2,10 @@
 // Load iq_tables.metal before this file. All dispatches use 128 threads.
 // P = (columns, rows, tokens, GGUF type), E = (routes per token or 0, input routed).
 // Rows in the packed bank are [expert][output][input]. Only temporaries are expanded.
+#define DOTORI_LINEAR_ABI 2
+#if DOTORI_HOST_ABI != DOTORI_LINEAR_ABI
+#error Incompatible linear.metal ABI. Use the kernels shipped with this binary.
+#endif
 #include <metal_stdlib>
 #include <metal_tensor>
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
@@ -451,13 +455,14 @@ template [[host_name("dotori_mixer3")]] kernel decltype(mixer_kernel<3>) mixer_k
 template [[host_name("dotori_mixer4")]] kernel decltype(mixer_kernel<4>) mixer_kernel<4>;
 
 // Each record in the transient routing map holds the expert number, the
-// number of rows, and up to 16 original token-route indices. Assignment
+// number of rows, and up to M original token-route indices. Assignment
 // order is intentionally unspecified. The final store restores caller order.
 // Dispatch one group of 128 threads. Scratch (uint32 words):
-// 1 + 18 * min(assignments, 512 + ceil(assignments / 16)).
-kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
-                                device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
-                                device uint *map [[buffer(6)]], uint t [[thread_index_in_threadgroup]]) {
+// 1 + (M + 2) * min(assignments, 512 + ceil(assignments / M)).
+template <uint M>
+kernel void group_routes(constant uint4 &p [[buffer(3)]],
+                         device const uint *ids [[buffer(4)]], constant uint2 &e [[buffer(5)]],
+                         device uint *map [[buffer(6)]], uint t [[thread_index_in_threadgroup]]) {
     threadgroup atomic_uint counts[512];
     threadgroup uint start[512];
     threadgroup atomic_uint tiles;
@@ -471,12 +476,12 @@ kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
     for (uint id = t; id < 512; id += 128) {
         uint m = atomic_load_explicit(counts + id, memory_order_relaxed);
         if (m == 0) continue;
-        uint first = atomic_fetch_add_explicit(&tiles, (m + 15) / 16, memory_order_relaxed);
+        uint first = atomic_fetch_add_explicit(&tiles, (m + M - 1) / M, memory_order_relaxed);
         start[id] = first;
-        for (uint j = 0; j < m; j += 16) {
-            uint offset = 1 + (first + j / 16) * 18;
+        for (uint j = 0; j < m; j += M) {
+            uint offset = 1 + (first + j / M) * (M + 2);
             map[offset] = id;
-            map[offset + 1] = min(m - j, 16u);
+            map[offset + 1] = min(m - j, M);
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -484,9 +489,11 @@ kernel void dotori_group_routes(constant uint4 &p [[buffer(3)]],
     for (uint i = t; i < n; i += 128) {
         uint id = ids[i];
         uint j = atomic_fetch_sub_explicit(counts + id, 1u, memory_order_relaxed) - 1;
-        map[3 + (start[id] + j / 16) * 18 + j % 16] = i;
+        map[3 + (start[id] + j / M) * (M + 2) + j % M] = i;
     }
 }
+template [[host_name("dotori_group_routes")]] kernel decltype(group_routes<16>) group_routes<16>;
+template [[host_name("dotori_group_routes32")]] kernel decltype(group_routes<32>) group_routes<32>;
 
 namespace dotlinear {
 
@@ -635,68 +642,112 @@ inline void dense(device const uchar *w, device const float *x, device float *y,
     op.run(a, b, c);
 }
 
-// Full IQ tiles use 64 consecutive columns per load. The 128 threads form
-// 16 sets of eight, one per assignment. Each set unpacks two output rows
-// and stages one input row. Both 32-column products retain their original
-// accumulation order, with one pair of barriers around the two products.
-template <Format F>
+inline float routed_activation(float value) {
+    float a = 16.f * tanh(max(value, 0.f) / 16.f);
+    return a * a;
+}
+
+// The 128 threads stage 16 assignments at a time. Large batches process
+// twice as many assignments and channels with the same two K32 products.
+// Only the wider tiles handle the pair of expert projections together.
+template <Format F, uint M = 16>
 inline void iq_tile(device const uchar *w, device const float *x, device float *y, uint4 p, uint2 e,
                     device const uint *tile, uint row, uint tid, bool single, threadgroup float *arena) {
     using namespace mpp::tensor_ops;
+    constexpr uint N = M * 2;
     const uint expert = tile[0];
     const uint n = tile[1];
     if (single) {
         const uint flat = tile[2];
         const uint token = e.y ? flat : flat / e.x;
-        decode_rows<F,8,1>(w, reinterpret_cast<device const float4 *>(x), y, p, token, flat,
-                           expert, row + (tid/32)*8, tid%32);
+        // Both directions of a true singleton use FP32 inputs. Keep that
+        // row in full precision even when the other experts use half panels.
+        for (uint offset = 0; offset < N; offset += 32) {
+            const uint first = row + offset + (tid/32)*8;
+            decode_rows<F,8,1>(w, reinterpret_cast<device const float4 *>(x), y, p, token, flat,
+                               expert, first, tid%32);
+            if (M == 32 && !e.y && tid%32 == 0) {
+                auto out = y + ulong(flat)*p.y + first;
+                for (uint i = 0; i < 8; ++i) out[i] = routed_activation(out[i]);
+            }
+        }
         return;
     }
 
     const uint r = tid / 8;
     const uint part = 8 * (tid % 4);
     const uint panel = (tid / 4) % 2;
-    const uint flat = r < n ? tile[2 + r] : 0;
-    const uint token = e.y ? flat : flat / e.x;
+    uint tokens[M / 16];
+    for (uint j = 0; j < M / 16; ++j) {
+        const uint index = r + j * 16;
+        const uint flat = index < n ? tile[2 + index] : 0;
+        tokens[j] = e.y ? flat : flat / e.x;
+    }
     const uint step = stride(p.x, F);
     w += (ulong(expert)*p.y + row + r)*step;
-    x += ulong(token)*p.x;
-    // Two 32x32 weight tiles and two 16x32 activation tiles fit in 6 KiB.
+    // Two panels occupy 6 KiB for M=16, 12 KiB for M=32.
     auto scratch = reinterpret_cast<threadgroup half *>(arena);
-    constexpr uint weight_count = 32 * 32;
-    constexpr uint span = weight_count + 16 * 32;
+    constexpr uint weight_count = N * 32;
+    constexpr uint span = weight_count + M * 32;
     constexpr uint half_rows = 16 * 32 / 4; // 16 rows in half4 units
     auto dst = reinterpret_cast<threadgroup half4 *>(scratch + panel*span + r*32 + part);
     auto input = dst + weight_count / 4;
-    auto a0 = tensor(scratch + weight_count, dextents<int,2>(32,16));
-    auto b0 = tensor(scratch, dextents<int,2>(32,32));
-    auto a1 = tensor(scratch + span + weight_count, dextents<int,2>(32,16));
-    auto b1 = tensor(scratch + span, dextents<int,2>(32,32));
-    constexpr auto problem = matmul2d_descriptor(16,32,32,false,true,false,
+    auto a0 = tensor(scratch + weight_count, dextents<int,2>(32,M));
+    auto b0 = tensor(scratch, dextents<int,2>(32,N));
+    auto a1 = tensor(scratch + span + weight_count, dextents<int,2>(32,M));
+    auto b1 = tensor(scratch + span, dextents<int,2>(32,N));
+    constexpr auto problem = matmul2d_descriptor(M,N,32,false,true,false,
                                                  matmul2d_descriptor::mode::multiply_accumulate);
     matmul2d<problem, execution_simdgroups<4>> op;
     auto partial = op.template get_destination_cooperative_tensor<decltype(a0),decltype(b0),float>();
     #pragma clang loop unroll_count(2)
     for (uint k = 0; k < p.x; k += 64) {
         const uint col = k + panel*32 + part;
-        for (uint j = 0; j < 2; j++) {
+        for (uint j = 0; j < N / 16; j++) {
             const Octet v = unpack(w + j*16*step, col, p.x, F);
             dst[j*half_rows] = half4(v.lo);
             dst[j*half_rows + 1] = half4(v.hi);
         }
-        auto in = reinterpret_cast<device const float4 *>(x + col);
-        input[0] = r < n ? half4(in[0]) : half4(0);
-        input[1] = r < n ? half4(in[1]) : half4(0);
+        for (uint j = 0; j < M / 16; ++j) {
+            auto src = x + ulong(tokens[j])*p.x;
+            auto dest = input + j*half_rows;
+            const bool valid = r + j*16 < n;
+            if (M == 32 && e.y) {
+                auto in = reinterpret_cast<device const half4 *>(src) + col/4;
+                dest[0] = valid ? in[0] : half4(0);
+                dest[1] = valid ? in[1] : half4(0);
+            } else {
+                auto in = reinterpret_cast<device const float4 *>(src + col);
+                dest[0] = valid ? half4(in[0]) : half4(0);
+                dest[1] = valid ? half4(in[1]) : half4(0);
+            }
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         op.run(a0, b0, partial);
         op.run(a1, b1, partial);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    auto c = tensor(arena, dextents<int,2>(32,16));
-    partial.store(c);
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    for (uint j = tid/32; j < n; j += 4)
-        y[ulong(tile[2+j])*p.y + row + tid%32] = arena[j*32 + tid%32];
+    if constexpr (M == 32) {
+        // Scatter the accumulator directly. The down projection always
+        // consumes these activations as half. Round at the producer, after
+        // the FP32 nonlinearity, and retain the original row stride.
+        #pragma clang loop unroll(full)
+        for (ushort i = 0; i < partial.get_capacity(); ++i) {
+            if (!partial.is_valid_element(i)) continue;
+            auto ij = partial.get_multidimensional_index(i);
+            if (uint(ij[1]) >= n) continue;
+            auto out = y + ulong(tile[2 + ij[1]])*p.y;
+            const uint channel = row + ij[0];
+            if (e.y) out[channel] = partial[i];
+            else reinterpret_cast<device half *>(out)[channel] = half(routed_activation(partial[i]));
+        }
+    } else {
+        auto c = tensor(arena, dextents<int,2>(32,16));
+        partial.store(c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = tid/32; j < n; j += 4)
+            y[ulong(tile[2+j])*p.y + row + tid%32] = arena[j*32 + tid%32];
+    }
 }
 
 // Give the compiler constant strides, loop bounds and routing mode for Nano's
@@ -712,6 +763,37 @@ inline void routed_iq(device const uchar *w, device const float *x, device float
 }
 
 } // namespace dotlinear
+
+// Expand a quantized weight matrix once for the whole prompt chunk. Store the
+// activations directly after it with the same precision used by full_tile.
+kernel void dotori_pack_dense(device const uchar *w [[buffer(0)]], device const float4 *x [[buffer(1)]],
+                              device half4 *out [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                              uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    const uint col = (g.x * 128 + tid) * 8;
+    if (col >= p.x) return;
+    const uint i = (g.y * p.x + col) / 4;
+    if (g.y >= p.y) {
+        const uint j = i - (p.x * p.y) / 4;
+        out[i] = half4(x[j]);
+        out[i+1] = half4(x[j+1]);
+    } else {
+        auto v = dotlinear::unpack(w + g.y * dotlinear::stride(p.x, p.w), col, p.x, p.w);
+        out[i] = half4(v.lo);
+        out[i+1] = half4(v.hi);
+    }
+}
+
+kernel void dotori_gemm_half(device half *w [[buffer(0)]], device float *y [[buffer(1)]],
+                             constant uint4 &p [[buffer(2)]], uint2 g [[threadgroup_position_in_grid]]) {
+    using namespace mpp::tensor_ops;
+    auto x = w + p.x*p.y;
+    auto a = tensor(x, dextents<int,2>(p.x,p.z)).slice(0,g.y*64);
+    auto b = tensor(w, dextents<int,2>(p.x,p.y)).slice(0,g.x*64);
+    auto c = tensor(y, dextents<int,2>(p.y,p.z)).slice(g.x*64,g.y*64);
+    constexpr auto problem = matmul2d_descriptor(64,64,static_cast<int>(dynamic_extent),false,true,false);
+    matmul2d<problem, execution_simdgroups<4>> op;
+    op.run(a, b, c);
+}
 
 // Grid shape (ceil(rows / 32), ceil(tokens / 32), max(routes, 1)).
 // If the caller skips grouping, routed rows can involve different experts.
@@ -775,4 +857,24 @@ kernel void dotori_gemm_routed(device const uchar *w [[buffer(0)]], device const
         return;
     }
     dotlinear::panel<16>(w, x, y, p, e, tile[0], row, 0, tile[1], tile+2, tid, arena);
+}
+
+// Nano prefill uses this kernel for both projections with one routing map.
+// A one-row remainder of a busy expert still consumes half activations.
+kernel void dotori_expert_pair(device const uchar *w [[buffer(0)]], device const float *x [[buffer(1)]],
+                               device float *y [[buffer(2)]], constant uint4 &p [[buffer(3)]],
+                               constant uint2 &e [[buffer(5)]], device const uint *map [[buffer(6)]],
+                               uint2 g [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
+    if (g.y >= map[0]) return;
+    using namespace dotlinear;
+    alignas(8) threadgroup float arena[3072];
+    device const uint *tile = map + 1 + 34*g.y;
+    const bool single = tile[1] == 1 && (g.y == 0 || tile[0] != tile[-34]);
+    const uint row = 64*g.x;
+    switch (p.w) {
+        case IQ3S:   return iq_tile<IQ3S,32>(w,x,y,p,e,tile,row,tid,single,arena);
+        case IQ3XXS: return iq_tile<IQ3XXS,32>(w,x,y,p,e,tile,row,tid,single,arena);
+        case IQ2S:   return iq_tile<IQ2S,32>(w,x,y,p,e,tile,row,tid,single,arena);
+        case IQ2XXS: return iq_tile<IQ2XXS,32>(w,x,y,p,e,tile,row,tid,single,arena);
+    }
 }

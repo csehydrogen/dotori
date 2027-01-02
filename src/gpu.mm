@@ -71,6 +71,8 @@ GPU::GPU(const std::string& source) : impl(std::make_unique<Impl>()) {
         MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
         opts.languageVersion = MTLLanguageVersion4_0;
         opts.mathMode = MTLMathModeSafe;
+        // Bump with the shader versions when bindings or dispatch layouts change.
+        opts.preprocessorMacros = @{@"DOTORI_HOST_ABI" : @2};
         NSError* err = nil;
         NSString* code = [[NSString alloc] initWithBytes:source.data()
                                                   length:source.size()

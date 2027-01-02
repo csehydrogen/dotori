@@ -10,6 +10,8 @@ make bench BENCH_ARGS="--repeat 3"
 
 Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Both suites start with the main model alone, even with an adjacent draft. Adding `MTP=/path/to/draft.gguf` repeats the suite with speculative decoding.
 
+See the [M5 Max comparison](metal-comparison.md) for the latest Dotori scores, measurements of four other engines and the prefill kernel changes.
+
 The historical measurements below use the original 32-token reference unless specified. The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
 
 ## Prefill chunk size
@@ -20,7 +22,9 @@ The 2,048-token default reached 99.6% of the fastest measured long-prompt throug
 
 ### Dense projection tile order
 
-The [dense kernel](../kernels/linear.metal) still multiplies 32×32 tiles. For chunks wider than 1,024 rows it groups the input into bands of 32 token tiles. Within each band, neighboring threadgroups process successive token tiles for the same output block. This limits the active input region to 12 MiB for a 3,072-column FP32 projection, even when its full input spans hundreds of MiB.
+The [general dense kernel](../kernels/linear.metal) multiplies 32×32 tiles. For chunks wider than 1,024 rows it groups the input into bands of 32 token tiles. Within each band, neighboring threadgroups process successive token tiles for the same output block. This limits the active input region to 12 MiB for a 3,072-column FP32 projection, even when its full input spans hundreds of MiB.
+
+The sweep below predates the [64×64 path](metal-comparison.md#what-changed-in-dotori) for eligible projections of at least 512 tokens.
 
 The last band can be shorter. Only live tiles participate in the permutation. The [GPU tests](../tests/linear.cpp) compare every output bit with the original order on slices of up to 1,024 rows. They include partial rows and columns, padded grids and a 49,152-row projection.
 

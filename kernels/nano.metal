@@ -1,5 +1,9 @@
 // NemoChonk Nano text graph. All sequence and activation tensors are token-major.
 // A reduction here always uses 256 threads, eight SIMD groups on Apple GPUs.
+#define DOTORI_NANO_ABI 2
+#if DOTORI_HOST_ABI != DOTORI_NANO_ABI
+#error Incompatible nano.metal ABI. Use the kernels shipped with this binary.
+#endif
 #include <metal_stdlib>
 using namespace metal;
 
@@ -122,19 +126,27 @@ kernel void merge10(device const float* x [[buffer(0)]], device const float* w [
     out[i] = v;
 }
 
-// Each thread owns one depthwise channel and carries its 3-token history
-// through the whole microbatch. During verification, a rejection at proposal
-// t restores the state after row t. The final state stays in the live buffer.
+// Each time tile can reconstruct its incoming history directly from the
+// projections. Only tile zero accesses the persistent state, both for the
+// incoming history and for the final three inputs of the entire span.
+inline float3 conv_history(device const float* x, uint stride, uint end) {
+    return float3(x[(end - 3) * stride], x[(end - 2) * stride], x[(end - 1) * stride]);
+}
 kernel void causal_conv(device const float* q [[buffer(0)]], device const float* k [[buffer(1)]],
                         device const float* v [[buffer(2)]], device const float* w [[buffer(3)]],
                         device float* history [[buffer(4)]], device float* features [[buffer(5)]],
                         constant uint4& cfg [[buffer(6)]], device float* saved0 [[buffer(7)]],
                         device float* saved1 [[buffer(8)]], device float* saved2 [[buffer(9)]],
-                        uint j [[thread_position_in_grid]]) {
-    float3 h = cfg.y ? float3(history[3 * j], history[3 * j + 1], history[3 * j + 2]) : float3(0);
+                        uint2 tid [[thread_position_in_grid]]) {
+    const uint j = tid.x, begin = tid.y * cfg.w, end = min(cfg.x, begin + cfg.w);
+    device const float* input = j < 3072 ? q + j : j < 12288 ? k + (j - 3072) : v + (j - 12288);
+    const uint stride = j < 3072 ? 3072 : j < 12288 ? 9216 : 4608;
+    float3 h = 0.f;
+    if (begin) h = conv_history(input, stride, begin);
+    else if (cfg.y) h = float3(history[3 * j], history[3 * j + 1], history[3 * j + 2]);
     const float4 filter = float4(w[4 * j], w[4 * j + 1], w[4 * j + 2], w[4 * j + 3]);
-    for (uint t = 0; t < cfg.x; t++) {
-        float x = j < 3072 ? q[t * 3072 + j] : j < 12288 ? k[t * 9216 + j - 3072] : v[t * 4608 + j - 12288];
+    for (uint t = begin; t < end; t++) {
+        float x = input[t * stride];
         float u = dot(float4(h, x), filter);
         features[t * 16896 + j] = u / (1.f + exp(-u));
         h = float3(h.yz, x);
@@ -145,11 +157,15 @@ kernel void causal_conv(device const float* q [[buffer(0)]], device const float*
             saved[3 * j + 2] = h.z;
         }
     }
+    if (begin) return;
+    if (end < cfg.x) h = conv_history(input, stride, cfg.x);
     history[3 * j] = h.x;
     history[3 * j + 1] = h.y;
     history[3 * j + 2] = h.z;
 }
-kernel void head_l2(device float* features [[buffer(0)]], uint row [[thread_position_in_grid]],
+kernel void head_l2(device float* features [[buffer(0)]], device float* alpha [[buffer(1)]],
+                    device float* beta [[buffer(2)]], device const float* a [[buffer(3)]],
+                    device const float* dt [[buffer(4)]], uint row [[thread_position_in_grid]],
                     uint lane [[thread_index_in_simdgroup]]) {
     uint head = row / 32;
     uint p = (head / 96) * 16896 + (head % 96) * 128 + 4 * lane;
@@ -157,28 +173,37 @@ kernel void head_l2(device float* features [[buffer(0)]], uint row [[thread_posi
     x *= rsqrt(simd_sum(dot(x, x)) + 1.e-6f);
     for (uint j = 0; j < 4; j++)
         features[p + j] = x[j];
+
+    // Transform each scalar once before all 64 value channels read it.
+    // Use the first three SIMD groups of each token's 96 groups.
+    uint t = head / 96, i = row % (96 * 32);
+    if (i < 24) {
+        float z = alpha[t * 24 + i] + dt[i];
+        alpha[t * 24 + i] = exp(a[i] * (max(z, 0.f) + log(1.f + exp(-abs(z)))));
+    } else if (i < 96) {
+        uint idx = t * 72 + i - 24;
+        beta[idx] = 1.f / (1.f + exp(-beta[idx]));
+    }
 }
 
 // One SIMD group owns one value channel of one head's rectangular 64 x 128 state.
 // Each token applies decay once, then three successive delta updates.
-kernel void delta_product(device const float* features [[buffer(0)]], device const float* alpha [[buffer(1)]],
-                          device const float* beta [[buffer(2)]], device const float* a [[buffer(3)]],
-                          device const float* dt [[buffer(4)]], device float4* state [[buffer(5)]],
-                          device const float* gate [[buffer(6)]], device float* out [[buffer(7)]],
-                          constant uint4& cfg [[buffer(8)]], device float4* saved0 [[buffer(9)]],
-                          device float4* saved1 [[buffer(10)]], device float4* saved2 [[buffer(11)]],
+kernel void delta_product(device const float* features [[buffer(0)]], device const float* decay [[buffer(1)]],
+                          device const float* beta [[buffer(2)]], device float4* state [[buffer(3)]],
+                          device const float* gate [[buffer(4)]], device float* out [[buffer(5)]],
+                          constant uint4& cfg [[buffer(6)]], device float4* saved0 [[buffer(7)]],
+                          device float4* saved1 [[buffer(8)]], device float4* saved2 [[buffer(9)]],
                           uint i [[thread_position_in_grid]], uint lane [[thread_index_in_simdgroup]]) {
     uint r = i / 32, h = r / 64;
     float4 s = cfg.y ? state[i] : float4(0.f);
     for (uint t = 0; t < cfg.x; t++) {
         uint p = t * 16896;
-        float z = alpha[t * 24 + h] + dt[h];
-        s *= exp(a[h] * (max(z, 0.f) + log(1.f + exp(-abs(z)))));
+        s *= decay[t * 24 + h];
         for (uint j = 0; j < 3; j++) {
             uint head = j * 24 + h;
             float4 k = ((device const float4*)features)[(p + 3072) / 4 + head * 32 + lane];
             float v = features[p + 12288 + head * 64 + r % 64];
-            float b = 1.f / (1.f + exp(-beta[t * 72 + head]));
+            float b = beta[t * 72 + head];
             s += k * (b * (v - simd_sum(dot(k, s))));
         }
         if (cfg.z && t + 1 < cfg.x) {
@@ -424,16 +449,34 @@ kernel void prefill_select_keys(device const float4* q [[buffer(0)]], device con
 // Preserve the reduction order across prefill, single-token and batched decode.
 template <typename T>
 inline T mqa_softmax(threadgroup T* logits, uint n, uint i, threadgroup T* tmp) {
-    T high = -INFINITY, sum = 0;
-    for (uint a = i; a < n; a += 256)
+    // Four heads fill the entire 32 KiB. Save the first row of scores in
+    // registers so both reductions can borrow the first eight slots.
+    constexpr bool packed = is_same_v<T, float4>;
+    constexpr uint start = packed ? 256 : 0;
+    T first = -INFINITY;
+    if constexpr (packed) {
+        if (i < n) first = logits[i];
+    }
+    T high = first, sum = 0;
+    for (uint a = i + start; a < n; a += 256)
         high = max(high, logits[a]);
     high = max256(high, i, tmp);
-    for (uint a = i; a < n; a += 256) {
+    if constexpr (packed) {
+        first = exp(first - high);
+        sum = first;
+    }
+    for (uint a = i + start; a < n; a += 256) {
         T u = exp(logits[a] - high);
         logits[a] = u;
         sum += u;
     }
-    return total256(sum, i, tmp);
+    sum = total256(sum, i, tmp);
+    if constexpr (packed) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (i < n) logits[i] = first;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    return sum;
 }
 
 // A few queries have only 16 heads each. Spread their keys across the GPU:
@@ -483,25 +526,31 @@ kernel void decode_values(device const float* scores [[buffer(0)]], device const
     result[h * 256 + i] = acc / sum;
 }
 
-// Prefill uses float2 to share each KV read across adjacent query heads.
+// Prefill shares each KV read across four adjacent query heads.
 // Keep the scalar reduction order in each component, including the value sum.
 template <typename T>
 inline void mqa_head(device const float* queries, device const KVPage* table,
                      device const uint* chosen, device float* result,
                      uint pos, uint2 tile, uint i, threadgroup T* logits, threadgroup T* tmp) {
-    constexpr bool paired = is_same_v<T, float2>;
+    constexpr bool grouped = is_same_v<T, float4>;
     uint t = tile.y, n = min(pos + 1, 2048u);
-    uint qidx = (16 * t + tile.x * (paired ? 2 : 1)) * 256;
+    uint qidx = (16 * t + tile.x * (grouped ? 4 : 1)) * 256;
     uint l = i % 32;
+    T query[8];
+    #pragma clang loop unroll(full)
+    for (uint d = 0; d < 8; ++d) {
+        uint p = qidx + l + 32 * d;
+        query[d] = queries[p];
+        if constexpr (grouped)
+            query[d].yzw = float3(queries[p + 256], queries[p + 512], queries[p + 768]);
+    }
     for (uint a = i / 32; a < n; a += 8) {
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
         device const float* keys = table[j >> 8].layer->k[j & 255];
         T accum = 0;
-        for (uint d = l; d < 256; d += 32) {
-            T q = queries[qidx + d];
-            if constexpr (paired) q.y = queries[qidx + 256 + d];
-            accum += q * keys[d];
-        }
+        #pragma clang loop unroll(full)
+        for (uint d = 0; d < 8; ++d)
+            accum += query[d] * keys[l + 32 * d];
         T score = simd_sum(accum) * 0.0625f;
         if (l == 0) logits[a] = score;
     }
@@ -513,9 +562,11 @@ inline void mqa_head(device const float* queries, device const KVPage* table,
         uint j = pos < 2048 ? a : chosen[t * 2048 + a];
         acc += logits[a] * table[j >> 8].layer->v[j & 255][i];
     }
-    if constexpr (paired) {
+    if constexpr (grouped) {
         result[qidx + i] = acc.x / sum.x;
         result[qidx + 256 + i] = acc.y / sum.y;
+        result[qidx + 512 + i] = acc.z / sum.z;
+        result[qidx + 768 + i] = acc.w / sum.w;
     } else {
         result[qidx + i] = acc / sum;
     }
@@ -525,8 +576,8 @@ kernel void prefill_mqa(device const float* queries [[buffer(0)]], device const 
                         device const uint* chosen [[buffer(2)]], device float* result [[buffer(3)]],
                         constant uint& offset [[buffer(4)]],
                         uint2 tile [[threadgroup_position_in_grid]], uint i [[thread_index_in_threadgroup]]) {
-    threadgroup float2 logits[2048], tmp[8];
-    mqa_head(queries, table, chosen, result, offset + tile.y, tile, i, logits, tmp);
+    threadgroup float4 logits[2048];
+    mqa_head(queries, table, chosen, result, offset + tile.y, tile, i, logits, logits);
 }
 
 kernel void causal_mqa(device const float* queries [[buffer(0)]], device const KVPage* table [[buffer(1)]],

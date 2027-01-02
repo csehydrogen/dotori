@@ -94,6 +94,27 @@ inline Buffer exact_bf16(GPU& gpu, Buffer f32) {
     return packed;
 }
 
+constexpr uint32_t packed_min_rows = 512;
+
+// Reuse an idle activation buffer for one dense projection. Quantized
+// weights are normally unpacked by every 32-token tile. With enough rows
+// it pays to unpack once and let MPP stream both matrices from device memory.
+inline bool packed_projection(GPU& gpu, Buffer weights, Buffer x, Buffer y, Buffer scratch, uint32_t cols,
+                              uint32_t rows, uint32_t n, uint32_t type) {
+    // Q4_K and unquantized formats retain their existing precision.
+    if (n < packed_min_rows || cols % 256 || rows % 64 || type == 12 || (type != 8 && !decode_format(type)))
+        return false;
+    const size_t bytes = size_t(rows + n) * cols * sizeof(uint16_t);
+    if (bytes > scratch.bytes) return false;
+    if (x.bytes < 4ull * n * cols || y.bytes < 4ull * n * rows)
+        throw std::logic_error("projection scratch buffer too small");
+    auto packed = scratch.slice(0, bytes);
+    Arg p(cols, rows, n, type);
+    gpu.launch("dotori_pack_dense", {(cols + 1023) / 1024, rows + n}, 128, {weights, x, packed, p});
+    gpu.launch("dotori_gemm_half", {rows / 64, (n + 63) / 64}, 128, {packed, y, p});
+    return true;
+}
+
 struct MixerProjection {
     Buffer weights, output;
     uint32_t rows = 0, type = 0;
