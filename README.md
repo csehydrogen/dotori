@@ -213,9 +213,9 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 
 Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both start a temporary target-only server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
 
-The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the [2,048-token reference](docs/benchmarking.md#session-references). Higher scores mean faster sessions with matching outputs. Use `make bench BENCH_ARGS="--batch 32"` or `make bench BENCH_ARGS="--batch 128"` to replay earlier references.
+The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the [2,048-token reference](docs/benchmarking.md#session-references). Higher scores mean faster sessions with matching traces. Use `make bench BENCH_ARGS="--batch 32"` or `make bench BENCH_ARGS="--batch 128"` to replay the corresponding smaller-chunk references.
 
-See [benchmarking](docs/benchmarking.md) for the measurements, score calculation, workload checks and instructions for comparing builds.
+See [benchmarking](docs/benchmarking.md) for the score calculation and workload checks. The [tiled prefill comparison](docs/metal-comparison.md#tiled-prefill-on-the-m5-max) reports timings for work that matched across engine versions.
 
 ## Tests and provenance
 

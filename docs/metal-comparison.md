@@ -4,14 +4,87 @@ We ran each engine separately on the same 40-core GPU in an Apple M5 Max Mac Stu
 Every run used the same 39,965,122,144-byte `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` target.
 Drafts, cache precision, scheduling and compute precision differed by engine.
 
-## Session replay
+## Tiled prefill on the M5 Max
+
+The starting point was Dotori after [PR 15](https://github.com/csehydrogen/dotori/pull/15).
+Both builds used the same GGUF, three slots and 2,048-token chunks as the [previous comparison](#previous-session-replay).
+The target runs alone unless a draft is listed.
+Each cold request had 44,450 uncached input tokens and produced 28 tokens.
+All three long-session turns matched the previous trace, including the reasoning counts.
+The following turns reused 44,448 and 51,424 tokens.
+
+| Engine | Cold prefill | Long session | Cold throughput |
+| --- | ---: | ---: | ---: |
+| Before | 25.71 s | 31.67 s | 1,729 tokens/s |
+| Tiled | 15.66 s | 19.69 s | 2,838 tokens/s |
+| Before with MTP | 26.74 s | 32.52 s | 1,662 tokens/s |
+| Tiled with MTP | 15.93 s | 19.67 s | 2,791 tokens/s |
+
+The tiled target-only figures are medians of three fresh runs. The other figures are single runs.
+Cold prefill dropped 39.1% and the long session dropped 37.8% without MTP.
+On the [same cold prompt](#other-engines), Splash took 8.70 seconds with its default precision settings.
+Its throughput advantage fell from 2.95× to 1.80×.
+
+The new [2,048-token reference](../benchmarks/sessions-tiled-2048.json) fixes a score of 100 for these traces.
+A separate replay scored 99.36 without MTP and 111.81 with three draft proposals.
+Both replays matched all 17 requests.
+
+Small rounding differences changed greedy choices on the other four sessions.
+For example, the coding session generated 311 tokens across four turns, down from 403.
+The benchmark correctly rejected the previous reference at the first conversation turn.
+A change in total session score across these references would mix runtime changes with changes in generated work.
+
+### Fixed work
+
+All four quick workloads matched the original reference. Each row reports one run per version, with caching and MTP disabled.
+
+| Input → output | Before | Tiled |
+| --- | ---: | ---: |
+| 512 → 256 | 2.76 s | 2.71 s |
+| 2,048 → 128 | 2.25 s | 1.96 s |
+| 4,096 → 128 | 3.31 s | 2.62 s |
+| 3 × 512 → 128 | 2.85 s | 2.66 s |
+
+### GPU timings
+
+Separate instrumented runs on the same cold prompt captured Metal encoder boundaries.
+Time shared by overlapping encoders was split evenly.
+Each row includes operations fused into that stage.
+The table uses one run per implementation and excludes loading and warm-up.
+The instrumented trial preceded the final bounds checks and the startup check for Metal's tensor layout.
+The Splash column uses its default precision settings.
+
+| Stage | Before | Tiled | Splash 1.9.3 |
+| --- | ---: | ---: | ---: |
+| Apply sparse attention | 4.35 s | 0.89 s | 0.27 s |
+| Score and select keys | 2.19 s | 0.66 s | 0.14 s |
+| Routed and shared experts, grouping and combination | 8.73 s | 6.81 s | 3.68 s |
+| Q4_K outside the expert group | 2.86 s | 0.72 s | 0.61 s |
+| Other dense work, including router and latent projections | 4.29 s | 4.34 s | 3.09 s |
+| Recurrent convolution, normalization and delta updates | 2.09 s | 1.43 s | 0.63 s |
+| Residual stream mixing | 0.87 s | 0.61 s | 0.25 s |
+| **Complete instrumented prefill** | **25.53 s** | **15.70 s** | **8.89 s** |
+
+The total includes smaller operations and time outside the measured GPU intervals.
+The expert layers account for 3.13 seconds of the 6.81-second gap between the two instrumented engines.
+Splash uses INT8 on eligible activations, KV and index scores.
+Dotori retains FP32 KV and index scoring, with FP16 operands and FP32 accumulation for packed Q4_K projections.
+The [projection tests](../tests/linear.cpp) check Q4_K against FP32 with 0.1% bounds on relative RMS and peak error.
+The routed expert fixtures require bitwise agreement.
+The [graph tests](../tests/core.cpp) cover sparse selection, causal attention, extreme logits, residual transitions, recurrent state and rollback.
+
+These kernels use the strategies described in Splash's [attention](https://github.com/incoai/splash/blob/1.9.3/runtime/metal/kernels/common/token_attention_tile.h), [indexer](https://github.com/incoai/splash/blob/1.9.3/runtime/metal/kernels/shared/token_indexer.metal), [expert projections](https://github.com/incoai/splash/blob/1.9.3/runtime/metal/kernels/common/moe_matrix_tile.h) and [delta recurrence](https://github.com/incoai/splash/blob/1.9.3/runtime/metal/kernels/common/delta_blocks.h).
+Dotori reuses its existing FP32 pages and feed-forward workspace.
+No additional per-token cache or activation allocation is required.
+
+## Previous session replay
 
 The [five sessions](../tests/bench_sessions.py) contain 17 requests.
 Each run used one unrelated 2,081-token warm-up, greedy generation and at most three simultaneous requests.
 Timing excludes model loading and warm-up.
 These are individual trials, so small differences may reflect run-to-run variation.
 
-The [2,048-token reference](../benchmarks/sessions-2048.json) stays at 100.
+This table uses the [previous 2,048-token reference](../benchmarks/sessions-2048.json) at 100.
 The [scoring function](../tests/benchmark.py) takes the weighted geometric mean of reference time divided by measured time, multiplied by 100.
 Times below are seconds.
 Cold measures engine prefill for 44,450 uncached tokens.
@@ -106,23 +179,23 @@ Strata's serial interface was excluded.
 | OXIL | 3.32 | 2.67 | 3.70 | 3.04 |
 | llama.cpp | 3.96 | 3.47 | 5.09 | 4.10 |
 
-## What changed in Dotori
+## Previous kernel changes
 
 [Strata's dense path](https://github.com/Niko1221/Strata/blob/d23d8a368d0d/engine/src/nemochonk/pack/metal/nc_engine.mm#L2517-L2567) expands eligible weights before multiplication.
-Dotori now expands supported half-precision operands once per projection for chunks of at least 512 tokens.
+In that comparison, Dotori expanded supported half-precision operands once per projection for chunks of at least 512 tokens.
 The [64×64 kernel](../kernels/linear.metal) uses Metal Performance Primitives and FP32 accumulation.
 It borrows unused activation buffers and falls back to the previous kernel when space is insufficient.
-Q4_K keeps its FP32 operands.
+Q4_K still used FP32 operands at that point.
 
 [Strata's routed kernel](https://github.com/Niko1221/Strata/blob/d23d8a368d0d/engine/src/nemochonk/pack/metal/nc_kernels.metal#L6469-L6554) also demonstrated larger tiles and fused activation.
-Dotori now groups 32 assignments and 64 output channels for eligible IQ expert pairs.
-It scatters results directly and converts the activated rows to FP16 where the down projection already used FP16.
-True singleton experts retain FP32 inputs.
+Dotori grouped 32 assignments and 64 output channels for eligible IQ expert pairs.
+It scattered results directly and converted the activated rows to FP16 where the down projection already used FP16.
+True singleton experts retained FP32 inputs.
 
-[Attention](../kernels/nano.metal) shares each KV read across four query heads.
-The first scores stay in registers during softmax reductions to fit 32 KiB of threadgroup memory.
-Recurrent convolution processes 128-token tiles.
-The recurrent update now computes decay and sigmoid once per head and token.
+[Attention](../kernels/nano.metal) shared each KV read across four query heads.
+The first scores stayed in registers during softmax reductions to fit 32 KiB of threadgroup memory.
+Recurrent convolution processed 128-token tiles.
+The recurrent update computed decay and sigmoid once per head and token.
 
 ### Profile of the cold prompt
 
@@ -143,10 +216,10 @@ Address resolution saved only 0.03 seconds overall.
 Pairing increased median single-request decode time from 2.51 to 2.64 seconds over three trials.
 Both experiments were dropped.
 
-### Repeating the Dotori measurements
+## Repeating the Dotori measurements
 
 Use the same target and draft files on an idle GPU.
-The [kernel tests](../tests/linear.cpp) compare packed and routed projections bitwise against the previous implementations.
+The [kernel tests](../tests/linear.cpp) compare packed and routed projections with their staged implementations.
 [Core tests](../tests/core.cpp) cover convolution boundaries, recurrent state rollback and attention equivalence.
 
 ```sh
