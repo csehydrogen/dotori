@@ -130,6 +130,10 @@ static void text_only_after_tools(Nano& model) {
     if (restored.cached_tokens != (turn.prompt_tokens - 1) / 32 * 32 ||
         restored.prompt_tokens != explicit_none.prompt_tokens)
         throw std::runtime_error("compaction failed to restore the scoped tool prefix");
+    // A one-token summary cannot speculate, but still sees the same catalog.
+    summary.max_tokens = 1;
+    if (model.generate(summary, text_only).prompt_tokens != explicit_none.prompt_tokens)
+        throw std::runtime_error("missing tools in short summary");
 }
 
 void cancellation(Nano& model) {
@@ -161,10 +165,43 @@ void cancellation(Nano& model) {
     std::cout << "Engine callback and cancellation checks passed\n";
 }
 
-void paged_prefix(Options options) {
+// Keep the target RNG stream fixed. Rejected draft rows must not consume
+// future draws, including draws belonging to the following request.
+static auto sampled_trace(Nano& model) {
+    std::vector<std::tuple<std::string, std::string, int, int, bool>> trace;
+    Request r;
+    r.messages = {{"user", "Count from 1 to 300. One integer per line."}};
+    r.max_tokens = 288;
+    auto sample = [&] {
+        std::string answer, reasoning;
+        Sink sink{[&](std::string_view piece) {
+            answer += piece;
+            return true;
+        }};
+        sink.reasoning = [&](std::string_view piece) {
+            reasoning += piece;
+            return true;
+        };
+        auto stats = model.generate(r, sink);
+        if (answer.empty() && reasoning.empty()) throw std::runtime_error("empty sampled answer");
+        trace.emplace_back(answer, reasoning, stats.completion_tokens, stats.reasoning_tokens, stats.stopped);
+    };
+    sample();
+    r.messages = {{"user", "What is 6 times 7? Reply with the number only."}};
+    r.max_tokens = 128;
+    r.min_p = 0;
+    sample();
+    r.temperature = .6f;
+    r.min_p = .1;
+    sample();
+    return trace;
+}
+
+auto paged_prefix(Options options) {
     // Fit several sparse and dense sessions without a private slot for any.
     options.kv_pages = 128;
     options.slots = 3;
+    options.seed = 1205;
     Nano model(options);
     auto turn = [&](const std::string& prompt, int cached, int limit = 4) {
         Request request;
@@ -218,9 +255,11 @@ void paged_prefix(Options options) {
         turn(other, 0, 2); // Same tokens, target-only mode.
         turn(other, 160);
     }
+    auto trace = sampled_trace(model);
     text_only_after_tools(model);
     cached_catalog_removal(model);
     std::cout << "Paged prefix and text-only generation checks passed\n";
+    return trace;
 }
 
 // The first admission waits for both submissions, regardless of CPU timing.
@@ -407,6 +446,7 @@ int main(int argc, char** argv) try {
     }
     Options options;
     options.model = argv[1];
+    options.mtp_tokens = 0;
     {
         auto shared = options;
         shared.batch = 16;
@@ -418,10 +458,12 @@ int main(int argc, char** argv) try {
     concurrent_growth(options);
     branch_and_retry(options);
     memory_pressure(options);
-    paged_prefix(options);
+    auto expected = paged_prefix(options);
     if (argc == 3) {
         options.mtp = argv[2];
-        paged_prefix(options);
+        options.mtp_tokens = 3;
+        if (paged_prefix(options) != expected) throw std::runtime_error("MTP changed seeded sampling");
+        std::cout << "Seeded sampling matches target-only decoding\n";
     }
     return 0;
 } catch (const std::exception& e) {

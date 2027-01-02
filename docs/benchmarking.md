@@ -8,7 +8,7 @@ make bench
 make bench BENCH_ARGS="--repeat 3"
 ```
 
-Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Adding `MTP=/path/to/draft.gguf` runs the same suite a second time with speculative decoding.
+Each trial starts a fresh server. An unrelated 2,081-token prompt warms the model and both attention paths. Timings exclude startup and warm-up. The reported total runtime includes both. Pass `MODEL=/path/to/model.gguf` to select the weights. Both suites start with the main model alone, even with an adjacent draft. Adding `MTP=/path/to/draft.gguf` repeats the suite with speculative decoding.
 
 The initial reference used IQ3_S on a 64 GB Apple M5 Max with three decode slots, 32-token prefill chunks and speculative decoding disabled. The configured context was 1,048,576 tokens. Both suites use medians from three trials. Including startup, the quick grid averaged 45 seconds and session replay averaged 4 minutes 43 seconds.
 
@@ -26,6 +26,98 @@ These prompts deliberately reach their token limit. Hidden reasoning counts towa
 | 3 | 512 | 128 | 5.93 s | 160.6 | 46.4 |
 
 The earlier 512/256 benchmark used an 8,192-token context on the same hardware. It measured 457 prefill and 69.6 decode tokens/s without MTP. With the MXFP4 draft it measured 454 prefill and 82.8 decode tokens/s.
+
+## Multi-token prediction
+
+Run the [MTP comparison](../tests/bench_mtp.py) with both weight files available.
+
+```sh
+python3 tests/bench_mtp.py build/dotori "$MODEL" --mtp "$MTP" --repeat 3
+```
+
+We ran three trials on the 64 GB M5 Max using IQ3_S and the adjacent MXFP4 draft. Each combination started a fresh server with three slots, 32-token chunks and no prompt cache. Launch order rotated across trials. Greedy outputs, including reasoning and token counts, matched across all depths.
+
+The writing task requests a contributor guide with 512 input tokens and a 256-token output limit. Sampled requests use the server defaults. Python asks for a `lower_bound` function and five assertions. It stopped naturally after 519 tokens, including 321 reasoning tokens. Arithmetic repeats the warm-up question and stops after 24 tokens. Python and arithmetic use greedy decoding.
+
+Wall time includes prefill. Times and rates are medians. Counts sum all trials.
+
+The target computes all rows, but a mismatch ends comparison before later proposals are tested. Acceptance length is the mean number of committed tokens per verification, including the target's extra token when present. It excludes ordinary steps and the first token from prefill. An accepted end token can finish a round without the extra token.
+
+| Workload | Depth | Wall time | Decode tokens/s | Accepted / tested | Proposed | Tokens / verification |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Sampled writing | Off | 3.07 s | 102.3 | — | 0 | — |
+| Sampled writing | 1 | 2.61 s | 126.1 | 296 / 468 | 468 | 1.63 |
+| Sampled writing | 2 | 2.62 s | 125.0 | 376 / 631 | 772 | 1.97 |
+| Sampled writing | 3 | 2.77 s | 116.7 | 416 / 701 | 1,041 | 2.20 |
+| Greedy writing | Off | 3.06 s | 102.5 | — | 0 | — |
+| Greedy writing | 1 | 2.64 s | 124.0 | 282 / 480 | 480 | 1.59 |
+| Greedy writing | 2 | 2.76 s | 117.0 | 354 / 645 | 813 | 1.87 |
+| Greedy writing | 3 | 2.86 s | 111.7 | 390 / 705 | 1,107 | 2.05 |
+| Python | Off | 5.13 s | 103.2 | — | 0 | — |
+| Python | 1 | 3.60 s | 148.4 | 738 / 819 | 819 | 1.90 |
+| Python | 2 | 3.23 s | 165.9 | 966 / 1,104 | 1,176 | 2.64 |
+| Python | 3 | 3.07 s | 174.7 | 1,074 / 1,248 | 1,449 | 3.22 |
+| Arithmetic | Off | 0.28 s | 104.0 | — | 0 | — |
+| Arithmetic | 1 | 0.22 s | 151.6 | 36 / 36 | 36 | 1.92 |
+| Arithmetic | 2 | 0.21 s | 162.0 | 45 / 51 | 54 | 2.56 |
+| Arithmetic | 3 | 0.21 s | 158.3 | 48 / 60 | 72 | 2.88 |
+
+The default of three proposals follows [Mistral's recommendation](https://github.com/mistral/Mistral5-NemoChonk-Preview/blob/main/README.md#serving-notes) and was fastest on the Python function. One proposal led on greedy writing and narrowly beat two on sampled writing. Earlier three-trial medians for sampled writing were 93.0 tokens/s with one proposal and 77.0 with three. Greedy medians were 89.8 and 75.7 tokens/s respectively.
+
+### Why acceptance and speedup differ
+
+A round includes drafting and checking the proposals. To estimate speedup, multiply acceptance length by the time for one ordinary step, then divide by the entire round time.
+
+For the greedy writing prompt, we estimate 3.31 GB of active weights per target step, including 696 MB of routed experts. A full draft step used another 976 MB, including its 856 MB Q8_0 output matrix. We counted tensor bytes and active experts. Actual memory traffic depends on caching and expert overlap.
+
+Before optimization, the draft output projection alone took about 1.5 ms per proposal. The four-row target pass took 21.35 ms, including about 5.94 ms for routed projections. One-row routed projections took 1.62 ms. Extra rows can activate different experts even when dense projections reuse weights.
+
+The [draft shortlist](../README.md#multi-token-prediction) reduces output weights scored per proposal to 104 MB. The target still scores all 262,144 tokens. Dotori keeps the draft chain on the GPU, fuses mixer projections across verification rows and scores multiple attention queries in parallel.
+
+We profiled greedy writing separately with one slot. Times below are medians of Metal command durations, including encoding and waiting, summed within each round. We excluded the first six rounds, the last round and rounds with per-kernel timestamps. Kernel estimates above used separate samples from the same run.
+
+| Round | Before | Optimized |
+| --- | ---: | ---: |
+| Ordinary target step | 9.67 ms | 9.69 ms |
+| One proposal plus verification | 17.76 ms | 12.81 ms |
+| Three proposals plus verification | 27.83 ms | 18.45 ms |
+
+The three draft output projections together took about 0.52 ms after optimization. Routed projections across the whole round still took about 6.1 ms. With 2.05 committed tokens per round, the measured costs predict about 1.08× speedup on greedy writing. The uninstrumented benchmark measured 1.09×.
+
+For comparison, [vLLM on DGX Spark](https://github.com/tonyd2wild/Mistral5-NemoChonk-Nano-DGX-Spark/blob/main/results/concurrency/README.md) reported 2.42 tokens per verification on 30 greedy prompts at concurrency one. The [ONNX Runtime GenAI MTP-3 comparison](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2#acceptance-on-standard-datasets) reported 2.430 sampled and 2.585 greedy across 2,430 calls. Both used three proposals. Prompts, sampling and hardware differ from Dotori's tests.
+
+### Concurrent requests and memory
+
+These groups submit three writing requests together. Wall time covers the whole group, and output rates include prefill. Once requests share a decode step, they finish on the target alone. Only three verification passes ran across all concurrent trials.
+
+| Depth | Sampled wall | Sampled output tokens/s | Greedy wall | Greedy output tokens/s |
+| --- | ---: | ---: | ---: | ---: |
+| Off | 6.17 s | 124.5 | 6.11 s | 125.6 |
+| 1 | 6.23 s | 123.3 | 6.15 s | 124.9 |
+| 2 | 6.24 s | 123.1 | 6.18 s | 124.3 |
+| 3 | 6.25 s | 122.8 | 6.15 s | 124.8 |
+
+The [engine budget](../README.md#memory-budget) counts mapped weights and Metal allocations. These prompts fit in a single KV segment, using 80 MiB without MTP and 90 MiB with MTP. At the default depth of three, fixed allocations rose from 37.41 to 40.80 GiB. Raw KV capacity fell from 910,592 to 654,080 tokens. Use `--no-mtp` when capacity matters more than single-request latency.
+
+### Session replay at one and three draft tokens
+
+We ran the session suite once each with MTP off, one proposal and three proposals. The first two runs preceded the change to the three-token default. All 51 requests matched the reference. Small differences can reflect run-to-run variation. Percentage changes use unrounded measurements.
+
+Serial throughput covers 866 decode tokens across ten conversation, coding and long-session requests. One proposal committed those tokens in 502 verification rounds, averaging 1.73 per round. With three proposals, the target accepted 523 of 760 tested proposals and committed 866 tokens in 351 rounds, averaging 2.47 per round. All three runs reused 51,424 tokens on the final long-session turn.
+
+| Metric | Off | One proposal | Three proposals | Three vs off |
+| --- | ---: | ---: | ---: | ---: |
+| Serial decode tokens/s | 97.51 | 127.53 | 127.30 | +30.6% |
+| Serial decode time | 8.88 s | 6.79 s | 6.80 s | -23.4% |
+| Conversation | 5.66 s | 4.79 s | 4.75 s | -16.1% |
+| Coding | 19.43 s | 18.77 s | 18.76 s | -3.4% |
+| Long session | 92.94 s | 93.53 s | 93.11 s | +0.2% |
+| Cold prefill of 44,450 tokens | 78.39 s | 79.13 s | 78.84 s | +0.6% |
+| Final turn at 51,468 tokens | 0.59 s | 0.45 s | 0.43 s | -27.3% |
+| Subagents | 5.72 s | 5.66 s | 5.52 s | -3.5% |
+| Background | 12.37 s | 11.38 s | 11.81 s | -4.5% |
+| Foreground request during review | 0.52 s | 0.52 s | 0.53 s | +2.0% |
+| Weighted session score | 188.17 | 198.67 | 199.17 | +5.8% |
 
 ## Session score
 

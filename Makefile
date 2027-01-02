@@ -1,5 +1,12 @@
 CXX = clang++
 MODEL ?= models/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf
+MTP_NAME = mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+ifeq ($(MTP),off)
+MTP_FLAGS = --no-mtp
+else
+MTP_FILE = $(MTP)
+MTP_FLAGS = $(if $(MTP_FILE),--mtp "$(MTP_FILE)")
+endif
 PORT ?= 8080
 PCRE_CFLAGS := $(shell pkg-config --cflags libpcre2-8)
 PCRE_LIBS := $(shell pkg-config --libs libpcre2-8)
@@ -13,9 +20,9 @@ TESTS = build/memory_test build/compile build/core build/linear build/gguf_test 
 .PHONY: all serve serve-mtp test test-model bench-quick bench clean
 all: build/dotori
 
-serve-mtp: MTP = models/mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf
+serve-mtp: MTP = models/$(MTP_NAME)
 serve serve-mtp: build/dotori
-	build/dotori serve --model "$(MODEL)" --port "$(PORT)" $(if $(MTP),--mtp "$(MTP)")
+	build/dotori serve --model "$(MODEL)" --port "$(PORT)" $(MTP_FLAGS) $(if $(MTP_TOKENS),--mtp-tokens "$(MTP_TOKENS)")
 
 build .deps .deps/nlohmann:
 	mkdir -p "$@"
@@ -68,8 +75,14 @@ test: build/dotori $(TESTS)
 test-model: build/tokenizer_test build/engine_test build/dotori
 	test -n "$(MODEL)"
 	build/tokenizer_test "$(MODEL)"
-	build/engine_test "$(MODEL)" $(if $(MTP),"$(MTP)")
-	python3 tests/model_test.py build/dotori "$(MODEL)" $(if $(MTP),--mtp "$(MTP)")
+ifeq ($(MTP),)
+	draft="$$(dirname "$(MODEL)")/$(MTP_NAME)"; \
+	test -f "$$draft" || draft=; \
+	build/engine_test "$(MODEL)" $${draft:+"$$draft"}
+else
+	build/engine_test "$(MODEL)" $(if $(MTP_FILE),"$(MTP_FILE)")
+endif
+	python3 tests/model_test.py build/dotori "$(MODEL)" $(MTP_FLAGS)
 
 # Avoid overlapping GPU runs even with "make -j bench-quick bench".
 ifeq ($(words $(filter bench bench-quick,$(MAKECMDGOALS))),2)
@@ -78,8 +91,8 @@ endif
 bench-quick: BENCH_MODE = --quick
 bench-quick bench: build/dotori
 	python3 tests/benchmark.py build/dotori "$(MODEL)" $(BENCH_MODE) $(BENCH_ARGS)
-ifneq ($(MTP),)
-	python3 tests/benchmark.py build/dotori "$(MODEL)" $(BENCH_MODE) --mtp "$(MTP)" $(BENCH_ARGS)
+ifneq ($(MTP_FILE),)
+	python3 tests/benchmark.py build/dotori "$(MODEL)" $(BENCH_MODE) --mtp "$(MTP_FILE)" $(BENCH_ARGS)
 endif
 
 clean:
