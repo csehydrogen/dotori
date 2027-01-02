@@ -1,0 +1,257 @@
+{
+  "profile": {
+    "suite": "sessions",
+    "model": "NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf",
+    "model_bytes": 39965122144,
+    "weights": {
+      "conversation": 0.2,
+      "coding": 0.35,
+      "long_session": 0.2,
+      "subagents": 0.15,
+      "background": 0.1
+    }
+  },
+  "utc": "20270102T114350.796646Z",
+  "mtp": null,
+  "chip": "Apple M5 Max",
+  "memory_bytes": 68719476736,
+  "macos": "27.3.1",
+  "commit": "3321f0f9582280242664b07575fea5f7dde185d3",
+  "dirty": false,
+  "engine": "Metal: Apple M5 Max | 1048 tensors | context 1048576 | batch 2048 | slots 3 | MTP off",
+  "results": {
+    "conversation": {
+      "wall_s": 4.940282833005767,
+      "samples_s": [
+        4.940282833005767,
+        4.914025166013744,
+        5.003257540985942
+      ],
+      "trace": [
+        {
+          "inputs": [
+            1012
+          ],
+          "outputs": [
+            230
+          ],
+          "sha256": "6dc7fb1366932b6d138327becda7c261913ac9c7bb95a79cd112eef6cafdb0db"
+        },
+        {
+          "inputs": [
+            1081
+          ],
+          "outputs": [
+            150
+          ],
+          "sha256": "00461efcd83a71a3d127d23a736d20853d09b27423d25c27fb0fd1eb03210e96"
+        },
+        {
+          "inputs": [
+            1126
+          ],
+          "outputs": [
+            21
+          ],
+          "sha256": "afc855c3063632524702ccd5c19a54bbb37cbb426f08afa6c4ec603964990a7e"
+        }
+      ],
+      "input_tokens": 3219,
+      "output_tokens": 401,
+      "cache_fraction": 0.6362224293258776,
+      "first_text_s": 1.3924437499954365,
+      "first_tool_s": null,
+      "peak_batch": 1,
+      "prefill_tps": 644.277,
+      "decode_tps": 101.191,
+      "acceptance": null
+    },
+    "coding": {
+      "wall_s": 12.180471291998401,
+      "samples_s": [
+        12.154486207931768,
+        12.180471291998401,
+        12.266422333952505
+      ],
+      "trace": [
+        {
+          "inputs": [
+            6255
+          ],
+          "outputs": [
+            59
+          ],
+          "sha256": "6ca07213c005d2556315c64cad4d7054e1e1f7cc2d14f531112a7828376f2f0e"
+        },
+        {
+          "inputs": [
+            6288
+          ],
+          "outputs": [
+            13
+          ],
+          "sha256": "36b1c5c1dcefdc89e822e8aad8c92167a7136c802ca3d69735dcb35802030541"
+        },
+        {
+          "inputs": [
+            9396
+          ],
+          "outputs": [
+            154
+          ],
+          "sha256": "d3d8d35f0998ecef495ffb961cfa89482ea266cb9d2ee52ff4283406a2ba0f1a"
+        },
+        {
+          "inputs": [
+            9497
+          ],
+          "outputs": [
+            177
+          ],
+          "sha256": "9a04ed983dfeb942f71180b5c0b03aef76588d8147754ab2a5219af545d6bafe"
+        }
+      ],
+      "input_tokens": 31436,
+      "output_tokens": 403,
+      "cache_fraction": 0.6962717903041099,
+      "first_text_s": 2.65122064598836,
+      "first_tool_s": 2.919124604522949,
+      "peak_batch": 1,
+      "prefill_tps": 911.3,
+      "decode_tps": 94.3476,
+      "acceptance": null
+    },
+    "long_session": {
+      "wall_s": 46.70868799998425,
+      "samples_s": [
+        46.81426770804683,
+        46.70868799998425,
+        46.70289066695841
+      ],
+      "trace": [
+        {
+          "inputs": [
+            44450
+          ],
+          "outputs": [
+            28
+          ],
+          "sha256": "70fb732962a80c569c03e565d37539e73a8e1bc057e8dae431b12a367663f29d"
+        },
+        {
+          "inputs": [
+            51450
+          ],
+          "outputs": [
+            39
+          ],
+          "sha256": "c0e8515678952a08248cabd1146e34608e848c28f70f9c9e8a9d3b0f9abce31c"
+        },
+        {
+          "inputs": [
+            51468
+          ],
+          "outputs": [
+            41
+          ],
+          "sha256": "911818803e1cb3ed1831ffb6fa283f0e8ff95c22cf45bdd60345d075e1a0ab73"
+        }
+      ],
+      "input_tokens": 147368,
+      "output_tokens": 108,
+      "cache_fraction": 0.6505618587481679,
+      "first_text_s": 7.047844249987975,
+      "first_tool_s": null,
+      "peak_batch": 1,
+      "prefill_tps": 1054.75,
+      "decode_tps": 86.0847,
+      "acceptance": null
+    },
+    "subagents": {
+      "wall_s": 3.45998366700951,
+      "samples_s": [
+        3.422760749934241,
+        3.45998366700951,
+        3.480651624966413
+      ],
+      "trace": [
+        {
+          "inputs": [
+            115
+          ],
+          "outputs": [
+            26
+          ],
+          "sha256": "c2e9197838943b0b9b33bdf320fcfaa6c4653d5a5b0d10d7b102565f43164099"
+        },
+        {
+          "inputs": [
+            1527,
+            1527,
+            1628
+          ],
+          "outputs": [
+            17,
+            17,
+            15
+          ],
+          "sha256": "67339905cfe1e97634579a94e314bb6788ed0b550047df817982e3fa648ceb90"
+        },
+        {
+          "inputs": [
+            1642
+          ],
+          "outputs": [
+            34
+          ],
+          "sha256": "a6b41c4f4867621c200c7eb2126a659b02990ffe3d82ea55a54a4ae3fced10ca"
+        }
+      ],
+      "input_tokens": 6439,
+      "output_tokens": 109,
+      "cache_fraction": 0.4969715794378009,
+      "first_text_s": 2.6075694169849157,
+      "first_tool_s": 1.487264416005928,
+      "peak_batch": 3,
+      "prefill_tps": 655.981,
+      "decode_tps": 50.0033,
+      "acceptance": null
+    },
+    "background": {
+      "wall_s": 9.477088542014826,
+      "samples_s": [
+        9.3007409159909,
+        9.477088542014826,
+        9.572716041002423
+      ],
+      "trace": [
+        {
+          "inputs": [
+            2912,
+            29
+          ],
+          "outputs": [
+            666,
+            24
+          ],
+          "sha256": "35530ed33543720878dd7ffabfb26174f6844c5449e3100f222619afa9ea62b0"
+        }
+      ],
+      "input_tokens": 2941,
+      "output_tokens": 690,
+      "cache_fraction": 0.0,
+      "first_text_s": 3.522931332990993,
+      "first_tool_s": null,
+      "peak_batch": 2,
+      "prefill_tps": 859.1700000000001,
+      "decode_tps": 71.04115,
+      "acceptance": null,
+      "foreground_s": 0.517996291979216
+    }
+  },
+  "request_p50_s": 2.6146102090133354,
+  "request_p95_s": 38.99983104196144,
+  "score": 100.0,
+  "duration_s": 261.3881545419572,
+  "peak_child_rss_bytes": 611287040
+}

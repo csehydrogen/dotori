@@ -14,7 +14,9 @@ The historical measurements below use the original 32-token reference unless spe
 
 ## Prefill chunk size
 
-Dotori defaults to 128 prompt tokens per step. Use `--batch` to change the limit up to 49,152, subject to [available memory](../README.md#memory-budget). The number of decode slots is independent of this limit.
+Dotori defaults to 2,048 prompt tokens per step. Use `--batch` to change the limit up to 49,152, subject to [available memory](../README.md#memory-budget). The number of decode slots is independent of this limit.
+
+The 2,048-token default reached 99.6% of the fastest measured long-prompt throughput. An 8,192-token arrival paused another stream for up to 1.70 seconds, compared with 6.54 seconds at the fastest size. Use `--batch 128` to favor shorter pauses.
 
 ### Dense projection tile order
 
@@ -46,7 +48,7 @@ We ran one trial per size on a 64 GB M5 Max with IQ3_S, greedy decoding, three s
 
 The percentage column compares long-prompt throughput against the [previous sweep](#fused-index-scoring-and-selection), which stopped at 8,192. The four smallest limits kept the original order. Their timings changed by less than 1%. All seven overlapping sizes reproduced their earlier request and output traces.
 
-The fastest observed prefill saved 10.13 seconds over the 128-token default. Limits from 2,048 through 8,192 finished within 0.15 seconds of each other. A single trial cannot reliably separate them. The 2,048-token limit is a useful compromise for long prompts with occasional concurrent decoding.
+The fastest observed prefill saved 10.13 seconds over the previous 128-token limit. Limits from 2,048 through 8,192 finished within 0.15 seconds of each other. A single trial cannot reliably separate them.
 
 The last column measures pauses in another stream during an 8,192-token arrival. For larger chunk limits this test cannot measure the delay of a full chunk. Every size recovered both failure names in order and reused 44,448 then 51,424 tokens. The second reply used 26 or 39 tokens depending on size, so the table compares only the identical cold prompt.
 
@@ -59,11 +61,11 @@ We repeated the first long turn immediately after warm-up, using the same binary
 | 8,192 | 44.01 s | 38.38 s | +14.7% |
 | 32,768 | 45.48 s | 39.05 s | +16.5% |
 
-At the unchanged 128-token default, `make bench` matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The score was 99.61 against 100. The full long session took 58.30 seconds.
+At the previous 128-token limit, `make bench` matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The score was 99.61 against 100. The full long session took 58.30 seconds.
 
 #### Memory limits
 
-The largest useful chunk for this replay was 44,448 tokens. At that limit, fixed buffers used 50.12 GiB and left room for 255,744 raw KV positions. The default allowed 920,576 positions. With three draft tokens, moving from 2,048 to 8,192 reduced capacity from 629,760 to 534,784 positions.
+The largest useful chunk for this replay was 44,448 tokens. At that limit, fixed buffers used 50.12 GiB and left room for 255,744 raw KV positions. Moving from 128 to 2,048 reduced capacity from 920,576 to 891,648 positions. With three draft tokens, moving from 2,048 to 8,192 reduced capacity from 629,760 to 534,784 positions.
 
 We separately tested the largest multiple of 32 admitted at startup with and without MTP. Each test warmed a fresh server, disabled caching and retrieved a secret word from a single full chunk. Both returned the expected word. Prompt lengths differed, so the times below do not compare MTP performance.
 
@@ -100,7 +102,7 @@ We ran one trial per size on a 64 GB Apple M5 Max with IQ3_S, greedy decoding, t
 | 4,096 | 0.384 | 3.51 | 42.49 | 1,046 | 11.33 s | 3,673 ms |
 | 8,192 | 0.373 | 3.49 | 44.44 | 1,000 | 11.80 s | 7,602 ms |
 
-At 1,024, cold prefill took 8.66 seconds less than at 128, increasing throughput by 21.5%. The 512 and 2,048 timings were within 2% of the fastest run. A single trial cannot reliably rank those three. The counter alone took 3.77–3.80 seconds. The 128-token default keeps pauses short when a second request arrives.
+At 1,024, cold prefill took 8.66 seconds less than at 128, increasing throughput by 21.5%. The 512 and 2,048 timings were within 2% of the fastest run. A single trial cannot reliably rank those three. The counter alone took 3.77–3.80 seconds. The 128-token limit kept pauses short when a second request arrived.
 
 All seven sizes returned the expected failure names and reused 44,448 then 51,424 tokens. Only the second turn's trace varied. Limits of 512, 1,024 and 4,096 produced 26 tokens there, compared with 39 elsewhere. The comparison uses the identical cold turn.
 
@@ -117,7 +119,7 @@ At 1,024, fusion saved about 1.9% of the cold prefill time at the same chunk siz
 
 The [kernel tests](../tests/core.cpp) compare all 2,048 key positions in order against the two-pass path and a CPU reference. They cover negative cutoffs, ties, adjacent FP32 scores, page boundaries and a 1,048,576-position scan with repeated read-only pages.
 
-At the default 128, a separate `make bench` replay matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The session score was 99.76 against 100. The full long session took 58.09 seconds.
+At 128, a separate `make bench` replay matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The session score was 99.76 against 100. The full long session took 58.09 seconds.
 
 #### Capacity with fused selection
 
@@ -175,11 +177,20 @@ Scratch is the maximum reservation for two index score buffers during resizing. 
 
 ### Session references
 
-Larger chunks can group more assignments to the same expert, changing which projections use tiled arithmetic. Small rounding differences can change subsequent greedy choices. The 128-token run matched the original quick, conversation and long-session traces. Coding, subagent and background responses passed their content checks with different output lengths.
+The [2,048-token reference](../benchmarks/sessions-2048.json) comes from `make bench BENCH_ARGS="--batch 2048 --record --repeat 3"`. All 17 requests matched across three target-only trials. The conversation and long-session traces also matched the 128-token reference. Coding, subagent and background responses passed their content checks with different output lengths.
 
-The [128-token reference](../benchmarks/sessions-128.json) uses three target-only trials from `make bench BENCH_ARGS="--record --repeat 3"`. All 51 requests matched across trials. Median cold prefill took 48.70 seconds. The full long session took 58.38 seconds. A separate replay with three MTP proposals matched all 17 requests and scored 106.60.
+| Matched workload | 128 tokens | 2,048 tokens | Time saved |
+| --- | ---: | ---: | ---: |
+| Cold prefill, 44,450 tokens | 48.70 s | 38.70 s | 20.5% |
+| All three long-session turns | 58.38 s | 46.71 s | 20.0% |
 
-The session score starts at 100 for each reference. Compare scores only within the same reference. For the [original 32-token reference](../benchmarks/sessions.json), run `make bench BENCH_ARGS="--batch 32"`. Use `--record` for chunk sizes with different traces.
+Each time is the median across three trials. Both sizes reused 44,448 and 51,424 tokens on the follow-ups. A separate `make bench` replay at the new default matched all 17 requests and scored 99.29. Cold prefill took 38.61 seconds and the full long session took 46.57 seconds.
+
+Larger chunks can group more assignments to the same expert, changing which projections use tiled arithmetic. Small rounding differences can change subsequent greedy choices. The 128-token run matched the original quick, conversation and long-session traces. It also changed the output lengths for coding, subagents and background work.
+
+The [128-token reference](../benchmarks/sessions-128.json) uses three target-only trials at the previous default. All 51 requests matched across trials. Median cold prefill took 48.70 seconds. The full long session took 58.38 seconds. A separate replay with three MTP proposals matched all 17 requests and scored 106.60.
+
+The session score starts at 100 for each reference. Compare scores only within the same reference. For the [original 32-token reference](../benchmarks/sessions.json), run `make bench BENCH_ARGS="--batch 32"`. Use `--batch 128` for the previous reference and `--record` for chunk sizes with different traces.
 
 ## Quick measurements
 
@@ -607,7 +618,7 @@ Each invocation saves a timestamped directory under `build/bench/`. It contains 
 
 ## Comparing a change
 
-The default references are [quick.json](../benchmarks/quick.json) and [sessions-128.json](../benchmarks/sessions-128.json). See [session references](#session-references) for the original 32-token comparison. The benchmark writes new results under `build/` and leaves the references intact.
+The default references are [quick.json](../benchmarks/quick.json) and [sessions-2048.json](../benchmarks/sessions-2048.json). See [session references](#session-references) for the 32-token and 128-token comparisons. The benchmark writes new results under `build/` and leaves the references intact.
 
 ```sh
 # Measure a fresh reference, for example before changing a kernel.

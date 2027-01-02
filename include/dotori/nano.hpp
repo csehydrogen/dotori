@@ -9,7 +9,7 @@ struct Options {
     std::string model, mtp;
     std::string kernels = "kernels";
     unsigned context = max_context_tokens;
-    unsigned batch = 128; // Maximum prompt tokens per prefill step, independent of slots.
+    unsigned batch = 2048; // Maximum prompt tokens per prefill step, independent of slots.
     bool cache = true;
     unsigned slots = 1;
     unsigned kv_pages = 0; // Optional lower cap for testing constrained pools.

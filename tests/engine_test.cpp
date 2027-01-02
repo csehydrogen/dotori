@@ -226,7 +226,7 @@ auto paged_prefix(Options options) {
         return text + "\nReply with the secret word only.";
     };
 
-    // The 2,176-token prompt ends on a batch boundary. Appending a few tokens
+    // The 2,176-token prompt ends on a 32-token checkpoint boundary. Appending a few tokens
     // must advance the checkpoint, even after an exact replay.
     auto original = prompt("MAPLE", 2142);
     auto cold = turn(original, 0, 256);

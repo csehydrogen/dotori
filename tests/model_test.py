@@ -547,7 +547,7 @@ def run_model(args, draft):
             assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
     capture_task.result()
     output = "".join(lines)
-    assert " | batch 128 | slots 3 | " in output, "unexpected prefill or concurrency default"
+    assert " | batch 2048 | slots 3 | " in output, "unexpected prefill or concurrency default"
     line = next(line for line in lines if line.startswith("Memory:"))
     memory = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
     assert memory["budget"] == 56 << 30 and 262144 < memory["kv_positions"] < limit, memory

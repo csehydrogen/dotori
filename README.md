@@ -37,7 +37,7 @@ With the files under `models/`, use `make serve`. Dotori automatically enables [
 
 ```sh
 build/dotori run --model "$MODEL" --prompt "안녕 도토리! 한 문장으로 자기소개해 줘."
-build/dotori serve --model "$MODEL" --ctx 1048576 --batch 128 --port 8080
+build/dotori serve --model "$MODEL" --ctx 1048576 --batch 2048 --port 8080
 ```
 
 In another terminal
@@ -158,7 +158,7 @@ Both API routes share three active slots by default. Use `--slots 1` for serial 
 
 Each iteration processes at most one prompt chunk per prefilling request, then decodes ready sequences together. Requests can join or leave between iterations. Slots have separate page tables and recurrent state. They share model weights, projection scratch space and the page pool.
 
-The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 128 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 49152`, subject to memory availability. This setting is independent of `--slots`. Larger chunks can improve cold throughput. They also need more activation memory and can lengthen pauses in another stream.
+The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 2,048 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 49152`, subject to memory availability. This setting is independent of `--slots`. Larger chunks can improve cold throughput. They also need more activation memory and can lengthen pauses in another stream. Use `--batch 128` for shorter pauses during concurrent prefill.
 
 The scheduler considers requests that fit and prefers the longest reusable prefix, then the fewest additional pages, then arrival order. A sibling can wait for a common checkpoint. After four bypasses, an older request gets priority over later arrivals. Requests sharing a tool catalog scope stay ordered.
 
@@ -178,14 +178,14 @@ Dotori reserves 1 GiB for the host and allows both old and new index score buffe
 
 Each page holds 256 positions across all attention layers, including index keys. A page costs 5 MiB, or 5.625 MiB with MTP. Dotori allocates Metal buffers in segments of up to 16 pages on demand and releases empty segments when requests finish. Growing the pool leaves existing pages in place.
 
-Measured with IQ3_S, three slots and the default 128-token prefill limit on the development Mac.
+Measured with IQ3_S, three slots and the default 2,048-token prefill limit on the development Mac.
 
 | Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Main only | 37.43 GiB | 20 KiB | 17.56 GiB | 3,596 | 920,576 |
-| MTP, one proposal | 40.76 GiB | 22.5 KiB | 14.23 GiB | 2,590 | 663,040 |
-| MTP, two proposals | 40.80 GiB | 22.5 KiB | 14.19 GiB | 2,583 | 661,248 |
-| MTP, three proposals | 40.83 GiB | 22.5 KiB | 14.15 GiB | 2,576 | 659,456 |
+| Main only | 37.98 GiB | 20 KiB | 17.01 GiB | 3,483 | 891,648 |
+| MTP, one proposal | 41.40 GiB | 22.5 KiB | 13.59 GiB | 2,474 | 633,344 |
+| MTP, two proposals | 41.43 GiB | 22.5 KiB | 13.55 GiB | 2,467 | 631,552 |
+| MTP, three proposals | 41.47 GiB | 22.5 KiB | 13.51 GiB | 2,460 | 629,760 |
 
 These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even during shared decoding. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
 
@@ -207,7 +207,7 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 
 Run `make bench-quick` during kernel development and `make bench` to assess the impact on a personal assistant. Both start a temporary target-only server and save JSON under `build/bench/`. Add `BENCH_ARGS="--repeat 3"` for medians across three fresh server runs. Add `MTP="$MTP"` to run the suite again with the draft model.
 
-The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the [128-token reference](docs/benchmarking.md#session-references). Higher scores mean faster sessions with matching outputs. Use `make bench BENCH_ARGS="--batch 32"` for the original reference.
+The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the [2,048-token reference](docs/benchmarking.md#session-references). Higher scores mean faster sessions with matching outputs. Use `make bench BENCH_ARGS="--batch 32"` or `make bench BENCH_ARGS="--batch 128"` to replay earlier references.
 
 See [benchmarking](docs/benchmarking.md) for the measurements, score calculation, workload checks and instructions for comparing builds.
 
