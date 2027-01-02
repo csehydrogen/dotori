@@ -128,7 +128,7 @@ During [Codex compaction](docs/sessions.md#context-and-compaction), Dotori can r
 
 Dotori saves the recurrent state and convolution history before the final prompt chunk. With caching enabled, Dotori can shorten a chunk to leave at most 32 tokens for the final step. This keeps short tool catalogs and partial pages reusable even with a larger prefill limit. A matching request restores the longest available checkpoint and processes the remaining tokens for fresh logits. Speculative decoding matches one extra input token already consumed by the draft.
 
-Long prefills add checkpoints about every 16,384 tokens and at useful branch points shared with waiting requests. Dotori can also save the final target state after at least 256 committed decode positions. Repeating the same continuation refreshes its existing checkpoint. Before saving a speculative continuation, Dotori updates draft KV using the verified target states. A shared decode produces a target-only continuation.
+Long prefills add checkpoints at chunk boundaries that cross a multiple of 16,384 tokens and at useful branch points shared with waiting requests. Chunks wider than that interval can cross several boundaries before saving a checkpoint. Dotori can also save the final target state after at least 256 committed decode positions. Repeating the same continuation refreshes its existing checkpoint. Before saving a speculative continuation, Dotori updates draft KV using the verified target states. A shared decode produces a target-only continuation.
 
 All sessions share one pool of FP32 attention pages. A checkpoint references those pages and stores its token IDs and about 30 MiB of recurrent state in additional pool pages. Appending to a shared partial page copies that page first. A complete page stays shared across matching live requests and checkpoints.
 
@@ -158,7 +158,7 @@ Both API routes share three active slots by default. Use `--slots 1` for serial 
 
 Each iteration processes at most one prompt chunk per prefilling request, then decodes ready sequences together. Requests can join or leave between iterations. Slots have separate page tables and recurrent state. They share model weights, projection scratch space and the page pool.
 
-The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 128 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 8192`, independently of `--slots`. Larger chunks can improve cold throughput. They also need more activation memory and can lengthen pauses in another stream.
+The [default chunk limit](docs/benchmarking.md#prefill-chunk-size) is 128 prompt tokens per request. Both `run` and `serve` accept `--batch 1` through `--batch 49152`, subject to memory availability. This setting is independent of `--slots`. Larger chunks can improve cold throughput. They also need more activation memory and can lengthen pauses in another stream.
 
 The scheduler considers requests that fit and prefers the longest reusable prefix, then the fewest additional pages, then arrival order. A sibling can wait for a common checkpoint. After four bypasses, an older request gets priority over later arrivals. Requests sharing a tool catalog scope stay ordered.
 
@@ -167,6 +167,10 @@ Server logs show `queue_s` through admission, `batched_steps` for shared decode 
 ### Memory budget
 
 Dotori budgets 56 GiB per engine. At startup, it counts the mapped weights and allocated Metal buffers. Most activations use the largest of the prefill chunk size, slot count and verification width (up to four rows). A long prompt reuses the same buffers for each chunk.
+
+The mixer and routed expert projections use the same workspace at different stages of a layer. The attention indexer reuses convolution storage. Only MTP retains hidden states between steps.
+
+Dotori checks that the fixed buffers and KV for one chunk fit Metal's recommended working set with 512 MiB left for command submission. If the check fails with an auto-discovered draft, Dotori warns and retries without MTP. Reduce `--batch` to keep MTP enabled. Longer histories and concurrent requests can still exceed the recommended working set.
 
 During prefill, a fused Metal kernel scores each query's visible keys and retains the best 2,048 in threadgroup memory. Only the selected positions go to the next kernel. Decode, speculative verification and short prompt tails use a separate score buffer. Its size scales with live KV capacity and verification width, independently of the prefill limit.
 
@@ -178,10 +182,10 @@ Measured with IQ3_S, three slots and the default 128-token prefill limit on the 
 
 | Configuration | Weights and fixed buffers | KV per position | Pool budget | Pages | Raw positions |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Main only | 37.46 GiB | 20 KiB | 17.52 GiB | 3,589 | 918,784 |
-| MTP, one proposal | 40.79 GiB | 22.5 KiB | 14.20 GiB | 2,585 | 661,760 |
-| MTP, two proposals | 40.82 GiB | 22.5 KiB | 14.16 GiB | 2,578 | 659,968 |
-| MTP, three proposals | 40.85 GiB | 22.5 KiB | 14.12 GiB | 2,571 | 658,176 |
+| Main only | 37.43 GiB | 20 KiB | 17.56 GiB | 3,596 | 920,576 |
+| MTP, one proposal | 40.76 GiB | 22.5 KiB | 14.23 GiB | 2,590 | 663,040 |
+| MTP, two proposals | 40.80 GiB | 22.5 KiB | 14.19 GiB | 2,583 | 661,248 |
+| MTP, three proposals | 40.83 GiB | 22.5 KiB | 14.15 GiB | 2,576 | 659,456 |
 
 These are pool totals. Checkpoints, partially filled pages and concurrent requests use some of that space. Loading the draft reserves space even during shared decoding. Changing weights, batch size or slots can change the limit. Recomputing a prefix still needs physical KV capacity.
 
@@ -192,6 +196,7 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 - The C++ host loads a read-only mapping of each GGUF file. The Objective-C++ bridge in [gpu.mm](src/gpu.mm) wraps mapped memory in shared Metal buffers. During prefill, independent projections can run concurrently in one compute encoder. Dependent operations resume in a serial encoder on the same command buffer.
 - [The model graph](src/nano.cpp) advances both prompt chunks and sampled tokens. It implements three residual streams, 32 gated DeltaProduct blocks, eight multi-query attention blocks, and 28 layers with ten routed experts plus one shared expert. Above 2,048 positions the learned indexer selects keys.
 - [Linear kernels](kernels/linear.metal) read the same packed rows for both phases. At eight or more tokens, dense projections use 32×32 TensorOps tiles and share unpacked weights across up to 32 tokens. Full tiles can stage two half-precision panels together and write results directly to the output. Smaller batches use SIMD matrix-vector products that can share one weight unpack across four dense inputs.
+- Above 1,024 tokens, dense projections group the tiles into bands of 1,024 input rows. Each band visits the token tiles for one output block before moving to the next. This improves input reuse while keeping the same multiplication order inside each tile.
 - For up to four rows, Dotori can group the independent inputs of each attention or DeltaProduct layer into one dispatch. The router and latent projection can join that dispatch because both read the pre-mixer shortcut. Dotori packs an FP32 router into BF16 only when every weight is exactly representable. These extra copies use 84 MiB for the IQ3_S model. Larger batches retain the mapped weights.
 - A single Metal command buffer runs all proposals and target verification for one round. Each draft winner feeds the next embedding directly on the GPU. When refreshing draft state, earlier verified rows need only their attention keys and values.
 - At 32 or more tokens, routed projections group assignments by expert and reuse their route map for up and down projections. The IQ2 and IQ3 kernels specialize Nano's 768×4096 and 4096×768 projections. Full tiles stage 64 input columns at a time and accumulate two consecutive 16×32 products. Single assignments and shorter chunks use vector products. An expert with 17 assignments uses the same tiled arithmetic for all 17, including the last row.

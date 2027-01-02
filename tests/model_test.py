@@ -249,12 +249,13 @@ def secret_prompt(word, padding):
 def wide_prefill(args, draft):
     # One full chunk crosses from dense to sparse attention. The final row
     # uses decode scratch, both cold and after restoring the checkpoint.
-    with server(args, draft, batch=8192) as port:
-        prompt = secret_prompt("MAPLE", 8193 - 34)
+    batch = 8192
+    with server(args, draft, batch=batch) as port:
+        prompt = secret_prompt("MAPLE", batch + 1 - 34)
         cold, usage = ask(port, prompt, False)
-        assert "MAPLE" in cold.upper() and usage["prompt_tokens"] == 8193, usage
+        assert "MAPLE" in cold.upper() and usage["prompt_tokens"] == batch + 1, usage
         warm, usage = ask(port, prompt, True)
-        assert warm == cold and usage["prompt_tokens_details"]["cached_tokens"] == 8192, usage
+        assert warm == cold and usage["prompt_tokens_details"]["cached_tokens"] == batch, usage
 
 
 def prefix_cache(port, draft):
@@ -599,7 +600,7 @@ def draft_options(args):
         result = subprocess.run(cmd, capture_output=True, text=True, timeout=300, check=True)
         assert "MTP off" in result.stderr, result.stderr
         missing = str(main.with_name(DRAFT_NAME))
-        for flags, message in ((["--batch", "8193"], "batch 1..8192"),
+        for flags, message in ((["--batch", "49153"], "batch 1..49152"),
                                (["--mtp", missing], missing), (["--mtp-tokens", "4"], "--mtp-tokens"),
                                (["--no-mtp", "--mtp", missing], "cannot be combined"),
                                (["--mtp-tokens", "1", "--no-mtp"], "cannot be combined")):

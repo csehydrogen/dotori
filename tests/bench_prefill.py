@@ -96,7 +96,7 @@ def parse_args(argv=None):
     parser.add_argument("binary")
     parser.add_argument("model")
     parser.add_argument("--batches", type=batch_size, nargs="+", default=[32, 64, 128, 256],
-                        help="Distinct multiples of 32 up to 8192. The first is the comparison reference.")
+                        help="Distinct multiples of 32 up to 49152. The first is the comparison reference.")
     parser.add_argument("--no-interruption", action="store_true", help="Skip the active decoder measurement.")
     parser.add_argument("--repeat", type=int, default=1)
     args = parser.parse_args(argv)

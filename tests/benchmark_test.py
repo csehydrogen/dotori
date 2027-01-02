@@ -28,14 +28,14 @@ class BenchmarkTest(unittest.TestCase):
         self.assertEqual(default.batches, [32, 64, 128, 256])
         self.assertFalse(default.no_interruption)
         with patch("sys.stderr"):
-            for batches in ([], ["0"], ["33"], ["128", "128"], ["8224"]):
+            for batches in ([], ["0"], ["33"], ["128", "128"], ["49184"]):
                 with self.subTest(batches=batches), self.assertRaises(SystemExit):
                     parse_args(["binary", "model", "--batches", *batches])
 
     @patch("builtins.print")
     @patch("bench_prefill.trial")
     def test_wide_sweep(self, trial, output):
-        args = parse_args(["binary", "model", "--batches", "128", "8192", "--repeat", "2", "--no-interruption"])
+        args = parse_args(["binary", "model", "--batches", "128", "49152", "--repeat", "2", "--no-interruption"])
         self.assertTrue(args.no_interruption)
 
         def result(trace):
@@ -46,10 +46,10 @@ class BenchmarkTest(unittest.TestCase):
         with TemporaryDirectory() as folder, patch("bench_prefill.ROOT", Path(folder)):
             trial.side_effect = [result(1), result(2), result(2), result(1)]
             report(args)
-            self.assertEqual([call.args[1] for call in trial.call_args_list], [128, 8192, 8192, 128])
+            self.assertEqual([call.args[1] for call in trial.call_args_list], [128, 49152, 49152, 128])
             self.assertIn("differ from batch 128", str(output.call_args_list))
             trial.side_effect = [result(1), result(2), result(3)]
-            with self.assertRaisesRegex(ValueError, "across trials for batch 8192"):
+            with self.assertRaisesRegex(ValueError, "across trials for batch 49152"):
                 report(args)
 
     def test_session_references(self):

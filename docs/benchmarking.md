@@ -14,11 +14,69 @@ The historical measurements below use the original 32-token reference unless spe
 
 ## Prefill chunk size
 
-Dotori defaults to 128 prompt tokens per step. Use `--batch` to change the limit up to 8,192. All sizes support the same three decode slots.
+Dotori defaults to 128 prompt tokens per step. Use `--batch` to change the limit up to 49,152, subject to [available memory](../README.md#memory-budget). The number of decode slots is independent of this limit.
+
+### Dense projection tile order
+
+The [dense kernel](../kernels/linear.metal) still multiplies 32×32 tiles. For chunks wider than 1,024 rows it groups the input into bands of 32 token tiles. Within each band, neighboring threadgroups process successive token tiles for the same output block. This limits the active input region to 12 MiB for a 3,072-column FP32 projection, even when its full input spans hundreds of MiB.
+
+The last band can be shorter. Only live tiles participate in the permutation. The [GPU tests](../tests/linear.cpp) compare every output bit with the original order on slices of up to 1,024 rows. They include partial rows and columns, padded grids and a 49,152-row projection.
+
+To repeat the [sweep](../tests/bench_prefill.py), start with the sizes that fit the selected model and device.
+
+```sh
+python3 tests/bench_prefill.py build/dotori "$MODEL" --batches 128 8192 256 512 1024 2048 4096 16384 24576 32768 44448
+```
+
+We ran one trial per size on a 64 GB M5 Max with IQ3_S, greedy decoding, three slots and MTP disabled. Each trial used a fresh server and excluded an unrelated warm-up. We measured engine seconds to the first generated token. The long prompt contained 44,450 uncached tokens. Dotori saved a checkpoint at 44,448 and processed the last two tokens separately.
+
+| Chunk limit | 4,096 tokens | 44,450 tokens | Long prompt tok/s | Throughput change at same size | Longest text gap |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 128 | 3.47 s | 48.59 s | 915 | +0.9% | 128 ms |
+| 256 | 3.28 s | 44.00 s | 1,010 | −0.2% | 229 ms |
+| 512 | 3.23 s | 41.34 s | 1,075 | −0.5% | 441 ms |
+| 1,024 | 3.22 s | 40.23 s | 1,105 | +0.3% | 871 ms |
+| 2,048 | 3.17 s | 38.60 s | 1,151 | +5.9% | 1,698 ms |
+| 4,096 | 3.19 s | 38.56 s | 1,153 | +10.2% | 3,369 ms |
+| **8,192** | **3.18 s** | **38.46 s** | **1,156** | **+15.5%** | **6,537 ms** |
+| 16,384 | 3.19 s | 38.78 s | 1,146 | — | 6,516 ms |
+| 24,576 | 3.23 s | 39.28 s | 1,132 | — | 6,516 ms |
+| 32,768 | 3.19 s | 39.34 s | 1,130 | — | 6,540 ms |
+| 44,448 | 3.20 s | 39.93 s | 1,113 | — | 6,510 ms |
+
+The percentage column compares long-prompt throughput against the [previous sweep](#fused-index-scoring-and-selection), which stopped at 8,192. The four smallest limits kept the original order. Their timings changed by less than 1%. All seven overlapping sizes reproduced their earlier request and output traces.
+
+The fastest observed prefill saved 10.13 seconds over the 128-token default. Limits from 2,048 through 8,192 finished within 0.15 seconds of each other. A single trial cannot reliably separate them. The 2,048-token limit is a useful compromise for long prompts with occasional concurrent decoding.
+
+The last column measures pauses in another stream during an 8,192-token arrival. For larger chunk limits this test cannot measure the delay of a full chunk. Every size recovered both failure names in order and reused 44,448 then 51,424 tokens. The second reply used 26 or 39 tokens depending on size, so the table compares only the identical cold prompt.
+
+#### Isolating tile order
+
+We repeated the first long turn immediately after warm-up, using the same binary and activation layout for both orders. Only the Metal kernels changed. Each pair had identical memory accounting and matched the same 28-token response trace.
+
+| Chunk limit | Original order | Reordered | Throughput gain |
+| ---: | ---: | ---: | ---: |
+| 8,192 | 44.01 s | 38.38 s | +14.7% |
+| 32,768 | 45.48 s | 39.05 s | +16.5% |
+
+At the unchanged 128-token default, `make bench` matched all 17 requests in the [session reference](../benchmarks/sessions-128.json). The score was 99.61 against 100. The full long session took 58.30 seconds.
+
+#### Memory limits
+
+The largest useful chunk for this replay was 44,448 tokens. At that limit, fixed buffers used 50.12 GiB and left room for 255,744 raw KV positions. The default allowed 920,576 positions. With three draft tokens, moving from 2,048 to 8,192 reduced capacity from 629,760 to 534,784 positions.
+
+We separately tested the largest multiple of 32 admitted at startup with and without MTP. Each test warmed a fresh server, disabled caching and retrieved a secret word from a single full chunk. Both returned the expected word. Prompt lengths differed, so the times below do not compare MTP performance.
+
+| Model | Full chunk | Prefill | Fixed buffers | Raw KV positions |
+| --- | ---: | ---: | ---: | ---: |
+| Main only | 45,440 | 41.02 s | 50.40 GiB | 240,896 |
+| Three draft tokens | 29,664 | 25.86 s | 50.64 GiB | 203,008 |
+
+During testing, a 47,168-token chunk exhausted Metal memory before decode. A 46,080-token run stalled during decode. The [startup check](../README.md#memory-budget) now reserves 512 MiB within Metal's recommended working set for command submission. This margin is empirical and covers one chunk. Cached sessions and simultaneous requests need additional space.
 
 ### Fused index scoring and selection
 
-Run the [chunk comparison](../tests/bench_prefill.py) on an idle GPU. Each limit starts a fresh server and warms it with an unrelated prompt.
+This earlier comparison used the original dense tile order and separate activation buffers. Each limit started a fresh server and warmed it with an unrelated prompt.
 
 ```sh
 python3 tests/bench_prefill.py build/dotori "$MODEL" --batches 128 8192 256 512 1024 2048 4096

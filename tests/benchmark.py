@@ -20,8 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def batch_size(value):
     batch = int(value)
-    if not 1 <= batch <= 8192:
-        raise argparse.ArgumentTypeError("batch size must be 1..8192")
+    if not 1 <= batch <= 49152:
+        raise argparse.ArgumentTypeError("batch size must be 1..49152")
     return batch
 
 

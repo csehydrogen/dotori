@@ -106,6 +106,9 @@ std::string GPU::name() const {
 size_t GPU::allocated_bytes() const {
     return impl->device.currentAllocatedSize;
 }
+size_t GPU::recommended_working_set() const {
+    return impl->device.recommendedMaxWorkingSetSize;
+}
 size_t GPU::allocation_size(size_t bytes) {
     const size_t page = getpagesize();
     return (bytes + page - 1) / page * page;
