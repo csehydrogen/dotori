@@ -4,6 +4,58 @@ We ran each engine separately on the same 40-core GPU in an Apple M5 Max Mac Stu
 Every run used the same 39,965,122,144-byte `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_S.gguf` target.
 Drafts, cache precision, scheduling and compute precision differed by engine.
 
+## Routed expert projections
+
+The [Metal kernels](../kernels/linear.metal) share unpacked weights across up to 64 assignments to the same expert.
+The grouping pass considers pairs of 32-row records. It combines them when the second record holds at least 17 assignments.
+This keeps smaller tails on the register path and preserves FP32 for experts selected just once.
+The dispatch visits eight neighboring records per output block to reuse weights.
+The compiler expands IQ3 codebook entries to FP16 once. Every integer in the codebook fits exactly. Scaling and accumulation stay in FP32.
+
+The [numerical tests](../tests/linear.cpp) require bitwise agreement with the 16-row implementation.
+They cover singletons, partial tiles, large experts, and grids with extra threadgroups.
+We kept the existing [tiled session references](benchmarking.md#session-references) and all workload checks.
+
+### Session timings
+
+Each version ran three times with 2,048-token chunks, three slots and MTP off.
+The optimized build ran second, first and second in successive pairs.
+All 17 requests matched across all six runs.
+The follow-ups reused 44,448 and 51,424 tokens each time.
+
+| Metric | Previous median | Optimized median | Change |
+| --- | ---: | ---: | ---: |
+| Cold prefill, 44,450 tokens | 15.83 s | 15.31 s | -3.3% |
+| Long session, three turns | 19.90 s | 19.29 s | -3.0% |
+| Session score | 99.09 | 101.00 | +1.9% |
+
+Cold prefill took 15.74, 15.83, 15.85 seconds before and 15.27, 15.31, 15.63 seconds after.
+This corresponds to 2,807 and 2,904 tokens/s at the medians.
+Session scores include variable-length generation and concurrent requests.
+A separate replay on the optimized build scored 98.59 without MTP and 113.47 with three draft proposals.
+
+The compact path now starts at 128 tokens on devices that pass the layout check.
+A single 128-token replay scored 103.55 against its [own reference](../benchmarks/sessions-tiled-128.json).
+Cold prefill took 35.31 seconds, down from 37.47 seconds.
+
+### Expert GPU time
+
+We instrumented the same cold prompt once per version using the [method below](#gpu-timings).
+The two projection rows show elapsed GPU time including overlap.
+The total splits overlaps evenly and includes shared experts, grouping and combination.
+
+| Work | Previous | Optimized |
+| --- | ---: | ---: |
+| Routed up | 2.81 s | 2.47 s |
+| Routed down | 2.56 s | 2.38 s |
+| Entire expert stage | 6.81 s | 6.32 s |
+
+Register-only products for all rows and 128-row staged tiles both slowed the projection tests.
+Overlapping the shared and routed projections also slowed the full prompt.
+The 64-row kernel uses 16 KiB of threadgroup memory and fits the existing routing and activation buffers.
+The [quick grid](#fixed-work) still matched all four original traces.
+Single runs took 2.68, 1.90, 2.58 and 2.59 seconds respectively, in table order.
+
 ## Tiled prefill on the M5 Max
 
 The starting point was Dotori after [PR 15](https://github.com/csehydrogen/dotori/pull/15).

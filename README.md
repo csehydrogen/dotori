@@ -203,7 +203,7 @@ Each request reserves its prompt before prefill. The scheduler counts shared ful
 - Above 1,024 tokens, dense projections group the tiles into bands of 1,024 input rows. Each band visits the token tiles for one output block before moving to the next. This improves input reuse while keeping the same multiplication order inside each tile.
 - For up to four rows, Dotori can group the independent inputs of each attention or DeltaProduct layer into one dispatch. The router and latent projection can join that dispatch because both read the pre-mixer shortcut. Dotori packs an FP32 router into BF16 only when every weight is exactly representable. These extra copies use 84 MiB for the IQ3_S model. Larger batches retain the mapped weights.
 - A single Metal command buffer runs all proposals and target verification for one round. Each draft winner feeds the next embedding directly on the GPU. When refreshing draft state, earlier verified rows need only their attention keys and values.
-- From 32 rows, routed projections group assignments by expert and share the route map across both projections. For large IQ2 and IQ3 batches, the engine checks Metal’s cooperative tensor layout at startup. Compatible devices keep intermediate rows together by expert and process short tiles in registers. Larger tiles share staged weights. True singletons retain FP32 inputs.
+- From 32 rows, routed projections group assignments by expert and share the route map across both projections. On compatible Metal devices, IQ2 and IQ3 projections keep intermediate rows in expert order from 128 tokens. Up to 16 assignments use registers. Groups of 17–32 share staged weights, and adjacent records can share those weights across 49–64 assignments. A true singleton retains FP32 inputs.
 - [Attention](kernels/nano.metal) processes all 16 heads together for prefills of at least 16 rows. It computes FP32 matrix products over 256 keys at a time and updates a running softmax. Single-token decode keeps its separate scoring and value kernels.
 - DeltaProduct groups eight tokens into 24 recurrent updates, solves a triangular system, and overlaps the next block preparation with the current state scan. Short tails and speculative verification keep the serial recurrence. Residual stream updates feed the next normalized inputs directly.
 - Matrix reduction order and Q4_K input rounding can change greedy outputs across chunk sizes and engine versions. The KV pages and recurrent state remain FP32.
@@ -215,7 +215,7 @@ Run `make bench-quick` during kernel development and `make bench` to assess the 
 
 The quick benchmark disables prefix caching and checks fixed input and output lengths. The session benchmark enables caching and measures conversation, coding, long history, subagents and background work. Its score starts at 100 on the [2,048-token reference](docs/benchmarking.md#session-references). Higher scores mean faster sessions with matching traces. Use `make bench BENCH_ARGS="--batch 32"` or `make bench BENCH_ARGS="--batch 128"` to replay the corresponding smaller-chunk references.
 
-See [benchmarking](docs/benchmarking.md) for the score calculation and workload checks. The [tiled prefill comparison](docs/metal-comparison.md#tiled-prefill-on-the-m5-max) reports timings for work that matched across engine versions.
+See [benchmarking](docs/benchmarking.md) for the score calculation and workload checks. The [Metal comparison](docs/metal-comparison.md) reports timings for work that matched across engine versions.
 
 ## Tests and provenance
 

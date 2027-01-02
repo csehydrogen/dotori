@@ -39,6 +39,7 @@ constexpr U checkpoint_step = 32;
 constexpr size_t memory_budget = 56ull << 30;
 constexpr size_t host_reserve = 1ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
+constexpr U compact_min_rows = 128;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
 constexpr U div_up(U a, U b) {
     return (a + b - 1) / b;
@@ -408,7 +409,7 @@ struct Nano::Impl {
         probs = floats(b * routes);
         merged = floats(b * 768);
         grouped = floats(1 + std::max(18 * tile_cap(b), 34 * tile_cap(b, 32)));
-        compact_experts = opt.batch >= packed_min_rows && register_experts(gpu, grouped);
+        compact_experts = opt.batch >= compact_min_rows && register_experts(gpu, grouped);
         decode_scores = floats(verify_rows * 16 * 2048);
         logits = floats(vocab * outputs);
         blocks = floats(1024 * outputs);
@@ -821,7 +822,8 @@ struct Nano::Impl {
         const auto first = w.matrix("ffn_up_exps", 768, 4096, banks);
         const auto second = w.matrix("ffn_down_exps", 4096, 768, banks);
         // The paired kernels share the routing map and activation format.
-        const bool paired = n >= 512 && routed_iq(first.type) && routed_iq(second.type);
+        const U minimum = compact_experts ? compact_min_rows : 512;
+        const bool paired = n >= minimum && routed_iq(first.type) && routed_iq(second.type);
         linear(first, latent, up, n, false, paired);
         if (!paired) map("sqrelu", n * routes * 4096, {up});
         map("sqrelu", n * 4096, {wide});
