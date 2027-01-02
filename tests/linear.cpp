@@ -284,6 +284,14 @@ static void check_packed(GPU& gpu, Format f) {
     auto y = gpu.allocate(n * channels * 4), ref = gpu.allocate(y.bytes);
     auto work = gpu.allocate((channels + n) * k * 2);
     make_fixture(static_cast<unsigned char*>(gpu.host(w)), f, k * channels);
+    if (f.type == 12) {
+        // Non-power-of-two scales exercise rounding on the weight side as well.
+        auto* data = static_cast<unsigned char*>(gpu.host(w));
+        for (U i = 0; i < k * channels / f.span; ++i) {
+            data[i * f.bytes] = randbyte(i);
+            data[i * f.bytes + 2] = randbyte(i + 1);
+        }
+    }
     auto* a = static_cast<float*>(gpu.host(x));
     for (U i = 0; i < n * k; ++i)
         a[i] = (int(randbyte(i + 21)) - 128) / 127.f;
@@ -292,14 +300,31 @@ static void check_packed(GPU& gpu, Format f) {
     };
     if (run(work.slice(0, work.bytes - 1), n)) throw std::runtime_error("packed workspace overrun");
     if (run(work, 511)) throw std::runtime_error("packed projection below threshold");
-    const bool eligible = f.type == 8 || f.type == 16 || f.type == 18 || f.type == 21 || f.type == 22 ||
-                          f.type == 23 || f.type == 39;
+    const bool eligible = f.type == 8 || f.type == 12 || f.type == 16 || f.type == 18 || f.type == 21 ||
+                          f.type == 22 || f.type == 23 || f.type == 39;
     for (U tokens : {512u, 513u, n}) {
         if (run(work, tokens) != eligible) throw std::runtime_error("wrong packed projection dispatch");
         if (!eligible) continue;
         gpu.launch("dotori_gemm", {channels / 32, (tokens + 31) / 32}, 128,
                    {w, x, ref, Arg(k, channels, tokens, f.type), x, Arg(0, 0)});
         gpu.finish();
+        if (f.type == 12) {
+            // Q4_K rounds both operands once. Check the error over all
+            // channels, including cancellation near zero, against FP32.
+            const auto* actual = static_cast<const float*>(gpu.host(y));
+            const auto* expected = static_cast<const float*>(gpu.host(ref));
+            double error = 0, signal = 0, max_error = 0, peak = 0;
+            for (U i = 0; i < tokens * channels; ++i) {
+                const double d = double(actual[i]) - expected[i];
+                error += d * d;
+                signal += double(expected[i]) * expected[i];
+                max_error = std::max(max_error, std::abs(d));
+                peak = std::max(peak, std::abs(double(expected[i])));
+            }
+            if (!(error < 1e-6 * signal && max_error < 1e-3 * peak))
+                throw std::runtime_error("packed Q4_K exceeds 0.1% relative RMS or peak error");
+            continue;
+        }
         if (std::memcmp(gpu.host(y), gpu.host(ref), tokens * channels * sizeof(float)))
             throw std::runtime_error("packed projection changed type " + std::to_string(f.type));
     }
@@ -520,7 +545,7 @@ static void check_expert_shape(GPU& gpu, Format f, bool down) {
 
 // Compare both expert projections together. One true singleton keeps its
 // FP32 input. A one-row remainder, full tile and partial tile use FP16.
-static void check_expert_pair(GPU& gpu, Format up, Format down) {
+static void check_expert_pair(GPU& gpu, Format up, Format down, bool boundaries = false) {
     constexpr U top = 10, tokens = 8, assignments = top * tokens, cap = 5;
     constexpr U dim = 768, hidden = 4096, samples = 4 * dim * hidden;
     auto weights = [&](Format f) {
@@ -537,8 +562,12 @@ static void check_expert_pair(GPU& gpu, Format up, Format down) {
     auto experts = static_cast<U*>(gpu.host(ids));
     for (U i = 0; i < tokens * dim; ++i)
         inputs[i] = (int(randbyte(i)) - 128) / 503.f;
-    for (U i = 0; i < assignments; ++i)
-        experts[(i * 13) % assignments] = i == 0 ? 0 : i < 34 ? 1 : i < 66 ? 2 : 3;
+    // Both distributions occupy seven 16-row tiles and five 32-row tiles.
+    // The second spans the register/staged boundary with 2, 16, 17 and 45 rows.
+    for (U i = 0; i < assignments; ++i) {
+        const U expert = boundaries ? (i >= 2) + (i >= 18) + (i >= 35) : (i >= 1) + (i >= 34) + (i >= 66);
+        experts[(i * 13) % assignments] = expert;
+    }
     const Arg p(dim, hidden, tokens, up.type), q(hidden, dim, tokens, down.type);
     const Arg a(top, 0u), b(top, 1u);
     gpu.launch("dotori_group_routes", {1}, 128, {w1, x, h, p, ids, a, map});
@@ -556,6 +585,18 @@ static void check_expert_pair(GPU& gpu, Format up, Format down) {
     gpu.finish();
     if (std::memcmp(output, expected.data(), y.bytes))
         throw std::runtime_error("paired routed projections changed the result");
+    if (!register_experts(gpu, map)) {
+        std::cout << "Register layout unavailable, using staged expert projections\n";
+        return;
+    }
+    std::memset(gpu.host(h), 0xff, h.bytes);
+    std::memset(output, 0xff, y.bytes);
+    gpu.launch("dotori_group_compact", {1}, 128, {w1, x, h, p, ids, a, map});
+    gpu.launch("dotori_register_up", {hidden / 64, cap}, 128, {w1, x, h, p, ids, a, map});
+    gpu.launch("dotori_register_down", {dim / 64, cap}, 128, {w2, h, y, q, ids, b, map});
+    gpu.finish();
+    if (std::memcmp(output, expected.data(), y.bytes))
+        throw std::runtime_error("register routed projections changed the result");
 }
 
 // Exercise all 512 expert indices, a partial K tile, a four-row projection,
@@ -606,6 +647,7 @@ int main(int argc, char** argv) try {
     check_expert_pair(gpu, formats[6], formats[5]); // IQ3_S, IQ3_XXS
     check_expert_pair(gpu, formats[5], formats[7]); // IQ3_XXS, IQ2_S
     check_expert_pair(gpu, formats[4], formats[6]); // IQ2_XXS, IQ3_S
+    check_expert_pair(gpu, formats[7], formats[4], true); // IQ2_S, IQ2_XXS
     for (auto f : formats) {
         check(gpu, f);
         check_packed(gpu, f);
