@@ -36,6 +36,7 @@ constexpr U max_slots = 3;
 constexpr U max_drafts = 3;
 constexpr auto draft_filename = "mtp-NemoChonk-Nano-95B-A7B-Preview-MXFP4.gguf";
 constexpr U checkpoint_interval = 16384;
+constexpr U checkpoint_step = 32;
 constexpr size_t memory_budget = 56ull << 30;
 constexpr U D = 3072, vocab = 262144, layers = 40, routes = 10, banks = 512;
 constexpr U group_size = 256, state_size = 24 * 64 * 128, conv_size = 3 * 16896;
@@ -984,8 +985,16 @@ struct Nano::Impl {
         KvCandidate rank;
     };
 
-    // Defer a sibling outside the active slots until a useful common batch
-    // boundary. If the prompts diverge early, save the branch point itself.
+    // Run full chunks, then checkpoint the last whole 32-row tile before
+    // the prompt ends or siblings diverge. Smaller batches keep their own
+    // boundaries. Even a short tool catalog needs a reusable checkpoint.
+    U checkpoint_span(U available) const {
+        const U tail = available % opt.batch;
+        return available - tail % checkpoint_step;
+    }
+    bool final_chunk(U remaining) const { return remaining <= std::min(opt.batch, checkpoint_step); }
+
+    // Defer a sibling outside the active slots until a useful common checkpoint.
     bool wait_for_branch(std::span<const int> prompt, bool speculate, U cached) {
         if (!opt.cache) return false;
         for (auto& peer : active) {
@@ -993,10 +1002,11 @@ struct Nano::Impl {
             const auto common = std::ranges::mismatch(peer->prompt, prompt).in1 - peer->prompt.begin();
             if (common <= unsigned(speculate)) continue;
             const U start = peer->pos;
-            const U final = start + (U(peer->prompt.size()) - 1 - start) / opt.batch * opt.batch;
-            const U end = std::min({U(common) - unsigned(speculate), U(prompt.size()) - 1, final});
+            const U last = U(peer->prompt.size()) - 1;
+            const U end = std::min({U(common) - unsigned(speculate), U(prompt.size()) - 1, last});
             if (end <= start) continue;
-            const U pos = start + (end - start) / opt.batch * opt.batch;
+            const U final = start + checkpoint_span(last - start);
+            const U pos = start + checkpoint_span(end - start);
             if (pos <= std::max(cached, peer->pos) || (pos < final && pos < KvPool::tokens)) continue;
             if (!peer->branch || pos < peer->branch) peer->branch = pos;
             return true;
@@ -1060,7 +1070,7 @@ struct Nano::Impl {
         recurrent(slot, prefix, false);
         seq.pos = prefix.pos;
         seq.stats.cached_tokens = int(seq.pos);
-        if (!p.catalog && seq.has_catalog() && seq.pos + opt.batch >= seq.prompt.size())
+        if (!p.catalog && seq.has_catalog() && final_chunk(U(seq.prompt.size()) - seq.pos))
             save_prefix(seq, true);
     }
 
@@ -1080,8 +1090,11 @@ struct Nano::Impl {
 
     void prefill(Sequence& s) {
         const std::span<const int> prompt = s.prompt;
-        const U n = std::min(opt.batch, U(prompt.size()) - s.pos);
-        const bool final = s.pos + n == prompt.size();
+        const U left = U(prompt.size()) - s.pos;
+        const U boundary = opt.cache ? checkpoint_span(left - 1) : 0;
+        U n = std::min(opt.batch, boundary ? boundary : left);
+        if (s.branch) n = std::min(n, s.branch - s.pos);
+        const bool final = n == left;
         if (!reserve_kv(s, s.pos + n)) throw std::logic_error("missing KV reservation for prefill");
         advance(std::array{&s}, upload(prompt.subspan(s.pos, n)), unsigned(final));
         if (s.speculate && n > unsigned(final))
@@ -1095,9 +1108,9 @@ struct Nano::Impl {
             s.feedback_rows = 1;
             s.hidden_row = n - 1;
         } else {
-            const bool boundary = prompt.size() - s.pos <= opt.batch;
-            if (opt.cache && (boundary || s.pos == s.branch || s.pos % checkpoint_interval < n))
-                save_prefix(s, boundary);
+            const bool last = final_chunk(left - n);
+            if (opt.cache && (last || s.pos == s.branch || s.pos % checkpoint_interval < n))
+                save_prefix(s, last);
             if (s.branch <= s.pos) s.branch = 0;
             s.send(-1);
         }

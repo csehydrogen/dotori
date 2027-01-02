@@ -467,7 +467,7 @@ static void check_expert_shape(GPU& gpu, Format f, bool down) {
 // Exercise all 512 expert indices, a partial K tile, a four-row projection,
 // both sides of the 16-vector tile boundary, and an overprovisioned grid.
 static void check_routing(GPU& gpu) {
-    constexpr U k = 24, r = 4, n = 512, top = 10, limit = 64;
+    constexpr U k = 24, r = 4, n = 512, top = 10, limit = 256;
     constexpr U words = 1 + 18 * (n + (limit * top + 15) / 16);
     auto w = gpu.allocate(n * r * k * 4), x = gpu.allocate(limit * k * 4),
          y = gpu.allocate(limit * top * r * 4);
@@ -483,7 +483,7 @@ static void check_routing(GPU& gpu) {
         inputs[i] = (int(randbyte(i + 713)) - 128) / 256.f;
     for (U i = 0; i < limit * top; i++)
         routes_in[i] = (i + 511) % n;
-    for (U tokens : {1u, 2u, 32u, 64u}) {
+    for (U tokens : {1u, 2u, 32u, 64u, 128u, 256u}) {
         const U cap = std::min(tokens * top, n + (tokens * top + 15) / 16);
         const Arg p(k, r, tokens, 0u), e(top, 0u);
         std::fill(scratch, scratch + words + 1, 0xfeedfaceu);

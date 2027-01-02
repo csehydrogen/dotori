@@ -16,7 +16,7 @@ import time
 
 from http_test import HOST, CHAT, RESPONSES, chat, request, response
 
-DEFAULT_BATCH = 32
+CHECKPOINT_STEP = 32
 SAMPLED_LIMIT = 97
 LONG_LIMIT = 288  # Commit over a full page of decode state.
 COUNT_PROMPT = "Count from 1 to 300. One integer per line."
@@ -126,7 +126,7 @@ def tool_roundtrip(port):
     reply, second_usage = turn()
     assert first_usage["input_tokens_details"]["cached_tokens"] == 0, first_usage
     cached = second_usage["input_tokens_details"]["cached_tokens"]
-    assert cached == (first_usage["input_tokens"] - 1) // DEFAULT_BATCH * DEFAULT_BATCH, second_usage
+    assert cached == (first_usage["input_tokens"] - 1) // CHECKPOINT_STEP * CHECKPOINT_STEP, second_usage
     message, = [item for item in reply if item["type"] == "message"]
     text = message["content"][0]["text"]
     assert re.search(r"\b17\.625\b", text), reply
@@ -255,17 +255,17 @@ def prefix_cache(port, draft):
         assert cached == expected < usage["prompt_tokens"], (cached, expected, usage)
         return answer, usage
 
-    # Exercise sparse attention with a full final batch, then a one-token tail.
+    # Exercise sparse attention with a 32-token checkpoint tail, then a one-token tail.
     original, other = prompt("MAPLE", 2142), prompt("BIRCH", 127)
     cold = turn(original, "MAPLE")
     short = turn(other, "BIRCH")
     assert cold[1]["prompt_tokens"] == 2176 and short[1]["prompt_tokens"] == 161
-    warm = turn(original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
+    warm = turn(original, "MAPLE", 2176 - CHECKPOINT_STEP, stream=True)
     assert warm == cold, (warm, cold)
     assert turn(other, "BIRCH", 160, stream=True) == short
     # Mix sparse and dense attention, JSON and SSE, and both API routes.
     with long_response(port), ThreadPoolExecutor(max_workers=1) as pool:
-        sparse = pool.submit(turn, original, "MAPLE", 2176 - DEFAULT_BATCH, stream=True)
+        sparse = pool.submit(turn, original, "MAPLE", 2176 - CHECKPOINT_STEP, stream=True)
         assert turn(other, "BIRCH", 160) == short
         assert sparse.result() == cold
         # A new request must join the existing stream after both peers finish.
@@ -322,9 +322,9 @@ def concurrent_compaction(port):
                      for scope, options in zip(scopes, ({"tools": []}, {}, {"tools": []}))]
         compacted = [future.result() for future in summaries]
 
-    assert all(b[0] - a[0] > DEFAULT_BATCH for a, b in zip(sizes, sizes[1:])), sizes
+    assert all(b[0] - a[0] > CHECKPOINT_STEP for a, b in zip(sizes, sizes[1:])), sizes
     for (original, cold), (total, cached), tools in zip(sizes, compacted, catalogs):
-        assert cold == 0 and cached == (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (sizes, compacted)
+        assert cold == 0 and cached == (original - 1) // CHECKPOINT_STEP * CHECKPOINT_STEP, (sizes, compacted)
         # Explicitly disabling tools keeps the same prompt for other clients.
         explicit, reused = run(summary, tools=tools, tool_choice="none")
         assert explicit == total and reused >= cached, (total, cached, explicit, reused)
@@ -360,14 +360,14 @@ def concurrent_compaction(port):
     # Single-call guidance precedes the catalog and must survive both forms of text-only replay.
     original, cold = run(history, other, "turn", tools=catalogs[0], parallel_tool_calls=False)
     total, cached = run(summary, other, parallel_tool_calls=False)
-    assert cold == 0 and cached == (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (original, cold, cached)
+    assert cold == 0 and cached == (original - 1) // CHECKPOINT_STEP * CHECKPOINT_STEP, (original, cold, cached)
     explicit, reused = run(summary, tools=catalogs[0], tool_choice="none", parallel_tool_calls=False)
     assert explicit == total and reused >= cached, (total, cached, explicit, reused)
     # A compaction may omit the flag too. Removing tools drops their guidance.
     assert run(summary, other)[0] == total
     original, _ = run(history, other, "turn", tools=[], parallel_tool_calls=False)
     total, cached = run(summary, other, parallel_tool_calls=False)
-    assert total == bare and cached >= (original - 1) // DEFAULT_BATCH * DEFAULT_BATCH, (total, cached)
+    assert total == bare and cached >= (original - 1) // CHECKPOINT_STEP * CHECKPOINT_STEP, (total, cached)
     print(f"Concurrent compaction (input, cached): {compacted}, no catalog: {bare}", flush=True)
 
 
@@ -424,13 +424,13 @@ def context_limits(args, draft=False):
             assert run("compaction", available + 1)["input_tokens"] == 25
             first = run("compaction", available)
             assert first["input_tokens"] == 45, first
-            expected_cache = 0 if limit == 4 else DEFAULT_BATCH
+            expected_cache = 0 if limit == 4 else CHECKPOINT_STEP
             assert first["input_tokens_details"]["cached_tokens"] == expected_cache, first
             # At context 47 the restored prompt leaves only two tokens, then one.
             for extra in (0, 1):
                 usage = run("compaction", extra=extra)
                 assert usage["input_tokens"] == 45 + extra and usage["total_tokens"] <= context, usage
-                assert usage["input_tokens_details"]["cached_tokens"] == DEFAULT_BATCH, usage
+                assert usage["input_tokens_details"]["cached_tokens"] == CHECKPOINT_STEP, usage
 
         status, _, data = request(port, RESPONSES, response(COUNT_PROMPT, temperature=0), timeout=300)
         result = json.loads(data)
@@ -534,12 +534,14 @@ def run_model(args, draft):
             assert disconnected.wait(timeout=30), "server did not report prefill cancellation"
     capture_task.result()
     output = "".join(lines)
+    assert " | batch 128 | slots 3 | " in output, "unexpected prefill or concurrency default"
     line = next(line for line in lines if line.startswith("Memory:"))
     memory = {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
     assert memory["budget"] == 56 << 30 and 262144 < memory["kv_positions"] < limit, memory
     assert memory["kv_bytes"] == memory["kv_positions"] * (9 if draft else 8) * 2560, memory
     assert str(memory["kv_positions"]) in error["message"]
     assert memory["kv_pages"] * 256 == memory["kv_positions"]
+    assert memory["index_scratch"] >= 2 * 128 * 4 * memory["kv_positions"], memory
     costs = ["fixed", "host_reserve", "index_scratch", "kv_bytes"]
     assert sum(memory[key] for key in costs) <= memory["budget"], memory
     # Count processed tokens so this check is independent of GPU speed.

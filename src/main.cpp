@@ -24,7 +24,9 @@ void usage() {
     std::cout << "dotori serve --model FILE [--port 8080] [--slots 3] [--no-cache]\n"
                  "dotori run --model FILE --prompt TEXT [--max-tokens 262144] [--effort low|high|max]\n"
                  "           [--temperature 1] [--min-p 0.005]\n"
-                 "Options: --ctx 1048576 --batch 32 --kernels kernels\n"
+                 "Options: --ctx 1048576 --batch "
+              << dotori::Options{}.batch
+              << " --kernels kernels\n"
                  "         [--no-mtp | [--mtp FILE] [--mtp-tokens 1|2|3]]\n"
                  "MTP uses the adjacent draft when available and proposes up to three tokens by default.\n";
 }

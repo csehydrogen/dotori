@@ -314,11 +314,11 @@ void branch_and_retry(Options options) {
     options.slots = 2;
     options.wait_for_first_batch = true;
     Nano model(options);
-    // The prompts diverge after the first page, well before either final
-    // prompt chunk. Only an in-flight branch checkpoint can cover both.
+    // The prompts diverge one tile past the first page. Stop inside a
+    // larger prefill chunk to save the shared partial page.
     auto branch = [](std::string color) {
         std::string text;
-        for (int i = 0; i < 256; ++i)
+        for (int i = 0; i < 288; ++i)
             text += " gold";
         for (int i = 0; i < 192; ++i)
             text += color;
@@ -328,7 +328,7 @@ void branch_and_retry(Options options) {
         return r;
     };
     auto [a, b] = first_pair(model, branch(" blue"), branch(" green"));
-    if (std::min(a.cached_tokens, b.cached_tokens) != 0 || std::max(a.cached_tokens, b.cached_tokens) != 256)
+    if (std::min(a.cached_tokens, b.cached_tokens) != 0 || std::max(a.cached_tokens, b.cached_tokens) != 288)
         throw std::runtime_error("missed the common branch checkpoint");
 
     // Eight pages keep an unrelated session warm. Nine hold the committed

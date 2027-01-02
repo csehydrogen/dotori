@@ -85,14 +85,18 @@ class Replay:
         return {"wall_s": sum(g["wall_s"] for g in self.groups), "groups": self.groups, "trace": self.trace}
 
 
+def warmup(port, log):
+    print("Warming the model and sparse attention kernels…", flush=True)
+    warm = turn(user("Ignore this padding:" + " blue" * 2050 + "\nWhat is 6 times 7? Answer briefly."))
+    _, replies = stage(port, log, [warm])
+    if replies[0]["status"] != "completed":
+        raise ValueError("Warm-up failed")
+
+
 def trial(args, reference, log):
     cases = {}
-    with server(args, bool(args.mtp), log, cache=not args.quick) as port:
-        print("Warming the model and sparse attention kernels…", flush=True)
-        warm = turn(user("Ignore this padding:" + " blue" * 2050 + "\nWhat is 6 times 7? Answer briefly."))
-        _, replies = stage(port, log, [warm])
-        if replies[0]["status"] != "completed":
-            raise ValueError("Warm-up failed")
+    with server(args, bool(args.mtp), log, cache=not args.quick, batch=args.batch) as port:
+        warmup(port, log)
         if args.quick:
             for name, size, bodies in bench_quick.scenarios():
                 run = Replay(port, log, name, reference[name] if reference else None, size)
@@ -207,6 +211,7 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("--quick", action="store_true")
     parser.add_argument("--mtp")
+    parser.add_argument("--batch", type=int, help="Override the server's maximum prefill chunk size.")
     parser.add_argument("--repeat", type=int, default=1)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--baseline", type=Path, help="Use a previous summary.json for comparison.")
@@ -214,4 +219,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.repeat < 1:
         parser.error("--repeat must be positive")
+    if args.batch is not None and not 1 <= args.batch <= 256:
+        parser.error("--batch must be 1..256")
     report(args)

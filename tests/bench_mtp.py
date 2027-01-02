@@ -14,7 +14,7 @@ import resource
 from statistics import median
 
 import bench_quick
-from bench_client import fingerprint, stage
+from bench_client import signature, stage
 from benchmark import ROOT, validate
 from model_test import server
 
@@ -28,13 +28,6 @@ def workloads():
         # Exercise actual server defaults, including temperature and min_p.
         yield f"default-{len(requests)}", [{k: v for k, v in body.items() if k not in ("temperature", "min_p")}
                                            for body in greedy]
-
-
-def signature(replies):
-    # Keep completed reasoning, visible output, stop status and token counts.
-    return fingerprint([(r["status"], r["usage"],
-                         [{k: v for k, v in item.items() if k != "id"} for item in r["output"]])
-                        for r in replies])
 
 
 def check_decode(rows, tokens):

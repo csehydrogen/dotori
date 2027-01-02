@@ -6,6 +6,7 @@ from unittest.mock import Mock, patch
 
 from bench_client import read_stream
 from bench_mtp import check_decode, workloads
+from bench_prefill import interruption
 from bench_sessions import background, long_session, subagents
 from benchmark import Replay, normalize, score, validate
 
@@ -20,6 +21,31 @@ def reply(text):
 
 
 class BenchmarkTest(unittest.TestCase):
+    @patch("bench_prefill.stage")
+    def test_prefill_during_decode(self, stage):
+        count = {"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+                 "output": reply("1\n2"), "usage": {}}
+        answer = {"status": "completed", "output": reply("MAPLE")}
+        counter = dict(prompt=28, cached=0, generated=384, max_text_gap_s=.12)
+        arrival = dict(prompt=8192, cached=0)
+        pair = {"requests": [counter, arrival], "engine": [dict(batched_steps=10), dict(batched_steps=10)]}
+
+        def measure(text="1\n2"):
+            stage.side_effect = [({}, [count]), (pair, [dict(count, output=reply(text)), answer])]
+            return interruption(None, None)
+
+        self.assertEqual(measure(), ({}, pair))
+        self.assertTrue(stage.call_args.kwargs["stagger"])
+        with self.assertRaises(ValueError):
+            measure("different")
+        arrival["cached"] = 32
+        with self.assertRaises(ValueError):
+            measure()
+        arrival["cached"] = 0
+        pair["engine"][0]["batched_steps"] = 0
+        with self.assertRaises(ValueError):
+            measure()
+
     def test_draft_workloads(self):
         cases = dict(workloads())
         self.assertEqual(list(cases), ["greedy-1", "default-1", "greedy-3", "default-3"])
@@ -148,7 +174,7 @@ class BenchmarkTest(unittest.TestCase):
                         ("completed", {"response": response}))
         visible = Event()
         with patch("bench_client.perf_counter", side_effect=range(11, 18)):
-            self.assertEqual(read_stream(events, 10, visible), (response, 3, 6))
+            self.assertEqual(read_stream(events, 10, visible), (response, 3, 6, None))
         self.assertTrue(visible.is_set())
         for invalid in (events[:-1], events[1:]):
             with self.assertRaises(ValueError):
@@ -170,7 +196,8 @@ class BenchmarkTest(unittest.TestCase):
             return read_stream(stream(*deltas, *done, ("completed", {"response": response})), 0, Event())
 
         valid = [(0, 0, "4"), (0, 1, "!"), (0, 0, "2"), (1, 0, "ok")]
-        replay(*valid)
+        with patch("bench_client.perf_counter", side_effect=[1, 3, 4, 8, 9, 10, 11]):
+            self.assertEqual(replay(*valid)[3], 4)
         for invalid in (
             [], valid[1:], [(0, 0, "9"), *valid[1:]], [*valid, (0, 0, "2")],
             [*valid, (2, 0, "extra")], [(0, 1, "4"), *valid[1:]], [(1, 0, "4"), *valid[1:]],
@@ -184,8 +211,9 @@ class BenchmarkTest(unittest.TestCase):
             response = {"status": "completed", "error": None, "output": output}
             done = [("output_item.done", {"output_index": 0, "item": item}) for item in output]
             visible = Event()
-            _, text_at, _ = read_stream(stream(*done, ("completed", {"response": response})), 0, visible)
+            _, text_at, _, gap = read_stream(stream(*done, ("completed", {"response": response})), 0, visible)
             self.assertIsNone(text_at)
+            self.assertIsNone(gap)
             self.assertFalse(visible.is_set())
 
 
